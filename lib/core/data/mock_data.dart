@@ -1,0 +1,1076 @@
+/// Domain models and mock data for LiveRestro Admin & POS.
+enum OrderType {
+  dineIn('Dine-In'),
+  pickup('Pickup'),
+  delivery('Delivery');
+
+  const OrderType(this.label);
+  final String label;
+}
+
+enum BillBucket {
+  recent('Recent'),
+  settled('Settled'),
+  hold('Hold');
+
+  const BillBucket(this.label);
+  final String label;
+}
+
+enum KitchenStatus {
+  newOrder('New Orders'),
+  cooking('Cooking'),
+  ready('Ready'),
+  completed('Completed');
+
+  const KitchenStatus(this.label);
+  final String label;
+
+  String get apiValue {
+    switch (this) {
+      case KitchenStatus.newOrder:
+        return 'new_order';
+      case KitchenStatus.cooking:
+        return 'cooking';
+      case KitchenStatus.ready:
+        return 'ready';
+      case KitchenStatus.completed:
+        return 'completed';
+    }
+  }
+}
+
+enum PaymentMethodType {
+  cash('Cash'),
+  upi('UPI / QR'),
+  card('Card'),
+  online('Online / Aggregator'),
+  due('Due');
+
+  const PaymentMethodType(this.label);
+  final String label;
+}
+
+class OrderLineItem {
+  const OrderLineItem({
+    required this.name,
+    required this.quantity,
+    required this.unitPrice,
+    this.itemId,
+    this.modifications = const [],
+    this.specialInstructions = '',
+  });
+
+  final String name;
+  final int quantity;
+  final double unitPrice;
+  final int? itemId;
+  final List<String> modifications;
+  final String specialInstructions;
+
+  double get lineTotal => unitPrice * quantity;
+
+  bool get hasNotes =>
+      modifications.isNotEmpty || specialInstructions.trim().isNotEmpty;
+
+  String get notesSummary {
+    final parts = <String>[
+      if (modifications.isNotEmpty) modifications.join(', '),
+      if (specialInstructions.trim().isNotEmpty)
+        'Note: ${specialInstructions.trim()}',
+    ];
+    return parts.join(' • ');
+  }
+
+  /// Key distinguishing identical dish names that carry different modifiers or notes.
+  String get variantKey {
+    final sortedMods = List<String>.from(modifications)..sort();
+    return '${name.toLowerCase()}||${sortedMods.join(",")}||${specialInstructions.trim().toLowerCase()}';
+  }
+
+  static String plainKey(String name) => '${name.toLowerCase()}||||';
+
+  Map<String, dynamic> toJson() => {
+        if (itemId != null) 'item_id': itemId,
+        'name': name,
+        'quantity': quantity,
+        'unit_price': unitPrice,
+        'modifications': modifications,
+        'special_instructions': specialInstructions,
+      };
+
+  static OrderLineItem fromJson(Map<String, dynamic> i) {
+    final rawMods = i['modifications'] ?? i['modifications_json'];
+    List<String> mods = const [];
+    if (rawMods is List) {
+      mods = rawMods
+          .map((m) => m.toString())
+          .where((m) => m.trim().isNotEmpty)
+          .toList();
+    }
+    return OrderLineItem(
+      itemId: (i['item_id'] as num?)?.toInt() ?? (i['id'] as num?)?.toInt(),
+      name: (i['name'] ?? i['ItemName'] ?? i['item_name'] ?? 'Item').toString(),
+      quantity: (i['quantity'] as num?)?.toInt() ??
+          (i['qty'] as num?)?.toInt() ??
+          1,
+      unitPrice: (i['unit_price'] as num?)?.toDouble() ??
+          (i['price'] as num?)?.toDouble() ??
+          (i['Price'] as num?)?.toDouble() ??
+          0.0,
+      modifications: mods,
+      specialInstructions:
+          (i['special_instructions'] ?? i['notes'] ?? '').toString(),
+    );
+  }
+
+  OrderLineItem copyWith({
+    int? itemId,
+    int? quantity,
+    List<String>? modifications,
+    String? specialInstructions,
+  }) {
+    return OrderLineItem(
+      itemId: itemId ?? this.itemId,
+      name: name,
+      quantity: quantity ?? this.quantity,
+      unitPrice: unitPrice,
+      modifications: modifications ?? this.modifications,
+      specialInstructions: specialInstructions ?? this.specialInstructions,
+    );
+  }
+}
+
+class KotBatch {
+  const KotBatch({
+    required this.kotNumber,
+    required this.createdAt,
+    required this.items,
+    this.status = 'pending',
+  });
+
+  final String kotNumber;
+  final DateTime createdAt;
+  final List<OrderLineItem> items;
+  final String status;
+
+  double get subtotal => items.fold<double>(0, (s, i) => s + i.lineTotal);
+
+  Map<String, dynamic> toJson() => {
+        'kot_number': kotNumber,
+        'created_at': createdAt.toIso8601String(),
+        'status': status,
+        'items': items.map((i) => i.toJson()).toList(),
+      };
+
+  static KotBatch fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['items'] as List<dynamic>?) ?? const [];
+    return KotBatch(
+      kotNumber: (json['kot_number'] ?? 'KOT').toString(),
+      createdAt: DateTime.tryParse(
+            (json['created_at'] ?? '').toString().replaceFirst(' ', 'T'),
+          ) ??
+          DateTime.now(),
+      status: (json['status'] ?? 'pending').toString(),
+      items: rawItems
+          .whereType<Map<String, dynamic>>()
+          .map(OrderLineItem.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class OrderRecord {
+  const OrderRecord({
+    required this.id,
+    this.billId,
+    this.orderId,
+    required this.billNumber,
+    required this.tableName,
+    required this.customerName,
+    this.customerPhone,
+    required this.orderType,
+    required this.bucket,
+    required this.statusLabel,
+    required this.paymentMethod,
+    required this.itemsCount,
+    required this.subtotal,
+    required this.discount,
+    required this.tax,
+    required this.createdAt,
+    this.kotNumber = '',
+    this.kitchenStatus = KitchenStatus.newOrder,
+    this.items = const [],
+    this.kotItems = const [],
+    this.kotBatches = const [],
+    this.isComplimentary = false,
+    this.isLoyalty = false,
+    this.isKotSent = false,
+    this.isCancelled = false,
+  });
+
+  final String id;
+  final int? billId;
+  final int? orderId;
+  final String billNumber;
+  final String tableName;
+  final String customerName;
+  final String? customerPhone;
+  final OrderType orderType;
+  final BillBucket bucket;
+  final String statusLabel;
+  final PaymentMethodType paymentMethod;
+  final int itemsCount;
+  final double subtotal;
+  final double discount;
+  final double tax;
+  final DateTime createdAt;
+  final String kotNumber;
+  final KitchenStatus kitchenStatus;
+  final List<OrderLineItem> items;
+  final List<OrderLineItem> kotItems;
+  final List<KotBatch> kotBatches;
+  final bool isComplimentary;
+  final bool isLoyalty;
+  final bool isKotSent;
+  final bool isCancelled;
+
+  String get displayKot => kotNumber.isNotEmpty ? kotNumber : 'KOT-$billNumber';
+
+  /// Items shown on the Kitchen Display card (only the latest incremental KOT if present).
+  List<OrderLineItem> get kitchenDisplayItems {
+    if (kotItems.isNotEmpty) return kotItems;
+    if (kotBatches.isNotEmpty) return kotBatches.last.items;
+    return items;
+  }
+
+  double get total {
+    if (isCancelled || isComplimentary) return 0;
+    return (subtotal - discount + tax).clamp(0, double.infinity);
+  }
+
+  static KitchenStatus parseKitchenStatus(
+    dynamic raw, {
+    BillBucket fallbackBucket = BillBucket.recent,
+  }) {
+    final s = (raw ?? '').toString().trim().toLowerCase();
+    switch (s) {
+      case 'neworder':
+      case 'new_order':
+      case 'pending':
+      case 'open':
+        return KitchenStatus.newOrder;
+      case 'cooking':
+      case 'preparing':
+      case 'in_progress':
+        return KitchenStatus.cooking;
+      case 'ready':
+        return KitchenStatus.ready;
+      case 'completed':
+      case 'served':
+      case 'settled':
+        return KitchenStatus.completed;
+      default:
+        return fallbackBucket == BillBucket.settled
+            ? KitchenStatus.completed
+            : KitchenStatus.newOrder;
+    }
+  }
+
+  static OrderRecord fromJson(Map<String, dynamic> json) {
+    final typeRaw = (json['order_type'] ?? 'dineIn').toString().trim().toLowerCase();
+    final OrderType orderType;
+    if (typeRaw == 'pickup' || typeRaw == 'takeaway') {
+      orderType = OrderType.pickup;
+    } else if (typeRaw == 'delivery') {
+      orderType = OrderType.delivery;
+    } else {
+      orderType = OrderType.dineIn;
+    }
+
+    final rawBillStatus = (json['bill_status'] ?? json['status'] ?? '').toString().trim().toLowerCase();
+    final isComp = json['is_complimentary'] == true || json['is_complimentary'] == 1;
+    final isCanc = json['is_cancelled'] == true ||
+        json['is_cancelled'] == 1 ||
+        rawBillStatus == 'cancelled';
+    final bucketStr = (json['bucket'] ?? '').toString().trim().toLowerCase();
+    final BillBucket bucket;
+    if (bucketStr == 'settled' || isComp || rawBillStatus == 'settled' || rawBillStatus == 'completed') {
+      bucket = BillBucket.settled;
+    } else if (bucketStr == 'hold' || rawBillStatus == 'due' || rawBillStatus == 'hold') {
+      bucket = BillBucket.hold;
+    } else {
+      bucket = BillBucket.recent;
+    }
+
+    final pmRaw = (json['payment_method'] ??
+            json['settlement_payment_method'] ??
+            'due')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final PaymentMethodType paymentMethod;
+    if (pmRaw == 'cash') {
+      paymentMethod = PaymentMethodType.cash;
+    } else if (pmRaw == 'upi' || pmRaw == 'qr' || pmRaw == 'gpay' || pmRaw == 'phonepe' || pmRaw == 'paytm') {
+      paymentMethod = PaymentMethodType.upi;
+    } else if (pmRaw == 'card' || pmRaw == 'credit' || pmRaw == 'debit') {
+      paymentMethod = PaymentMethodType.card;
+    } else if (pmRaw == 'online' || pmRaw == 'wallet' || pmRaw == 'zomato' || pmRaw == 'swiggy') {
+      paymentMethod = PaymentMethodType.online;
+    } else {
+      paymentMethod = PaymentMethodType.due;
+    }
+
+    final rawItems = (json['items'] as List<dynamic>?) ??
+        (json['order_items'] as List<dynamic>?) ??
+        (json['bill_items'] as List<dynamic>?) ??
+        const [];
+    final items = rawItems
+        .whereType<Map<String, dynamic>>()
+        .map(OrderLineItem.fromJson)
+        .toList();
+
+    final parsedBillId = (json['bill_id'] as num?)?.toInt();
+    final parsedOrderId = (json['order_id'] as num?)?.toInt();
+    final rawId = (json['id'] ?? '').toString();
+    final resolvedId = rawId.isNotEmpty
+        ? rawId
+        : (parsedBillId != null
+            ? 'BILL-$parsedBillId'
+            : (parsedOrderId != null ? 'ORD-$parsedOrderId' : ''));
+
+    final cgst = (json['cgst'] as num?)?.toDouble() ?? 0.0;
+    final sgst = (json['sgst'] as num?)?.toDouble() ?? 0.0;
+    final tax = (json['tax'] as num?)?.toDouble() ??
+        (json['tax_amount'] as num?)?.toDouble() ??
+        (cgst + sgst);
+
+    return OrderRecord(
+      id: resolvedId,
+      billId: parsedBillId,
+      orderId: parsedOrderId,
+      billNumber: (json['bill_number'] ??
+              json['order_number'] ??
+              (resolvedId.isNotEmpty ? resolvedId : ''))
+          .toString(),
+      tableName: (json['table_name'] ??
+              json['table_number'] ??
+              (orderType == OrderType.pickup
+                  ? 'Pickup'
+                  : (orderType == OrderType.delivery ? 'Delivery' : 'Counter')))
+          .toString(),
+      customerName: (json['customer_name'] ?? 'Walk-in Guest').toString(),
+      customerPhone:
+          (json['customer_phone'] ?? json['customer_mobile'])?.toString(),
+      orderType: orderType,
+      bucket: bucket,
+      statusLabel: (json['status_label'] ??
+              (isCanc
+                  ? 'Cancelled'
+                  : (isComp
+                      ? 'Complimentary'
+                      : (bucket == BillBucket.settled
+                          ? 'Settled'
+                          : (bucket == BillBucket.hold ? 'Hold' : 'Open')))))
+          .toString(),
+      paymentMethod: paymentMethod,
+      itemsCount: (json['items_count'] as num?)?.toInt() ??
+          (json['total_items'] as num?)?.toInt() ??
+          items.fold<int>(0, (s, i) => s + i.quantity),
+      subtotal: (json['subtotal'] as num?)?.toDouble() ?? 0.0,
+      discount: (json['discount'] as num?)?.toDouble() ??
+          (json['discount_amount'] as num?)?.toDouble() ??
+          0.0,
+      tax: tax,
+      createdAt: DateTime.tryParse(
+            (json['created_at'] ?? '').toString().replaceFirst(' ', 'T'),
+          ) ??
+          DateTime.now(),
+      kotNumber: (json['kot_number'] ?? '').toString(),
+      kitchenStatus: parseKitchenStatus(
+        json['kitchen_status'] ?? json['order_status'] ?? json['status'],
+        fallbackBucket: bucket,
+      ),
+      items: items,
+      kotItems: ((json['kot_items'] as List<dynamic>?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(OrderLineItem.fromJson)
+          .toList(),
+      kotBatches: ((json['kots'] as List<dynamic>?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(KotBatch.fromJson)
+          .toList(),
+      isComplimentary: isComp,
+      isLoyalty: json['is_loyalty'] == true || json['is_loyalty'] == 1,
+      isKotSent: json['kot_sent'] == true || json['kot_sent'] == 1,
+      isCancelled: isCanc,
+    );
+  }
+
+  OrderRecord copyWith({
+    BillBucket? bucket,
+    String? statusLabel,
+    PaymentMethodType? paymentMethod,
+    int? itemsCount,
+    double? subtotal,
+    double? discount,
+    double? tax,
+    String? kotNumber,
+    KitchenStatus? kitchenStatus,
+    List<OrderLineItem>? items,
+    List<OrderLineItem>? kotItems,
+    List<KotBatch>? kotBatches,
+    bool? isComplimentary,
+    bool? isLoyalty,
+    bool? isKotSent,
+    bool? isCancelled,
+  }) {
+    return OrderRecord(
+      id: id,
+      billId: billId,
+      orderId: orderId,
+      billNumber: billNumber,
+      tableName: tableName,
+      customerName: customerName,
+      customerPhone: customerPhone,
+      orderType: orderType,
+      bucket: bucket ?? this.bucket,
+      statusLabel: statusLabel ?? this.statusLabel,
+      paymentMethod: paymentMethod ?? this.paymentMethod,
+      itemsCount: itemsCount ?? this.itemsCount,
+      subtotal: subtotal ?? this.subtotal,
+      discount: discount ?? this.discount,
+      tax: tax ?? this.tax,
+      createdAt: createdAt,
+      kotNumber: kotNumber ?? this.kotNumber,
+      kitchenStatus: kitchenStatus ?? this.kitchenStatus,
+      items: items ?? this.items,
+      kotItems: kotItems ?? this.kotItems,
+      kotBatches: kotBatches ?? this.kotBatches,
+      isComplimentary: isComplimentary ?? this.isComplimentary,
+      isLoyalty: isLoyalty ?? this.isLoyalty,
+      isKotSent: isKotSent ?? this.isKotSent,
+      isCancelled: isCancelled ?? this.isCancelled,
+    );
+  }
+}
+
+/// Logged item cancellation / bill modification event displayed on Dashboard.
+class OrderAuditEvent {
+  const OrderAuditEvent({
+    required this.orderRef,
+    required this.billNumber,
+    required this.tableName,
+    required this.eventType,
+    required this.itemName,
+    required this.oldQty,
+    required this.newQty,
+    required this.unitPrice,
+    required this.removedAmount,
+    required this.reason,
+    required this.createdAt,
+  });
+
+  final String orderRef;
+  final String billNumber;
+  final String tableName;
+  final String eventType; // 'kot_cancelled' | 'modified_order'
+  final String itemName;
+  final int oldQty;
+  final int newQty;
+  final double unitPrice;
+  final double removedAmount;
+  final String reason;
+  final DateTime createdAt;
+
+  Map<String, dynamic> toJson() => {
+        'order_ref': orderRef,
+        'bill_number': billNumber,
+        'table_name': tableName,
+        'event_type': eventType,
+        'item_name': itemName,
+        'old_qty': oldQty,
+        'new_qty': newQty,
+        'unit_price': unitPrice,
+        'removed_amount': removedAmount,
+        'reason': reason,
+        'created_at': createdAt.toIso8601String(),
+      };
+
+  factory OrderAuditEvent.fromJson(Map<String, dynamic> json) {
+    final oldQty = (json['old_qty'] as num?)?.toInt() ?? 0;
+    final newQty = (json['new_qty'] as num?)?.toInt() ?? 0;
+    final unitPrice = (json['unit_price'] as num?)?.toDouble() ?? 0.0;
+    final removed = (json['removed_amount'] as num?)?.toDouble() ??
+        ((oldQty - newQty).clamp(0, 9999) * unitPrice);
+    return OrderAuditEvent(
+      orderRef: (json['order_ref'] ?? '').toString(),
+      billNumber: (json['bill_number'] ?? '').toString(),
+      tableName: (json['table_name'] ?? '').toString(),
+      eventType: (json['event_type'] ?? 'kot_cancelled').toString(),
+      itemName: (json['item_name'] ?? 'Item').toString(),
+      oldQty: oldQty,
+      newQty: newQty,
+      unitPrice: unitPrice,
+      removedAmount: removed,
+      reason: (json['reason'] ?? '').toString(),
+      createdAt: DateTime.tryParse(
+            (json['created_at'] ?? '').toString().replaceFirst(' ', 'T'),
+          ) ??
+          DateTime.now(),
+    );
+  }
+}
+
+class HeldCartOrder {
+  const HeldCartOrder({
+    required this.id,
+    required this.outletId,
+    required this.tableId,
+    required this.tableName,
+    required this.guestCount,
+    required this.heldBy,
+    required this.heldAt,
+    required this.items,
+  });
+
+  final String id;
+  final int outletId;
+  final int tableId;
+  final String tableName;
+  final int guestCount;
+  final String heldBy;
+  final DateTime heldAt;
+  final List<OrderLineItem> items;
+
+  int get totalQty => items.fold<int>(0, (s, i) => s + i.quantity);
+
+  int get heldMinutes {
+    final diff = DateTime.now().difference(heldAt).inMinutes;
+    return diff < 0 ? 0 : diff;
+  }
+
+  HeldCartOrder copyWith({
+    int? tableId,
+    String? tableName,
+    List<OrderLineItem>? items,
+  }) {
+    return HeldCartOrder(
+      id: id,
+      outletId: outletId,
+      tableId: tableId ?? this.tableId,
+      tableName: tableName ?? this.tableName,
+      guestCount: guestCount,
+      heldBy: heldBy,
+      heldAt: heldAt,
+      items: items ?? this.items,
+    );
+  }
+
+  factory HeldCartOrder.fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['items'] as List?) ?? const [];
+    return HeldCartOrder(
+      id: (json['id'] ?? '').toString(),
+      outletId: (json['outlet_id'] as num?)?.toInt() ?? 79,
+      tableId: (json['table_id'] as num?)?.toInt() ?? 0,
+      tableName: (json['table_name'] ?? 'Table').toString(),
+      guestCount: (json['guest_count'] as num?)?.toInt() ?? 1,
+      heldBy: (json['held_by'] ?? json['staff_name'] ?? 'Staff').toString(),
+      heldAt: DateTime.tryParse(
+            (json['held_at'] ?? '').toString().replaceFirst(' ', 'T'),
+          ) ??
+          DateTime.now(),
+      items: rawItems
+          .whereType<Map>()
+          .map((e) => OrderLineItem.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+    );
+  }
+}
+
+class QrOrder {
+  const QrOrder({
+    required this.id,
+    required this.tableName,
+    required this.customerName,
+    required this.itemsSummary,
+    required this.amount,
+    required this.receivedAt,
+  });
+
+  final String id;
+  final String tableName;
+  final String customerName;
+  final String itemsSummary;
+  final double amount;
+  final String receivedAt;
+
+  static QrOrder fromJson(Map<String, dynamic> json) {
+    final rawItems = json['items'] as List<dynamic>?;
+    var summary = (json['items_summary'] ?? '').toString();
+    if (summary.isEmpty && rawItems != null) {
+      summary = rawItems
+          .whereType<Map<String, dynamic>>()
+          .map((it) =>
+              '${it['quantity'] ?? 1}x ${it['name'] ?? it['ItemName'] ?? it['item_name'] ?? 'Item'}')
+          .join(', ');
+    }
+    final created = (json['created_at'] ?? '').toString();
+    final fallbackTime =
+        created.length >= 16 ? created.substring(11, 16) : created;
+    return QrOrder(
+      id: (json['id'] ?? json['order_id'] ?? '').toString(),
+      tableName:
+          (json['table_name'] ?? json['table_number'] ?? 'QR Table').toString(),
+      customerName: (json['customer_name'] ?? 'QR Guest').toString(),
+      itemsSummary: summary,
+      amount: (json['amount'] as num?)?.toDouble() ??
+          (json['total'] as num?)?.toDouble() ??
+          0.0,
+      receivedAt: (json['received_at'] ?? fallbackTime).toString(),
+    );
+  }
+}
+
+class TrendPoint {
+  const TrendPoint({
+    required this.label,
+    required this.revenue,
+    required this.orders,
+  });
+
+  final String label;
+  final double revenue;
+  final int orders;
+}
+
+class FloorStats {
+  const FloorStats({
+    required this.totalTables,
+    required this.availableTables,
+    required this.billRequested,
+    required this.expectingVacant,
+    required this.occupiedTables,
+    required this.holdTables,
+    required this.reservedTables,
+  });
+
+  final int totalTables;
+  final int availableTables;
+  final int billRequested;
+  final int expectingVacant;
+  final int occupiedTables;
+  final int holdTables;
+  final int reservedTables;
+
+  int get occupancyRate =>
+      totalTables == 0 ? 0 : ((occupiedTables / totalTables) * 100).round();
+}
+
+class MockData {
+  static const FloorStats floorStats = FloorStats(
+    totalTables: 16,
+    availableTables: 7,
+    billRequested: 2,
+    expectingVacant: 2,
+    occupiedTables: 6,
+    holdTables: 1,
+    reservedTables: 2,
+  );
+
+  static List<QrOrder> initialQrOrders() {
+    return const [
+      QrOrder(
+        id: 'QR-204',
+        tableName: 'Table 4',
+        customerName: 'Aarav Patel',
+        itemsSummary: '2x Paneer Tikka, 3x Butter Naan, 2x Masala Chaas',
+        amount: 940.00,
+        receivedAt: '1:42 PM',
+      ),
+      QrOrder(
+        id: 'QR-205',
+        tableName: 'Table 9',
+        customerName: 'Neha Shah',
+        itemsSummary: '1x Veg Hakka Noodles, 1x Manchurian Dry, 2x Lime Soda',
+        amount: 685.00,
+        receivedAt: '1:46 PM',
+      ),
+    ];
+  }
+
+  static List<OrderRecord> initialOrders() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+
+    return [
+      OrderRecord(
+        id: 'ORD-1041',
+        billNumber: 'LR-1041',
+        kotNumber: 'KOT-1041',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Table 2',
+        customerName: 'Rohan Mehta',
+        orderType: OrderType.dineIn,
+        bucket: BillBucket.settled,
+        statusLabel: 'Settled',
+        paymentMethod: PaymentMethodType.upi,
+        itemsCount: 5,
+        subtotal: 1420,
+        discount: 100,
+        tax: 66,
+        createdAt: today.add(const Duration(hours: 11, minutes: 20)),
+        items: const [
+          OrderLineItem(name: 'Paneer Tikka', quantity: 2, unitPrice: 320),
+          OrderLineItem(name: 'Butter Chicken', quantity: 1, unitPrice: 410),
+          OrderLineItem(name: 'Garlic Naan', quantity: 2, unitPrice: 185),
+        ],
+      ),
+      OrderRecord(
+        id: 'ORD-1042',
+        billNumber: 'LR-1042',
+        kotNumber: 'KOT-1042',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Pickup',
+        customerName: 'Kavya Joshi',
+        customerPhone: '+91 98765 43210',
+        orderType: OrderType.pickup,
+        bucket: BillBucket.settled,
+        statusLabel: 'Settled',
+        paymentMethod: PaymentMethodType.cash,
+        itemsCount: 3,
+        subtotal: 640,
+        discount: 0,
+        tax: 32,
+        createdAt: today.add(const Duration(hours: 12, minutes: 5)),
+        items: const [
+          OrderLineItem(name: 'Dal Makhani', quantity: 1, unitPrice: 280),
+          OrderLineItem(name: 'Masala Chaas', quantity: 2, unitPrice: 180),
+        ],
+      ),
+      OrderRecord(
+        id: 'ORD-1043',
+        billNumber: 'LR-1043',
+        kotNumber: 'KOT-1043',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Delivery',
+        customerName: 'Siddharth Rao',
+        customerPhone: '+91 98250 11223',
+        orderType: OrderType.delivery,
+        bucket: BillBucket.settled,
+        statusLabel: 'Settled',
+        paymentMethod: PaymentMethodType.online,
+        itemsCount: 4,
+        subtotal: 1180,
+        discount: 80,
+        tax: 55,
+        createdAt: today.add(const Duration(hours: 12, minutes: 35)),
+        items: const [
+          OrderLineItem(name: 'Veg Biryani', quantity: 2, unitPrice: 310),
+          OrderLineItem(name: 'Dal Makhani', quantity: 2, unitPrice: 280),
+        ],
+      ),
+      OrderRecord(
+        id: 'ORD-1044',
+        billNumber: 'LR-1044',
+        kotNumber: 'KOT-1044',
+        kitchenStatus: KitchenStatus.newOrder,
+        tableName: 'Table 5',
+        customerName: 'Priya Desai',
+        orderType: OrderType.dineIn,
+        bucket: BillBucket.recent,
+        statusLabel: 'Open',
+        paymentMethod: PaymentMethodType.due,
+        itemsCount: 6,
+        subtotal: 1850,
+        discount: 150,
+        tax: 85,
+        createdAt: today.add(const Duration(hours: 13, minutes: 10)),
+        items: const [
+          OrderLineItem(name: 'Butter Chicken', quantity: 2, unitPrice: 410),
+          OrderLineItem(name: 'Paneer Tikka', quantity: 2, unitPrice: 320),
+          OrderLineItem(name: 'Garlic Naan', quantity: 2, unitPrice: 195),
+        ],
+      ),
+      OrderRecord(
+        id: 'ORD-1045',
+        billNumber: 'LR-1045',
+        kotNumber: 'KOT-1045',
+        kitchenStatus: KitchenStatus.cooking,
+        tableName: 'Table 7',
+        customerName: 'Vikram Kulkarni',
+        orderType: OrderType.dineIn,
+        bucket: BillBucket.hold,
+        statusLabel: 'Hold',
+        paymentMethod: PaymentMethodType.due,
+        itemsCount: 4,
+        subtotal: 980,
+        discount: 0,
+        tax: 49,
+        createdAt: today.add(const Duration(hours: 13, minutes: 25)),
+        items: const [
+          OrderLineItem(name: 'Veg Biryani', quantity: 2, unitPrice: 310),
+          OrderLineItem(name: 'Masala Chaas', quantity: 2, unitPrice: 180),
+        ],
+      ),
+      OrderRecord(
+        id: 'ORD-1046',
+        billNumber: 'LR-1046',
+        kotNumber: 'KOT-1046',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Table 1',
+        customerName: 'Ananya Verma',
+        orderType: OrderType.dineIn,
+        bucket: BillBucket.settled,
+        statusLabel: 'Complimentary',
+        paymentMethod: PaymentMethodType.cash,
+        itemsCount: 2,
+        subtotal: 420,
+        discount: 0,
+        tax: 0,
+        createdAt: today.add(const Duration(hours: 13, minutes: 30)),
+        isComplimentary: true,
+      ),
+      OrderRecord(
+        id: 'ORD-1047',
+        billNumber: 'LR-1047',
+        tableName: 'Pickup',
+        customerName: 'Devansh Shah',
+        orderType: OrderType.pickup,
+        bucket: BillBucket.recent,
+        statusLabel: 'Cancelled',
+        paymentMethod: PaymentMethodType.upi,
+        itemsCount: 2,
+        subtotal: 510,
+        discount: 0,
+        tax: 0,
+        createdAt: today.add(const Duration(hours: 13, minutes: 40)),
+        isCancelled: true,
+      ),
+      OrderRecord(
+        id: 'ORD-1039',
+        billNumber: 'LR-1039',
+        kotNumber: 'KOT-1039',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Table 3',
+        customerName: 'Meera Nair',
+        orderType: OrderType.dineIn,
+        bucket: BillBucket.settled,
+        statusLabel: 'Settled',
+        paymentMethod: PaymentMethodType.card,
+        itemsCount: 7,
+        subtotal: 2340,
+        discount: 200,
+        tax: 107,
+        createdAt: today.subtract(const Duration(days: 1, hours: -19)),
+      ),
+      OrderRecord(
+        id: 'ORD-1035',
+        billNumber: 'LR-1035',
+        kotNumber: 'KOT-1035',
+        kitchenStatus: KitchenStatus.completed,
+        tableName: 'Delivery',
+        customerName: 'Arjun Kapoor',
+        orderType: OrderType.delivery,
+        bucket: BillBucket.settled,
+        statusLabel: 'Settled',
+        paymentMethod: PaymentMethodType.online,
+        itemsCount: 5,
+        subtotal: 1590,
+        discount: 90,
+        tax: 75,
+        createdAt: today.subtract(const Duration(days: 4, hours: -14)),
+      ),
+    ];
+  }
+
+  static List<TrendPoint> trendForFilter(String filter) {
+    switch (filter) {
+      case 'Yesterday':
+        return const [
+          TrendPoint(label: '10 AM', revenue: 1200, orders: 4),
+          TrendPoint(label: '12 PM', revenue: 3850, orders: 11),
+          TrendPoint(label: '2 PM', revenue: 4600, orders: 13),
+          TrendPoint(label: '5 PM', revenue: 2100, orders: 6),
+          TrendPoint(label: '8 PM', revenue: 6400, orders: 17),
+          TrendPoint(label: '10 PM', revenue: 4100, orders: 10),
+        ];
+      case 'Last 7 Days':
+        return const [
+          TrendPoint(label: 'Mon', revenue: 14200, orders: 38),
+          TrendPoint(label: 'Tue', revenue: 15800, orders: 42),
+          TrendPoint(label: 'Wed', revenue: 17100, orders: 46),
+          TrendPoint(label: 'Thu', revenue: 16400, orders: 44),
+          TrendPoint(label: 'Fri', revenue: 22900, orders: 61),
+          TrendPoint(label: 'Sat', revenue: 28400, orders: 74),
+          TrendPoint(label: 'Sun', revenue: 25600, orders: 68),
+        ];
+      case 'This Month':
+        return const [
+          TrendPoint(label: 'Wk 1', revenue: 112000, orders: 295),
+          TrendPoint(label: 'Wk 2', revenue: 128500, orders: 334),
+          TrendPoint(label: 'Wk 3', revenue: 119400, orders: 312),
+          TrendPoint(label: 'Wk 4', revenue: 141200, orders: 368),
+        ];
+      default:
+        return const [
+          TrendPoint(label: '10 AM', revenue: 950, orders: 3),
+          TrendPoint(label: '11 AM', revenue: 1820, orders: 5),
+          TrendPoint(label: '12 PM', revenue: 4120, orders: 11),
+          TrendPoint(label: '1 PM', revenue: 5480, orders: 14),
+          TrendPoint(label: '2 PM', revenue: 3890, orders: 10),
+          TrendPoint(label: '3 PM', revenue: 2240, orders: 6),
+        ];
+    }
+  }
+}
+
+class BogoEvaluation {
+  const BogoEvaluation({
+    required this.isEligible,
+    required this.discount,
+    required this.missingQty,
+    required this.itemsSummary,
+    required this.missingMessage,
+  });
+
+  final bool isEligible;
+  final double discount;
+  final int missingQty;
+  final String itemsSummary;
+  final String missingMessage;
+}
+
+class BogoOfferRule {
+  const BogoOfferRule({
+    required this.id,
+    required this.name,
+    required this.buyQty,
+    required this.getQty,
+    required this.itemIds,
+    this.enabled = true,
+  });
+
+  final String id;
+  final String name;
+  final int buyQty;
+  final int getQty;
+  final List<int> itemIds;
+  final bool enabled;
+
+  int get cycleSize => (buyQty < 1 ? 1 : buyQty) + (getQty < 1 ? 1 : getQty);
+
+  String get subtitlePrefix => 'Buy $buyQty get $getQty free';
+
+  BogoOfferRule copyWith({
+    String? name,
+    int? buyQty,
+    int? getQty,
+    List<int>? itemIds,
+    bool? enabled,
+  }) {
+    return BogoOfferRule(
+      id: id,
+      name: name ?? this.name,
+      buyQty: buyQty ?? this.buyQty,
+      getQty: getQty ?? this.getQty,
+      itemIds: itemIds ?? this.itemIds,
+      enabled: enabled ?? this.enabled,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'buyQty': buyQty,
+        'getQty': getQty,
+        'itemIds': itemIds,
+        'enabled': enabled,
+      };
+
+  factory BogoOfferRule.fromJson(Map<String, dynamic> json) {
+    final rawIds = (json['itemIds'] as List?) ?? const [];
+    return BogoOfferRule(
+      id: (json['id'] ?? '').toString(),
+      name: (json['name'] ?? 'Buy 1 Get 1').toString(),
+      buyQty: ((json['buyQty'] as num?)?.toInt() ?? 1).clamp(1, 99),
+      getQty: ((json['getQty'] as num?)?.toInt() ?? 1).clamp(1, 99),
+      itemIds: rawIds.map((e) => (e as num).toInt()).toList(),
+      enabled: json['enabled'] != false,
+    );
+  }
+
+  BogoEvaluation evaluateForCart(
+    List<OrderLineItem> cart,
+    Map<int, String> menuNamesById,
+  ) {
+    final idSet = itemIds.toSet();
+    final matchedNames = <String>[];
+    for (final id in itemIds) {
+      final name = menuNamesById[id];
+      if (name != null) matchedNames.add(name);
+    }
+    final itemsSummary = matchedNames.length == 1
+        ? matchedNames.first
+        : '${itemIds.length} item${itemIds.length == 1 ? '' : 's'}';
+
+    if (itemIds.isEmpty) {
+      return BogoEvaluation(
+        isEligible: false,
+        discount: 0,
+        missingQty: cycleSize,
+        itemsSummary: '0 items',
+        missingMessage: 'No items configured for this offer',
+      );
+    }
+
+    final nameToId = <String, int>{
+      for (final e in menuNamesById.entries) e.value.toLowerCase(): e.key,
+    };
+
+    final unitPrices = <double>[];
+    for (final line in cart) {
+      var lineItemId = line.itemId ?? 0;
+      if (lineItemId <= 0) {
+        lineItemId = nameToId[line.name.toLowerCase()] ?? 0;
+      }
+      if (idSet.contains(lineItemId)) {
+        for (var q = 0; q < line.quantity; q++) {
+          unitPrices.add(line.unitPrice);
+        }
+      }
+    }
+
+    final totalQty = unitPrices.length;
+    final freeUnits = (totalQty ~/ cycleSize) * (getQty < 1 ? 1 : getQty);
+    if (freeUnits > 0) {
+      unitPrices.sort();
+      var disc = 0.0;
+      for (var i = 0; i < freeUnits && i < unitPrices.length; i++) {
+        disc += unitPrices[i];
+      }
+      return BogoEvaluation(
+        isEligible: true,
+        discount: disc,
+        missingQty: 0,
+        itemsSummary: itemsSummary,
+        missingMessage: '',
+      );
+    }
+
+    final missing = (cycleSize - totalQty).clamp(1, cycleSize);
+    final targetLabel = matchedNames.length == 1
+        ? (missing > 1 && !matchedNames.first.endsWith('s')
+            ? '${matchedNames.first}s'
+            : matchedNames.first)
+        : 'eligible item${missing > 1 ? 's' : ''}';
+    return BogoEvaluation(
+      isEligible: false,
+      discount: 0,
+      missingQty: missing,
+      itemsSummary: itemsSummary,
+      missingMessage: 'Add $missing more $targetLabel',
+    );
+  }
+}

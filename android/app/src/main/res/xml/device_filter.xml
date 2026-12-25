@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Standard USB Printer Class (Class 7) -->
+    <usb-device class="7" />
+    <!-- Common USB-to-Serial bridges & thermal printer vendors -->
+    <usb-device vendor-id="6790" />   <!-- 0x1A86 QinHeng CH340/CH341 -->
+    <usb-device vendor-id="4292" />   <!-- 0x10C4 Silicon Labs CP210x -->
+    <usb-device vendor-id="1659" />   <!-- 0x067B Prolific PL2303 -->
+    <usb-device vendor-id="1027" />   <!-- 0x0403 FTDI -->
+    <usb-device vendor-id="1155" />   <!-- 0x0483 STMicroelectronics POS -->
+    <usb-device vendor-id="1046" />   <!-- 0x0416 Winbond / Xprinter -->
+    <usb-device vendor-id="4070" />   <!-- 0x0FE6 Kontron / POS58 -->
+    <usb-device vendor-id="1208" />   <!-- 0x04B8 Epson -->
+    <usb-device vendor-id="1305" />   <!-- 0x0519 Star Micronics -->
+    <usb-device vendor-id="5380" />   <!-- 0x1504 Bixolon -->
+    <usb-device vendor-id="8401" />   <!-- 0x20D1 GPrinter / POS -->
+    <usb-device vendor-id="10473" />  <!-- 0x28E9 GigaDevice / GPrinter -->
+    <usb-device vendor-id="8137" />   <!-- 0x1FC9 NXP POS -->
+    <usb-device vendor-id="1317" />   <!-- 0x0525 PLX / Netchip -->
+</resources>

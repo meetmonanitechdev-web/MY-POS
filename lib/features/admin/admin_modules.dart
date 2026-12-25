@@ -1,0 +1,1431 @@
+import 'package:flutter/material.dart';
+import '../../core/state/app_state.dart';
+import '../../core/theme/app_theme.dart';
+import '../../core/widgets/app_toast.dart';
+import '../order_details/order_details_screen.dart';
+import 'banquet_reports_page.dart';
+import 'bogo_offers_screen.dart';
+import 'menu_management_screen.dart';
+import 'new_banquet_booking_page.dart';
+import 'report_detail_page.dart';
+import 'specialized_reports_pages.dart';
+
+/// 1. Menu & Pricing Admin Screen (standalone route wrapper around MenuManagementScreen)
+class MenuPricingScreen extends StatelessWidget {
+  const MenuPricingScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Menu & Pricing')),
+      body: const MenuManagementScreen(),
+    );
+  }
+}
+
+/// 2. Available Reports Hub (matches POS Web Reports Grid + Quick Access + Tips + Live Report Detail)
+class ReportsScreen extends StatelessWidget {
+  const ReportsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final reports = <({
+      String id,
+      String title,
+      String subtitle,
+      IconData icon,
+      Color border,
+      Color bg,
+      Color iconColor,
+    })>[
+      (
+        id: 'daily',
+        title: 'Daily Sales Report',
+        subtitle: 'View sales, orders, and metrics for a specific day',
+        icon: Icons.calendar_today_outlined,
+        border: const Color(0xFFBFDBFE),
+        bg: const Color(0xFFEFF6FF),
+        iconColor: const Color(0xFF2563EB),
+      ),
+      (
+        id: 'weekly',
+        title: 'Weekly Sales Report',
+        subtitle: 'Analyze weekly trends and daily breakdowns',
+        icon: Icons.bar_chart_rounded,
+        border: const Color(0xFFBBF7D0),
+        bg: const Color(0xFFF0FDF4),
+        iconColor: const Color(0xFF16A34A),
+      ),
+      (
+        id: 'monthly',
+        title: 'Monthly Sales Report',
+        subtitle: 'Review monthly performance and weekly patterns',
+        icon: Icons.trending_up_rounded,
+        border: const Color(0xFFE5E7EB),
+        bg: const Color(0xFFF9FAFB),
+        iconColor: const Color(0xFF4F46E5),
+      ),
+      (
+        id: 'items',
+        title: 'Item-wise Sales Report',
+        subtitle: 'Analyze sales and revenue by individual menu items',
+        icon: Icons.restaurant_menu_outlined,
+        border: const Color(0xFF99F6E4),
+        bg: const Color(0xFFF0FDFA),
+        iconColor: const Color(0xFF0D9488),
+      ),
+      (
+        id: 'payments',
+        title: 'Payment Breakdown',
+        subtitle: 'Analyze payment methods and transaction distribution',
+        icon: Icons.credit_card_outlined,
+        border: const Color(0xFFFDE68A),
+        bg: const Color(0xFFFFFBEB),
+        iconColor: const Color(0xFFD97706),
+      ),
+      (
+        id: 'staff',
+        title: 'Staff Performance',
+        subtitle: 'Track individual staff member performance metrics',
+        icon: Icons.groups_outlined,
+        border: const Color(0xFFFBCFE8),
+        bg: const Color(0xFFFDF2F8),
+        iconColor: const Color(0xFF7C3AED),
+      ),
+      (
+        id: 'hourly',
+        title: 'Hourly Distribution',
+        subtitle: 'Understand peak hours and hourly sales patterns',
+        icon: Icons.access_time_rounded,
+        border: const Color(0xFFFDE68A),
+        bg: const Color(0xFFFEFCE8),
+        iconColor: const Color(0xFFCA8A04),
+      ),
+      (
+        id: 'mod_items',
+        title: 'Item Modifications',
+        subtitle: 'Track all changes, deletions, and modifications to order items',
+        icon: Icons.edit_note_rounded,
+        border: const Color(0xFFE5E7EB),
+        bg: const Color(0xFFF8FAFC),
+        iconColor: const Color(0xFFEA580C),
+      ),
+      (
+        id: 'mod_orders',
+        title: 'Modified Orders',
+        subtitle: 'Orders whose items were changed after the bill was generated',
+        icon: Icons.edit_outlined,
+        border: const Color(0xFFFED7AA),
+        bg: const Color(0xFFFFF7ED),
+        iconColor: const Color(0xFFD97706),
+      ),
+      (
+        id: 'cancelled_kot',
+        title: 'Cancelled KOT',
+        subtitle: 'Items changed or removed after their KOT was sent to the kitchen',
+        icon: Icons.block_rounded,
+        border: const Color(0xFFFECACA),
+        bg: const Color(0xFFFEF2F2),
+        iconColor: const Color(0xFFDC2626),
+      ),
+      (
+        id: 'order_details',
+        title: 'Order Details',
+        subtitle: 'View all orders with items and modifications - expandable order details',
+        icon: Icons.list_alt_rounded,
+        border: const Color(0xFFDDD6FE),
+        bg: const Color(0xFFF5F3FF),
+        iconColor: const Color(0xFF7C3AED),
+      ),
+      (
+        id: 'order_types',
+        title: 'Order Types',
+        subtitle: 'Analyze order distribution by type (dine-in, takeaway, delivery, platforms)',
+        icon: Icons.pie_chart_outline_rounded,
+        border: const Color(0xFFA5F3FC),
+        bg: const Color(0xFFECFEFF),
+        iconColor: const Color(0xFF0891B2),
+      ),
+      (
+        id: 'complimentary',
+        title: 'Complimentary Orders',
+        subtitle: 'Track complimentary orders and their impact on revenue',
+        icon: Icons.card_giftcard_outlined,
+        border: const Color(0xFFFECACA),
+        bg: const Color(0xFFFFF1F2),
+        iconColor: const Color(0xFFE11D48),
+      ),
+      (
+        id: 'advanced',
+        title: 'Advanced Analytics',
+        subtitle: 'Custom date range with advanced filters and analytics',
+        icon: Icons.analytics_outlined,
+        border: const Color(0xFFC7D2FE),
+        bg: const Color(0xFFEEF2FF),
+        iconColor: const Color(0xFF4338CA),
+      ),
+    ];
+
+    void openReport(String id, String title, {String? presetFilter}) {
+      if (presetFilter != null) {
+        AppStateScope.of(context).setDateFilter(presetFilter);
+      }
+      final Widget page = switch (id) {
+        'order_details' => const OrderDetailsScreen(),
+        'items' => const ItemWiseSalesReportPage(),
+        'payments' => const PaymentBreakdownReportPage(),
+        'hourly' => const HourlyDistributionReportPage(),
+        'mod_items' => const ItemModificationsReportPage(),
+        'mod_orders' => const AuditSummaryReportPage(isCancelledKot: false),
+        'cancelled_kot' => const AuditSummaryReportPage(isCancelledKot: true),
+        'order_types' => const OrderTypesReportPage(),
+        _ => ReportDetailPage(reportId: id, title: title),
+      };
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => page),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Available Reports')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: const [
+              Icon(Icons.assignment_outlined, size: 20, color: Color(0xFF374151)),
+              SizedBox(width: 8),
+              Text(
+                'Available Reports',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final cols = constraints.maxWidth >= 900
+                  ? 3
+                  : (constraints.maxWidth >= 520 ? 2 : 1);
+              return GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: cols,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                  mainAxisExtent: 138,
+                ),
+                itemCount: reports.length,
+                itemBuilder: (_, idx) {
+                  final r = reports[idx];
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => openReport(r.id, r.title),
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: r.border, width: 1.2),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(7),
+                                decoration: BoxDecoration(
+                                  color: r.bg,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Icon(r.icon, size: 18, color: r.iconColor),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  r.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Expanded(
+                            child: Text(
+                              r.subtitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFF4B5563),
+                              ),
+                            ),
+                          ),
+                          const Text(
+                            'View Report →',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF2563EB),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFE5E7EB)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.bolt, size: 18, color: Color(0xFFD97706)),
+                    SizedBox(width: 6),
+                    Text(
+                      'Quick Access',
+                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _QuickAccessChip(
+                      label: "Today's Report",
+                      bg: const Color(0xFFDBEAFE),
+                      fg: const Color(0xFF1D4ED8),
+                      onTap: () => openReport(
+                        'daily',
+                        'Daily Sales Report',
+                        presetFilter: "Today's Overview",
+                      ),
+                    ),
+                    _QuickAccessChip(
+                      label: 'This Week',
+                      bg: const Color(0xFFDCFCE7),
+                      fg: const Color(0xFF15803D),
+                      onTap: () => openReport(
+                        'weekly',
+                        'Weekly Sales Report',
+                        presetFilter: 'Last 7 Days',
+                      ),
+                    ),
+                    _QuickAccessChip(
+                      label: 'This Month',
+                      bg: const Color(0xFFF3E8FF),
+                      fg: const Color(0xFF7E22CE),
+                      onTap: () => openReport(
+                        'monthly',
+                        'Monthly Sales Report',
+                        presetFilter: 'This Month',
+                      ),
+                    ),
+                    _QuickAccessChip(
+                      label: 'Last 30 Days',
+                      bg: const Color(0xFFFEF3C7),
+                      fg: const Color(0xFFB45309),
+                      onTap: () => openReport(
+                        'advanced',
+                        'Advanced Analytics',
+                        presetFilter: 'Last 7 Days',
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final tipCards = [
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEFF6FF),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFBFDBFE)),
+                  ),
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '💡 Tips for Better Analysis',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF1E3A8A),
+                        ),
+                      ),
+                      SizedBox(height: 6),
+                      Text(
+                        '• Compare daily reports to identify peak sales days\n• Review item-wise performance to optimize your menu\n• Monitor payment trends to manage cash flow effectively',
+                        style: TextStyle(fontSize: 12, color: Color(0xFF1E40AF)),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFFBEB),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFFDE68A)),
+                  ),
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '🎯 Recommended Actions',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF78350F),
+                        ),
+                      ),
+                      SizedBox(height: 6),
+                      Text(
+                        '• Export reports for detailed record keeping\n• Track cancelled KOTs & post-bill modifications\n• Check hourly patterns to schedule staff shifts',
+                        style: TextStyle(fontSize: 12, color: Color(0xFF92400E)),
+                      ),
+                    ],
+                  ),
+                ),
+              ];
+              if (constraints.maxWidth >= 650) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: tipCards[0]),
+                    const SizedBox(width: 12),
+                    Expanded(child: tipCards[1]),
+                  ],
+                );
+              }
+              return Column(
+                children: [
+                  tipCards[0],
+                  const SizedBox(height: 10),
+                  tipCards[1],
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickAccessChip extends StatelessWidget {
+  const _QuickAccessChip({
+    required this.label,
+    required this.bg,
+    required this.fg,
+    required this.onTap,
+  });
+
+  final String label;
+  final Color bg;
+  final Color fg;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: fg,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 3. Tax & Discounts Screen (GST %, BOGO shortcut)
+class TaxDiscountsScreen extends StatelessWidget {
+  const TaxDiscountsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppStateScope.of(context);
+    const rates = [0.0, 0.05, 0.12, 0.18];
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Tax & Discounts')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          _SeparateGstCard(
+            cgstRate: state.cgstRate,
+            sgstRate: state.sgstRate,
+            onChanged: (cgst, sgst) {
+              state.setCgstSgst(cgst: cgst, sgst: sgst);
+              showAppToast(
+                context,
+                'Tax updated: CGST ${(cgst * 100).toStringAsFixed(1)}% + SGST ${(sgst * 100).toStringAsFixed(1)}%',
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Quick Total GST Presets (${(state.taxRate * 100).toStringAsFixed(1)}%)',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    children: rates.map((r) {
+                      final pct = (r * 100).round();
+                      return ChoiceChip(
+                        label: Text('$pct% GST'),
+                        selected: (state.taxRate - r).abs() < 0.001,
+                        onSelected: (_) {
+                          state.setTaxRate(r);
+                          showAppToast(context, 'GST set to $pct%');
+                        },
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.card_giftcard, color: Color(0xFFDC2626)),
+              title: const Text(
+                'BOGO Offers',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                '${state.bogoOffers.length} rule(s) configured',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const BogoOffersScreen(),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 4. Staff & Roles Screen
+class StaffRolesScreen extends StatefulWidget {
+  const StaffRolesScreen({super.key});
+
+  @override
+  State<StaffRolesScreen> createState() => _StaffRolesScreenState();
+}
+
+class _StaffRolesScreenState extends State<StaffRolesScreen> {
+  List<Map<String, dynamic>> _staff = const [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final list = await AppStateScope.of(context).fetchStaffAdmin();
+    if (!mounted) return;
+    setState(() {
+      _staff = list;
+      _loading = false;
+    });
+  }
+
+  Future<void> _addStaffDialog() async {
+    final nameCtrl = TextEditingController();
+    final phoneCtrl = TextEditingController();
+    var role = 'Waiter';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => StatefulBuilder(
+        builder: (dCtx, setD) => AlertDialog(
+          title: const Text('Add Staff Member'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Full Name *',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: phoneCtrl,
+                keyboardType: TextInputType.phone,
+                decoration: const InputDecoration(
+                  labelText: 'Phone Number',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                initialValue: role,
+                decoration: const InputDecoration(
+                  labelText: 'Role',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: const ['Owner', 'Manager', 'Cashier', 'Waiter', 'Kitchen']
+                    .map((r) => DropdownMenuItem(value: r, child: Text(r)))
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) setD(() => role = v);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dCtx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dCtx).pop(true),
+              child: const Text('Add'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (ok == true && nameCtrl.text.trim().isNotEmpty && mounted) {
+      await AppStateScope.of(context).createStaffAdmin(
+        name: nameCtrl.text.trim(),
+        role: role,
+        phone: phoneCtrl.text.trim(),
+      );
+      if (mounted) {
+        showAppToast(context, '${nameCtrl.text.trim()} added');
+        await _load();
+      }
+    }
+    nameCtrl.dispose();
+    phoneCtrl.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Staff & Roles'),
+        actions: [
+          FilledButton.icon(
+            onPressed: _addStaffDialog,
+            icon: const Icon(Icons.person_add_outlined, size: 18),
+            label: const Text('Add'),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.primaryOrange,
+              foregroundColor: Colors.white,
+            ),
+          ),
+          const SizedBox(width: 12),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView.separated(
+              padding: const EdgeInsets.all(16),
+              itemCount: _staff.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (context, idx) {
+                final s = _staff[idx];
+                final active = (s['status'] ?? 'active') == 'active';
+                return Card(
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      child: Text(
+                        (s['name'] ?? 'S').toString().characters.first.toUpperCase(),
+                      ),
+                    ),
+                    title: Text(
+                      (s['name'] ?? 'Staff').toString(),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: Text(
+                      '${s['role'] ?? 'Staff'}${(s['phone'] ?? '').toString().isNotEmpty ? ' • ${s['phone']}' : ''}',
+                    ),
+                    trailing: Switch(
+                      value: active,
+                      onChanged: (v) async {
+                        final id = (s['id'] as num?)?.toInt() ?? 0;
+                        if (id > 0) {
+                          await AppStateScope.of(context).updateStaffAdmin(
+                            id,
+                            status: v ? 'active' : 'inactive',
+                          );
+                          await _load();
+                        }
+                      },
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+/// 5. Banquet Management Screen (6 KPI Cards + Interactive Monthly Calendar + Selected Date Bookings)
+class BanquetManagementScreen extends StatefulWidget {
+  const BanquetManagementScreen({super.key});
+
+  @override
+  State<BanquetManagementScreen> createState() =>
+      _BanquetManagementScreenState();
+}
+
+class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
+  List<Map<String, dynamic>> _bookings = const [];
+  bool _loading = true;
+  late DateTime _visibleMonth;
+  DateTime? _selectedDate;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _visibleMonth = DateTime(now.year, now.month, 1);
+    _selectedDate = DateTime(now.year, now.month, now.day);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final list = await AppStateScope.of(context).fetchBanquetsAdmin();
+    if (!mounted) return;
+    setState(() {
+      _bookings = list;
+      _loading = false;
+    });
+  }
+
+  String _isoDate(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  Future<void> _openNewBookingPage({DateTime? initialDate}) async {
+    final created = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => NewBanquetBookingPage(
+          initialDate: initialDate ?? _selectedDate ?? DateTime.now(),
+        ),
+      ),
+    );
+    if (created == true && mounted) {
+      await _load();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const monthNames = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
+    final active = _bookings.where((b) => b['status'] != 'Cancelled').toList();
+    final cancelled = _bookings.where((b) => b['status'] == 'Cancelled').toList();
+    final totalEstimated = active.fold<double>(
+      0,
+      (s, b) => s + ((b['package_amount'] as num?)?.toDouble() ?? 0.0),
+    );
+    final advanceCollected = active.fold<double>(
+      0,
+      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+    );
+    final totalCollected = active.fold<double>(0, (s, b) {
+      final pkg = (b['package_amount'] as num?)?.toDouble() ?? 0.0;
+      final adv = (b['advance_paid'] as num?)?.toDouble() ?? 0.0;
+      return s + (b['status'] == 'Completed' ? pkg : adv);
+    });
+    final pendingAmt = (totalEstimated - totalCollected).clamp(0.0, totalEstimated);
+    final confirmedCount = active.where((b) => b['status'] == 'Confirmed').length;
+    final refundedAmt = cancelled.fold<double>(
+      0,
+      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+    );
+
+    final kpiCards = [
+      (
+        'Total Estimated',
+        '₹${totalEstimated.toStringAsFixed(2)}',
+        'Bookings: ${_bookings.length}',
+        const Color(0xFFEFF6FF),
+        const Color(0xFFBFDBFE),
+        const Color(0xFF1D4ED8),
+      ),
+      (
+        'Total Collected',
+        '₹${totalCollected.toStringAsFixed(2)}',
+        '✓ $confirmedCount confirmed',
+        const Color(0xFFF0FDF4),
+        const Color(0xFFBBF7D0),
+        const Color(0xFF15803D),
+      ),
+      (
+        'Advance Collected',
+        '₹${advanceCollected.toStringAsFixed(2)}',
+        'First payment received',
+        const Color(0xFFEEF2FF),
+        const Color(0xFFC7D2FE),
+        const Color(0xFF4338CA),
+      ),
+      (
+        'Pending Amount',
+        '₹${pendingAmt.toStringAsFixed(2)}',
+        'Still to be collected',
+        const Color(0xFFFFFBEB),
+        const Color(0xFFFDE68A),
+        const Color(0xFFD97706),
+      ),
+      (
+        'Cancelled Bookings',
+        '${cancelled.length}',
+        'Refunded: ₹${refundedAmt.toStringAsFixed(2)}',
+        const Color(0xFFFEF2F2),
+        const Color(0xFFFECACA),
+        const Color(0xFFDC2626),
+      ),
+      (
+        'Refunded Amount',
+        '₹${refundedAmt.toStringAsFixed(2)}',
+        'From cancelled bookings',
+        const Color(0xFFF5F3FF),
+        const Color(0xFFDDD6FE),
+        const Color(0xFF7C3AED),
+      ),
+    ];
+
+    final byDate = <String, List<Map<String, dynamic>>>{};
+    for (final b in _bookings) {
+      final d = (b['event_date'] ?? '').toString();
+      if (d.isNotEmpty) {
+        byDate.putIfAbsent(d, () => []).add(b);
+      }
+    }
+
+    final selKey = _selectedDate != null ? _isoDate(_selectedDate!) : null;
+    final dayBookings = selKey != null
+        ? (byDate[selKey] ?? const <Map<String, dynamic>>[])
+        : _bookings;
+
+    // Build 6-week calendar cells starting Sunday
+    final firstDay = _visibleMonth;
+    final leadingBlanks = firstDay.weekday % 7; // Sunday = 0
+    final gridStart = firstDay.subtract(Duration(days: leadingBlanks));
+    final cells = List<DateTime>.generate(
+      42,
+      (i) => gridStart.add(Duration(days: i)),
+    );
+
+    final calendarCard = Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${monthNames[_visibleMonth.month - 1]} ${_visibleMonth.year}',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.chevron_left),
+                onPressed: () => setState(() {
+                  _visibleMonth = DateTime(
+                    _visibleMonth.year,
+                    _visibleMonth.month - 1,
+                    1,
+                  );
+                }),
+              ),
+              IconButton(
+                icon: const Icon(Icons.chevron_right),
+                onPressed: () => setState(() {
+                  _visibleMonth = DateTime(
+                    _visibleMonth.year,
+                    _visibleMonth.month + 1,
+                    1,
+                  );
+                }),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: const ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+                .map(
+                  (d) => Expanded(
+                    child: Center(
+                      child: Text(
+                        d,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF4B5563),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+          const SizedBox(height: 8),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 7,
+              crossAxisSpacing: 6,
+              mainAxisSpacing: 6,
+              childAspectRatio: 1.0,
+            ),
+            itemCount: cells.length,
+            itemBuilder: (_, idx) {
+              final cellDate = cells[idx];
+              final inMonth = cellDate.month == _visibleMonth.month;
+              final key = _isoDate(cellDate);
+              final dayList = byDate[key] ?? const [];
+              final isSelected = selKey == key;
+
+              Color? dotColor;
+              if (dayList.isNotEmpty) {
+                final b = dayList.first;
+                final pkg = (b['package_amount'] as num?)?.toDouble() ?? 0.0;
+                final adv = (b['advance_paid'] as num?)?.toDouble() ?? 0.0;
+                if (b['status'] == 'Completed' || (pkg > 0 && adv >= pkg)) {
+                  dotColor = const Color(0xFF16A34A);
+                } else if (adv > 0) {
+                  dotColor = const Color(0xFFD97706);
+                } else {
+                  dotColor = const Color(0xFFDC2626);
+                }
+              }
+
+              return InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => setState(() => _selectedDate = cellDate),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: isSelected
+                        ? const Color(0xFFEFF6FF)
+                        : (inMonth ? Colors.white : const Color(0xFFF3F4F6)),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isSelected
+                          ? const Color(0xFF2563EB)
+                          : (inMonth
+                              ? const Color(0xFFE5E7EB)
+                              : const Color(0xFF93C5FD)),
+                      width: isSelected ? 1.6 : 1,
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '${cellDate.day}',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight:
+                              isSelected ? FontWeight.w800 : FontWeight.w600,
+                          color: inMonth
+                              ? const Color(0xFF111827)
+                              : const Color(0xFF9CA3AF),
+                        ),
+                      ),
+                      if (dotColor != null) ...[
+                        const SizedBox(height: 3),
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: dotColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          const Wrap(
+            spacing: 14,
+            children: [
+              _LegendDot(color: Color(0xFF16A34A), label: 'Paid'),
+              _LegendDot(color: Color(0xFFD97706), label: 'Partial'),
+              _LegendDot(color: Color(0xFFDC2626), label: 'Unpaid'),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    final bookingsPanel = Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  selKey != null ? 'Bookings • $selKey' : 'Select a date',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: () => _openNewBookingPage(),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF2563EB),
+                  foregroundColor: Colors.white,
+                ),
+                icon: const Icon(Icons.add, size: 17),
+                label: const Text('New Booking'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (dayBookings.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: Text(
+                  'No bookings on this date.',
+                  style: TextStyle(color: Color(0xFF6B7280)),
+                ),
+              ),
+            )
+          else
+            ...dayBookings.map((b) {
+              final status = (b['status'] ?? 'Confirmed').toString();
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${b['customer_name']} • ${b['hall_name']}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                          Chip(label: Text(status)),
+                        ],
+                      ),
+                      Text(
+                        'Guests: ${b['guest_count']} • Package: ₹${((b['package_amount'] as num?) ?? 0).toStringAsFixed(0)} • Advance: ₹${((b['advance_paid'] as num?) ?? 0).toStringAsFixed(0)}',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF4B5563),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        children: ['Confirmed', 'Completed', 'Cancelled']
+                            .where((s) => s != status)
+                            .map(
+                              (s) => OutlinedButton(
+                                onPressed: () async {
+                                  await AppStateScope.of(context)
+                                      .updateBanquetStatusAdmin(
+                                    b['id'].toString(),
+                                    s,
+                                  );
+                                  await _load();
+                                },
+                                child: Text(s),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Banquet Management'),
+        actions: [
+          FilledButton.icon(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => BanquetReportsPage(bookings: _bookings),
+              ),
+            ),
+            icon: const Icon(Icons.bar_chart, size: 17),
+            label: const Text('View Reports'),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF2563EB),
+              foregroundColor: Colors.white,
+            ),
+          ),
+          const SizedBox(width: 12),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final cols = constraints.maxWidth >= 1000
+                        ? 6
+                        : (constraints.maxWidth >= 600 ? 3 : 2);
+                    return GridView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: cols,
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                        mainAxisExtent: 102,
+                      ),
+                      itemCount: kpiCards.length,
+                      itemBuilder: (_, idx) {
+                        final (title, val, sub, bg, border, fg) = kpiCards[idx];
+                        return Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: bg,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF374151),
+                                ),
+                              ),
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  val,
+                                  style: TextStyle(
+                                    fontSize: 19,
+                                    fontWeight: FontWeight.w800,
+                                    color: fg,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                sub,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: Color(0xFF6B7280),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+                const SizedBox(height: 14),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    if (constraints.maxWidth >= 780) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(flex: 6, child: calendarCard),
+                          const SizedBox(width: 14),
+                          Expanded(flex: 4, child: bookingsPanel),
+                        ],
+                      );
+                    }
+                    return Column(
+                      children: [
+                        calendarCard,
+                        const SizedBox(height: 14),
+                        bookingsPanel,
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+class _LegendDot extends StatelessWidget {
+  const _LegendDot({required this.color, required this.label});
+
+  final Color color;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 8,
+          height: 8,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: const TextStyle(fontSize: 12, color: Color(0xFF4B5563)),
+        ),
+      ],
+    );
+  }
+}
+
+class _SeparateGstCard extends StatefulWidget {
+  const _SeparateGstCard({
+    required this.cgstRate,
+    required this.sgstRate,
+    required this.onChanged,
+  });
+
+  final double cgstRate;
+  final double sgstRate;
+  final void Function(double cgst, double sgst) onChanged;
+
+  @override
+  State<_SeparateGstCard> createState() => _SeparateGstCardState();
+}
+
+class _SeparateGstCardState extends State<_SeparateGstCard> {
+  late final TextEditingController _cgstCtrl;
+  late final TextEditingController _sgstCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _cgstCtrl = TextEditingController(
+      text: (widget.cgstRate * 100).toStringAsFixed(1),
+    );
+    _sgstCtrl = TextEditingController(
+      text: (widget.sgstRate * 100).toStringAsFixed(1),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _SeparateGstCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if ((oldWidget.cgstRate - widget.cgstRate).abs() > 0.0001) {
+      _cgstCtrl.text = (widget.cgstRate * 100).toStringAsFixed(1);
+    }
+    if ((oldWidget.sgstRate - widget.sgstRate).abs() > 0.0001) {
+      _sgstCtrl.text = (widget.sgstRate * 100).toStringAsFixed(1);
+    }
+  }
+
+  @override
+  void dispose() {
+    _cgstCtrl.dispose();
+    _sgstCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalPct = ((widget.cgstRate + widget.sgstRate) * 100).toStringAsFixed(1);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'CGST & SGST Settings (Total: $totalPct%)',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Set CGST % and SGST % independently for all Dine-In, Pickup, and Delivery bills.',
+              style: TextStyle(fontSize: 12.5, color: Color(0xFF6B7280)),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _cgstCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'CGST (%)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _sgstCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'SGST (%)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'CGST Quick Presets',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: [0.0, 0.025, 0.06, 0.09, 0.14].map((r) {
+                final pct = (r * 100).toStringAsFixed(r == 0.025 ? 1 : 0);
+                return ChoiceChip(
+                  label: Text('CGST $pct%'),
+                  selected: (widget.cgstRate - r).abs() < 0.0005,
+                  onSelected: (_) => widget.onChanged(r, widget.sgstRate),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'SGST Quick Presets',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              children: [0.0, 0.025, 0.06, 0.09, 0.14].map((r) {
+                final pct = (r * 100).toStringAsFixed(r == 0.025 ? 1 : 0);
+                return ChoiceChip(
+                  label: Text('SGST $pct%'),
+                  selected: (widget.sgstRate - r).abs() < 0.0005,
+                  onSelected: (_) => widget.onChanged(widget.cgstRate, r),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: () {
+                  final cgstPct = double.tryParse(_cgstCtrl.text.trim()) ?? 0.0;
+                  final sgstPct = double.tryParse(_sgstCtrl.text.trim()) ?? 0.0;
+                  widget.onChanged(
+                    (cgstPct / 100.0).clamp(0.0, 0.15),
+                    (sgstPct / 100.0).clamp(0.0, 0.15),
+                  );
+                },
+                child: const Text('Apply CGST & SGST'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
