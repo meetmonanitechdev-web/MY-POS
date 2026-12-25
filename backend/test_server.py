@@ -493,6 +493,57 @@ class LiveRestroBackendTest(unittest.TestCase):
         self.assertEqual(s2_st, 200)
         self.assertTrue(s2_resp.get("already_settled", False))
 
+    def test_merge_and_shift_tables(self) -> None:
+        _, tbls_resp = self._request("GET", "/api/v1/tables?outlet_id=79")
+        tables = tbls_resp["tables"]
+        t1, t2, t3 = tables[0], tables[1], tables[2]
+
+        # Create KOT orders on t1 and t2
+        st1, _ = self._request(
+            "POST",
+            "/api/v1/orders",
+            {
+                "outlet_id": 79,
+                "table_id": t1["id"],
+                "table_name": t1["name"],
+                "order_type": "dine_in",
+                "items": [{"name": "Masala Papad", "quantity": 1, "price": 50.0}],
+                "action": "kot",
+            },
+        )
+        self.assertEqual(st1, 201)
+        st2, _ = self._request(
+            "POST",
+            "/api/v1/orders",
+            {
+                "outlet_id": 79,
+                "table_id": t2["id"],
+                "table_name": t2["name"],
+                "order_type": "dine_in",
+                "items": [{"name": "Paneer Tikka", "quantity": 1, "price": 200.0}],
+                "action": "kot",
+            },
+        )
+        self.assertEqual(st2, 201)
+
+        # Merge t1 into t2
+        mst, mresp = self._request(
+            "POST",
+            "/api/v1/tables/merge",
+            {"source_table_ids": [t1["id"]], "target_table_id": t2["id"]},
+        )
+        self.assertEqual(mst, 200)
+        self.assertTrue(mresp.get("ok"))
+
+        # Shift t2 into t3
+        sst, sresp = self._request(
+            "POST",
+            "/api/v1/tables/shift",
+            {"source_table_id": t2["id"], "target_table_id": t3["id"]},
+        )
+        self.assertEqual(sst, 200)
+        self.assertTrue(sresp.get("ok"))
+
 
 if __name__ == "__main__":
     unittest.main()

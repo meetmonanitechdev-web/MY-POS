@@ -36,6 +36,8 @@ def ensure_schema(db_path: Path | None = None) -> None:
             ("bills", "is_loyalty", "INTEGER DEFAULT 0"),
             ("orders", "kot_sent", "INTEGER DEFAULT 0"),
             ("bills", "kot_sent", "INTEGER DEFAULT 0"),
+            ("orders", "split_payments_json", "TEXT DEFAULT '[]'"),
+            ("bills", "split_payments_json", "TEXT DEFAULT '[]'"),
             ("kots", "items_json", "TEXT"),
             ("admin_menu_items", "item_code", "TEXT DEFAULT ''"),
             ("admin_menu_items", "cost_price", "REAL DEFAULT 0"),
@@ -911,6 +913,7 @@ def query_orders(
           b.is_complimentary,
           COALESCE(b.is_loyalty, 0) AS is_loyalty,
           COALESCE(b.kot_sent, 0) AS kot_sent,
+          COALESCE(b.split_payments_json, '[]') AS split_payments_json,
           b.created_at,
           o.status AS order_status,
           o.order_type,
@@ -969,6 +972,7 @@ def query_orders(
           b.is_complimentary,
           COALESCE(b.is_loyalty, 0) AS is_loyalty,
           COALESCE(b.kot_sent, 0) AS kot_sent,
+          COALESCE(b.split_payments_json, '[]') AS split_payments_json,
           b.created_at,
           o.status AS order_status,
           o.order_type,
@@ -1138,6 +1142,7 @@ def query_orders(
                 "is_cancelled": is_cancelled,
                 "is_loyalty": int(r["is_loyalty"] or 0) == 1,
                 "kot_sent": int(r["kot_sent"] or 0) == 1 or bool(r["kot_number"]),
+                "split_payments": _safe_json_list(r["split_payments_json"]) if "split_payments_json" in r.keys() else [],
             }
         )
 

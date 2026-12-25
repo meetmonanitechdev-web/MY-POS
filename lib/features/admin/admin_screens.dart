@@ -25,6 +25,12 @@ class AdminScreen extends StatelessWidget {
         AppTheme.mintAccent,
       ),
       (
+        'Combo Meals',
+        Icons.fastfood_outlined,
+        const Color(0xFFEDE9FE),
+        const Color(0xFF7C3AED),
+      ),
+      (
         'Staff & Roles',
         Icons.badge_outlined,
         AppTheme.periwinkleBg,

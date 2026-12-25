@@ -1179,6 +1179,7 @@ class LiveRestroApi {
     int guestCount = 1,
     String action = 'kot',
     List<OrderAuditEvent> auditEvents = const [],
+    List<Map<String, dynamic>> splitPayments = const [],
   }) async {
     final json = await _postJson(endpoints.orders, {
       'outlet_id': outletId,
@@ -1197,6 +1198,7 @@ class LiveRestroApi {
       'items': items.map((i) => i.toJson()).toList(),
       if (auditEvents.isNotEmpty)
         'audit_events': auditEvents.map((e) => e.toJson()).toList(),
+      if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
     });
     final orderJson = (json['order'] as Map<String, dynamic>?) ??
         (json['data'] as Map<String, dynamic>?) ??
@@ -1282,6 +1284,7 @@ class LiveRestroApi {
     double? taxRate,
     String? action,
     List<OrderAuditEvent> auditEvents = const [],
+    List<Map<String, dynamic>> splitPayments = const [],
   }) async {
     final billParam = _billIdParam(id);
     await _putJson(
@@ -1297,6 +1300,7 @@ class LiveRestroApi {
           'kot_items': kotItems.map((i) => i.toJson()).toList(),
         if (auditEvents.isNotEmpty)
           'audit_events': auditEvents.map((e) => e.toJson()).toList(),
+        if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
       },
     );
   }
@@ -1811,10 +1815,20 @@ class LiveRestroApi {
   }
 
   Future<void> mergeTables({
-    required int sourceTableId,
+    required List<int> sourceTableIds,
     required int targetTableId,
   }) async {
     await _postJson('/api/v1/tables/merge', {
+      'source_table_ids': sourceTableIds,
+      'target_table_id': targetTableId,
+    });
+  }
+
+  Future<void> shiftTable({
+    required int sourceTableId,
+    required int targetTableId,
+  }) async {
+    await _postJson('/api/v1/tables/shift', {
       'source_table_id': sourceTableId,
       'target_table_id': targetTableId,
     });

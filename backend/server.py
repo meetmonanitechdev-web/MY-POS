@@ -577,6 +577,8 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 self._handle_import_menu_items(conn, body)
             elif path == "/api/v1/tables/merge":
                 self._handle_merge_tables(conn, body)
+            elif path == "/api/v1/tables/shift":
+                self._handle_shift_table(conn, body)
             elif path == "/api/v1/staff":
                 self._handle_create_staff(conn, body)
             elif path == "/api/v1/banquets":
@@ -859,6 +861,11 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
         audit_events = body.get("audit_events") or []
         if audit_events:
             record_audit_events(conn, outlet_id, f"BILL-{new_bill_id}", f"LR-{new_order_id}", table_name, audit_events)
+        split_payments = body.get("split_payments")
+        if isinstance(split_payments, list) and split_payments:
+            sp_json = json.dumps(split_payments)
+            conn.execute("UPDATE orders SET split_payments_json = ? WHERE order_id = ?", (sp_json, new_order_id))
+            conn.execute("UPDATE bills SET split_payments_json = ? WHERE bill_id = ?", (sp_json, new_bill_id))
         conn.commit()
 
         created_list = query_orders(conn, outlet_id=outlet_id, limit=5)
@@ -1176,6 +1183,11 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                     "UPDATE orders SET status = 'accepted', updated_at = ? WHERE order_id = ?",
                     (ts, order_id),
                 )
+            split_payments = body.get("split_payments")
+            if isinstance(split_payments, list) and split_payments:
+                sp_json = json.dumps(split_payments)
+                conn.execute("UPDATE orders SET split_payments_json = ? WHERE order_id = ?", (sp_json, order_id))
+                conn.execute("UPDATE bills SET split_payments_json = ? WHERE bill_id = ?", (sp_json, bill_id))
         elif raw_id.startswith("ORD-"):
             order_id = int(raw_id.replace("ORD-", ""))
             o_row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
@@ -2220,20 +2232,15 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
         EVENT_BUS.notify("menu_updated", f"Updated menu item {name}")
         self._send_json({"ok": True})
 
-    def _handle_merge_tables(self, conn: sqlite3.Connection, body: dict) -> None:
+    def _handle_shift_table(self, conn: sqlite3.Connection, body: dict) -> None:
         src_id = int(body.get("source_table_id") or 0)
         dst_id = int(body.get("target_table_id") or 0)
         if src_id <= 0 or dst_id <= 0 or src_id == dst_id:
             self._send_json({"error": "Invalid source or target table"}, status=400)
             return
-        src_row = conn.execute("SELECT id, table_number FROM admin_tables WHERE id = ?", (src_id,)).fetchone()
-        dst_row = conn.execute("SELECT id, table_number FROM admin_tables WHERE id = ?", (dst_id,)).fetchone()
-        if not src_row or not dst_row:
-            self._send_json({"error": "Table not found"}, status=404)
-            return
         src_order = conn.execute(
             """
-            SELECT o.*, b.bill_id, b.bill_status, b.subtotal AS b_sub, b.tax AS b_tax, b.discount AS b_disc, b.total AS b_tot
+            SELECT o.*, b.bill_id, b.total AS b_tot
             FROM orders o
             LEFT JOIN bills b ON b.order_id = o.order_id
             WHERE o.table_id = ?
@@ -2247,57 +2254,95 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Source table has no active order"}, status=400)
             return
         src_oid = src_order["order_id"]
-        src_bid = src_order["bill_id"]
-        dst_order = conn.execute(
-            """
-            SELECT o.*, b.bill_id, b.bill_status, b.subtotal AS b_sub, b.tax AS b_tax, b.discount AS b_disc, b.total AS b_tot
-            FROM orders o
-            LEFT JOIN bills b ON b.order_id = o.order_id
-            WHERE o.table_id = ?
-              AND ((b.bill_id IS NOT NULL AND b.bill_status IN ('open', 'due'))
-                   OR (b.bill_id IS NULL AND COALESCE(o.status, 'open') NOT IN ('completed', 'settled', 'cancelled', 'served')))
-            ORDER BY o.created_at DESC, o.order_id DESC LIMIT 1
-            """,
-            (dst_id,),
-        ).fetchone()
-        if dst_order:
-            dst_oid = dst_order["order_id"]
-            dst_bid = dst_order["bill_id"]
-            conn.execute("UPDATE order_items SET order_id = ? WHERE order_id = ?", (dst_oid, src_oid))
-            conn.execute("UPDATE kots SET order_id = ?, table_id = ? WHERE order_id = ?", (dst_oid, dst_id, src_oid))
-            new_sub = float(dst_order["subtotal"] or 0) + float(src_order["subtotal"] or 0)
-            new_disc = float(dst_order["discount"] or 0) + float(src_order["discount"] or 0)
-            new_tax = float(dst_order["tax"] or 0) + float(src_order["tax"] or 0)
-            new_tot = float(dst_order["total"] or 0) + float(src_order["total"] or 0)
-            conn.execute(
-                "UPDATE orders SET subtotal = ?, discount = ?, tax = ?, total = ? WHERE order_id = ?",
-                (new_sub, new_disc, new_tax, new_tot, dst_oid),
-            )
-            conn.execute("UPDATE orders SET status = 'cancelled' WHERE order_id = ?", (src_oid,))
-            if dst_bid and src_bid:
-                conn.execute("UPDATE bill_items SET bill_id = ? WHERE bill_id = ?", (dst_bid, src_bid))
-                b_sub = float(dst_order["b_sub"] or 0) + float(src_order["b_sub"] or 0)
-                b_disc = float(dst_order["b_disc"] or 0) + float(src_order["b_disc"] or 0)
-                b_tax = float(dst_order["b_tax"] or 0) + float(src_order["b_tax"] or 0)
-                b_tot = float(dst_order["b_tot"] or 0) + float(src_order["b_tot"] or 0)
-                conn.execute(
-                    "UPDATE bills SET subtotal = ?, discount = ?, tax = ?, total = ? WHERE bill_id = ?",
-                    (b_sub, b_disc, b_tax, b_tot, dst_bid),
-                )
-                conn.execute("UPDATE bills SET bill_status = 'cancelled' WHERE bill_id = ?", (src_bid,))
-            elif src_bid:
-                conn.execute("UPDATE bills SET table_id = ?, order_id = ? WHERE bill_id = ?", (dst_id, dst_oid, src_bid))
-            merged_total = new_tot
-        else:
-            conn.execute("UPDATE orders SET table_id = ? WHERE order_id = ?", (dst_id, src_oid))
-            conn.execute("UPDATE kots SET table_id = ? WHERE order_id = ?", (dst_id, src_oid))
-            if src_bid:
-                conn.execute("UPDATE bills SET table_id = ? WHERE bill_id = ?", (dst_id, src_bid))
-            merged_total = float(src_order["b_tot"] if src_order["b_tot"] is not None else (src_order["total"] or 0.0))
+        conn.execute("UPDATE orders SET table_id = ? WHERE order_id = ?", (dst_id, src_oid))
+        amt = float(src_order["b_tot"] if src_order["b_tot"] is not None else (src_order["total"] or 0.0))
         conn.execute("UPDATE admin_tables SET table_status = 'available', running_bill = 0.0 WHERE id = ?", (src_id,))
-        conn.execute("UPDATE admin_tables SET table_status = 'running_kot', running_bill = ? WHERE id = ?", (round(merged_total, 2), dst_id))
+        conn.execute("UPDATE admin_tables SET table_status = 'running_kot', running_bill = ? WHERE id = ?", (round(amt, 2), dst_id))
         conn.commit()
-        EVENT_BUS.notify("tables_merged", f"Merged {src_row['table_number']} into {dst_row['table_number']}")
+        EVENT_BUS.notify("tables_shifted", f"Shifted table {src_id} to {dst_id}")
+        self._send_json({"ok": True})
+
+    def _handle_merge_tables(self, conn: sqlite3.Connection, body: dict) -> None:
+        dst_id = int(body.get("target_table_id") or 0)
+        raw_ids = body.get("source_table_ids")
+        src_ids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) else []
+        if not src_ids and body.get("source_table_id"):
+            src_ids = [int(body.get("source_table_id"))]
+        src_ids = [sid for sid in src_ids if sid > 0 and sid != dst_id]
+        if dst_id <= 0 or not src_ids:
+            self._send_json({"error": "Invalid source or target table"}, status=400)
+            return
+        dst_row = conn.execute("SELECT id, table_number FROM admin_tables WHERE id = ?", (dst_id,)).fetchone()
+        if not dst_row:
+            self._send_json({"error": "Target table not found"}, status=404)
+            return
+        for src_id in src_ids:
+            src_order = conn.execute(
+                """
+                SELECT o.*, b.bill_id, b.bill_status, b.subtotal AS b_sub, b.cgst AS b_cgst,
+                       b.sgst AS b_sgst, b.discount_amount AS b_disc, b.total AS b_tot
+                FROM orders o
+                LEFT JOIN bills b ON b.order_id = o.order_id
+                WHERE o.table_id = ?
+                  AND ((b.bill_id IS NOT NULL AND b.bill_status IN ('open', 'due'))
+                       OR (b.bill_id IS NULL AND COALESCE(o.status, 'open') NOT IN ('completed', 'settled', 'cancelled', 'served')))
+                ORDER BY o.created_at DESC, o.order_id DESC LIMIT 1
+                """,
+                (src_id,),
+            ).fetchone()
+            if not src_order:
+                continue
+            src_oid = src_order["order_id"]
+            src_bid = src_order["bill_id"]
+            dst_order = conn.execute(
+                """
+                SELECT o.*, b.bill_id, b.bill_status, b.subtotal AS b_sub, b.cgst AS b_cgst,
+                       b.sgst AS b_sgst, b.discount_amount AS b_disc, b.total AS b_tot
+                FROM orders o
+                LEFT JOIN bills b ON b.order_id = o.order_id
+                WHERE o.table_id = ?
+                  AND ((b.bill_id IS NOT NULL AND b.bill_status IN ('open', 'due'))
+                       OR (b.bill_id IS NULL AND COALESCE(o.status, 'open') NOT IN ('completed', 'settled', 'cancelled', 'served')))
+                ORDER BY o.created_at DESC, o.order_id DESC LIMIT 1
+                """,
+                (dst_id,),
+            ).fetchone()
+            if dst_order:
+                dst_oid = dst_order["order_id"]
+                dst_bid = dst_order["bill_id"]
+                conn.execute("UPDATE order_items SET order_id = ? WHERE order_id = ?", (dst_oid, src_oid))
+                conn.execute("UPDATE kots SET order_id = ? WHERE order_id = ?", (dst_oid, src_oid))
+                new_sub = float(dst_order["subtotal"] or 0) + float(src_order["subtotal"] or 0)
+                new_disc = float(dst_order["discount_amount"] or 0) + float(src_order["discount_amount"] or 0)
+                new_tax = float(dst_order["tax_amount"] or 0) + float(src_order["tax_amount"] or 0)
+                new_tot = float(dst_order["total"] or 0) + float(src_order["total"] or 0)
+                conn.execute(
+                    "UPDATE orders SET subtotal = ?, discount_amount = ?, tax_amount = ?, total = ? WHERE order_id = ?",
+                    (new_sub, new_disc, new_tax, new_tot, dst_oid),
+                )
+                conn.execute("UPDATE orders SET status = 'cancelled' WHERE order_id = ?", (src_oid,))
+                if dst_bid and src_bid:
+                    conn.execute("UPDATE bill_items SET bill_id = ? WHERE bill_id = ?", (dst_bid, src_bid))
+                    b_sub = float(dst_order["b_sub"] or 0) + float(src_order["b_sub"] or 0)
+                    b_disc = float(dst_order["b_disc"] or 0) + float(src_order["b_disc"] or 0)
+                    b_cgst = float(dst_order["b_cgst"] or 0) + float(src_order["b_cgst"] or 0)
+                    b_sgst = float(dst_order["b_sgst"] or 0) + float(src_order["b_sgst"] or 0)
+                    b_tot = float(dst_order["b_tot"] or 0) + float(src_order["b_tot"] or 0)
+                    conn.execute(
+                        "UPDATE bills SET subtotal = ?, cgst = ?, sgst = ?, discount_amount = ?, total = ? WHERE bill_id = ?",
+                        (b_sub, b_cgst, b_sgst, b_disc, b_tot, dst_bid),
+                    )
+                    conn.execute("UPDATE bills SET bill_status = 'cancelled' WHERE bill_id = ?", (src_bid,))
+                elif src_bid:
+                    conn.execute("UPDATE bills SET order_id = ? WHERE bill_id = ?", (dst_oid, src_bid))
+                merged_total = new_tot
+            else:
+                conn.execute("UPDATE orders SET table_id = ? WHERE order_id = ?", (dst_id, src_oid))
+                merged_total = float(src_order["b_tot"] if src_order["b_tot"] is not None else (src_order["total"] or 0.0))
+            conn.execute("UPDATE admin_tables SET table_status = 'available', running_bill = 0.0 WHERE id = ?", (src_id,))
+            conn.execute("UPDATE admin_tables SET table_status = 'running_kot', running_bill = ? WHERE id = ?", (round(merged_total, 2), dst_id))
+        conn.commit()
+        EVENT_BUS.notify("tables_merged", f"Merged {len(src_ids)} table(s) into {dst_row['table_number']}")
         self._send_json({"ok": True})
 
     def _handle_delete_menu_item(self, conn: sqlite3.Connection, raw_id: str) -> None:

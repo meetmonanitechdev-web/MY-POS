@@ -16,6 +16,7 @@ import 'held_orders_dialogs.dart';
 import 'modify_item_dialog.dart';
 import 'pos_cart_panel.dart';
 import 'pos_menu_grid.dart';
+import 'table_actions_modals.dart';
 import 'table_view_section.dart';
 
 /// LiveRestro POS Order Entry coordinator connecting Table View, Menu Grid, and Cart Panel.
@@ -45,6 +46,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   String _savedSignature = '';
 
   int _guestCount = 1;
+  bool _showInlineCustomer = false;
+  bool _isPartPayment = false;
+  List<SplitBillEntry> _splitEntries = const [];
   bool _hasDiscount = false;
   bool _discountIsPercent = false;
   double _discountAmount = 0;
@@ -718,103 +722,61 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
   Future<void> _promptMergeTables(AppState state, {TableOption? initialSource}) async {
     final effective = _effectiveTables(state);
-    final activeTables =
-        effective.where((t) => t.status != 'available').toList();
-    if (activeTables.isEmpty) {
-      showAppToast(context, 'No active running table to merge', isError: true);
+    final target = initialSource ?? _selectedTable;
+    if (target == null) {
+      showAppToast(context, 'Open an active table to merge into', isError: true);
       return;
     }
-    TableOption src = (initialSource != null &&
-            activeTables.any((t) => t.id == initialSource.id))
-        ? activeTables.firstWhere((t) => t.id == initialSource.id)
-        : activeTables.first;
-    final targetChoices =
-        effective.where((t) => t.id != src.id).toList();
-    if (targetChoices.isEmpty) {
-      showAppToast(context, 'Need at least 2 tables to merge', isError: true);
-      return;
-    }
-    TableOption dst = targetChoices.first;
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) {
-          final dstList = effective.where((t) => t.id != src.id).toList();
-          if (!dstList.any((t) => t.id == dst.id)) {
-            dst = dstList.first;
-          }
-          return AlertDialog(
-            title: const Text('Merge Tables'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<TableOption>(
-                  initialValue: src,
-                  decoration: const InputDecoration(
-                    labelText: 'From Table (Active)',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  items: activeTables
-                      .map((t) => DropdownMenuItem(
-                          value: t,
-                          child: Text(
-                              '${t.name} (₹${t.runningBill.toStringAsFixed(0)})')))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => src = v);
-                  },
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<TableOption>(
-                  initialValue: dst,
-                  decoration: const InputDecoration(
-                    labelText: 'Into Target Table',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  items: dstList
-                      .map((t) => DropdownMenuItem(
-                          value: t, child: Text(t.name)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setD(() => dst = v);
-                  },
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Merge'),
-              ),
-            ],
-          );
-        },
-      ),
+    final picked = await showMergeTablesModal(
+      context,
+      targetTable: target,
+      allTables: effective,
     );
-    if (ok == true && mounted) {
-      try {
-        await state.mergeTablesAdmin(src.id, dst.id);
+    if (picked == null || picked.isEmpty || !mounted) return;
+    try {
+      await state.mergeTablesAdmin(
+        picked.map((t) => t.id).toList(),
+        target.id,
+      );
+      if (mounted) {
+        await _openTable(state, target);
         if (mounted) {
-          setState(() {
-            _inOrderWorkspace = false;
-            _selectedTable = null;
-            _editingOrderId = null;
-            _kotBatches.clear();
-            _newItems.clear();
-          });
-          showAppToast(context, 'Merged ${src.shortName} into ${dst.shortName}');
+          showAppToast(
+            context,
+            'Merged ${picked.map((t) => t.shortName).join(', ')} into ${target.shortName}',
+          );
         }
-      } catch (e) {
-        if (mounted) {
-          showAppToast(context, 'Merge failed: $e', isError: true);
-        }
+      }
+    } catch (e) {
+      if (mounted) {
+        showAppToast(context, 'Merge failed: $e', isError: true);
+      }
+    }
+  }
+
+  Future<void> _promptShiftTable(AppState state) async {
+    final current = _selectedTable;
+    if (current == null) return;
+    if (_kotBatches.isEmpty && _editingOrderId == null) {
+      showAppToast(context, 'Save order or send KOT first');
+      return;
+    }
+    final target = await showShiftTableModal(
+      context,
+      currentTable: current,
+      allTables: _effectiveTables(state),
+    );
+    if (target == null || !mounted) return;
+    try {
+      await state.shiftTableAdmin(current.id, target.id);
+      if (mounted) {
+        setState(() => _selectedTable = target);
+        showAppToast(
+            context, 'Shifted ${current.shortName} to ${target.shortName}');
+      }
+    } catch (e) {
+      if (mounted) {
+        showAppToast(context, 'Shift failed: $e', isError: true);
       }
     }
   }
@@ -957,6 +919,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         isLoyalty: _hasLoyalty,
         action: action,
         auditEvents: modEvents,
+        splitPayments: _splitEntries
+            .map((e) => {'amount': e.amount, 'method': e.method})
+            .toList(),
       );
       for (final o in state.allOrders) {
         if (o.id == _editingOrderId) {
@@ -978,6 +943,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         action: action,
         paymentMethod:
             _orderType != OrderType.dineIn ? _directPaymentMethod : null,
+        splitPayments: _splitEntries
+            .map((e) => {'amount': e.amount, 'method': e.method})
+            .toList(),
       );
     }
 
@@ -1017,6 +985,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       _hasLoyalty = false;
       _hasBogo = false;
       _selectedBogoOfferId = null;
+      _splitEntries = const [];
     });
 
     bool printed = true;
@@ -1095,7 +1064,6 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         onRefresh: state.refreshData,
         onOpenDirectOrder: _openDirectOrder,
         onAddTable: () => _promptAddTable(state),
-        onMergeTables: () => _promptMergeTables(state),
         onOpenTable: (table) => _openTable(state, table),
         onViewTable: (table) => _viewTableOrder(state, table),
         onPrintTable: (table) => _printTableBill(state, table),
@@ -1130,7 +1098,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       if (_searchQuery.trim().isNotEmpty) {
         final q = _searchQuery.toLowerCase();
         return m.name.toLowerCase().contains(q) ||
-            m.category.toLowerCase().contains(q);
+            m.category.toLowerCase().contains(q) ||
+            m.itemCode.toLowerCase().contains(q);
       }
       return true;
     }).toList();
@@ -1624,6 +1593,19 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       },
       onOpenCustomerLookup: () =>
           _promptCustomerLookup(onAfter: onLocalStateChanged),
+      showInlineCustomer: _showInlineCustomer,
+      onToggleInlineCustomer: () =>
+          refreshBoth(() => _showInlineCustomer = !_showInlineCustomer),
+      onOpenPeopleModal: () async {
+        final val =
+            await showPeopleOnTableModal(context, initialCount: _guestCount);
+        if (val != null && mounted) {
+          refreshBoth(() => _guestCount = val);
+        }
+      },
+      onShiftTable: (_selectedTable != null)
+          ? () => _promptShiftTable(state)
+          : null,
       onMergeTable: (_selectedTable != null &&
               (_kotBatches.isNotEmpty || _editingOrderId != null))
           ? () {
@@ -1631,6 +1613,27 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
               _promptMergeTables(state, initialSource: _selectedTable);
             }
           : null,
+      onSplitBill: _allCartItems.isNotEmpty
+          ? () async {
+              final splits = await showSplitBillModal(
+                context,
+                totalAmount: _totalFor(state),
+              );
+              if (splits != null && mounted) {
+                setState(() => _splitEntries = splits);
+                await _submitOrder(
+                  'kot_print',
+                  onCloseSheet: onCloseSheet,
+                  onLocalStateChanged: onLocalStateChanged,
+                );
+              }
+            }
+          : null,
+      splitSummary: _splitEntries.isEmpty
+          ? ''
+          : 'Split into ${_splitEntries.length} bills: ${_splitEntries.map((e) => '₹${e.amount.toStringAsFixed(0)} (${e.method})').join(' • ')}',
+      isPartPayment: _isPartPayment,
+      onTogglePartPayment: (v) => refreshBoth(() => _isPartPayment = v),
       onSubmitAction: (action) => _submitOrder(
         action,
         onCloseSheet: onCloseSheet,

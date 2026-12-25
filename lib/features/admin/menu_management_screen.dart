@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/api/live_restro_api.dart';
 import '../../core/state/app_state.dart';
 import '../../core/widgets/app_toast.dart';
+import 'combos_page.dart';
 
 class _MenuPalette {
   static const Color ink = Color(0xFF111827);
@@ -169,6 +170,19 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                     appState,
                     categories: realCategories,
                   ),
+                ),
+                const SizedBox(width: 8),
+                _HeaderActionButton(
+                  label: 'Combos',
+                  color: const Color(0xFF7C3AED),
+                  onTap: () async {
+                    await Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const CombosPage(),
+                      ),
+                    );
+                    if (mounted) await _loadItems();
+                  },
                 ),
                 const SizedBox(width: 8),
                 _HeaderActionButton(

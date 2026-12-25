@@ -207,6 +207,7 @@ class OrderRecord {
     this.isLoyalty = false,
     this.isKotSent = false,
     this.isCancelled = false,
+    this.splitPayments = const [],
   });
 
   final String id;
@@ -234,8 +235,25 @@ class OrderRecord {
   final bool isLoyalty;
   final bool isKotSent;
   final bool isCancelled;
+  final List<Map<String, dynamic>> splitPayments;
 
   String get displayKot => kotNumber.isNotEmpty ? kotNumber : 'KOT-$billNumber';
+
+  String get displayToken {
+    if ((orderId ?? 0) > 0) return '$orderId';
+    final m = RegExp(r'\d+').firstMatch(billNumber);
+    return m != null ? m.group(0)! : billNumber;
+  }
+
+  String get splitSummary {
+    if (splitPayments.isEmpty) return '';
+    final parts = splitPayments.map((s) {
+      final amt = (s['amount'] as num?)?.toDouble() ?? 0.0;
+      final method = (s['method'] ?? 'Cash').toString();
+      return '₹${amt.toStringAsFixed(0)} ($method)';
+    }).join(' • ');
+    return 'Split into ${splitPayments.length} bills: $parts';
+  }
 
   /// Items shown on the Kitchen Display card (only the latest incremental KOT if present).
   List<OrderLineItem> get kitchenDisplayItems {
@@ -405,6 +423,10 @@ class OrderRecord {
       isLoyalty: json['is_loyalty'] == true || json['is_loyalty'] == 1,
       isKotSent: json['kot_sent'] == true || json['kot_sent'] == 1,
       isCancelled: isCanc,
+      splitPayments: ((json['split_payments'] as List<dynamic>?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(),
     );
   }
 
@@ -425,6 +447,7 @@ class OrderRecord {
     bool? isLoyalty,
     bool? isKotSent,
     bool? isCancelled,
+    List<Map<String, dynamic>>? splitPayments,
   }) {
     return OrderRecord(
       id: id,
@@ -452,6 +475,7 @@ class OrderRecord {
       isLoyalty: isLoyalty ?? this.isLoyalty,
       isKotSent: isKotSent ?? this.isKotSent,
       isCancelled: isCancelled ?? this.isCancelled,
+      splitPayments: splitPayments ?? this.splitPayments,
     );
   }
 }

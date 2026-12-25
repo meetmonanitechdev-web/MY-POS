@@ -78,7 +78,7 @@ class _BillsScreenState extends State<BillsScreen>
                 orders: (allOrders
                         .where(
                           (o) =>
-                              o.bucket == BillBucket.recent && !o.isCancelled,
+                              o.bucket != BillBucket.hold && !o.isCancelled,
                         )
                         .toList()
                       ..sort((a, b) => b.createdAt.compareTo(a.createdAt)))
@@ -90,15 +90,15 @@ class _BillsScreenState extends State<BillsScreen>
                     .where(
                       (o) => o.bucket == BillBucket.settled && !o.isCancelled,
                     )
-                    .toList(),
+                    .toList()
+                  ..sort((a, b) => b.createdAt.compareTo(a.createdAt)),
               ),
-              _BillsList(
+              _HoldBillsTab(
                 orders: allOrders
                     .where(
                       (o) => o.bucket == BillBucket.hold && !o.isCancelled,
                     )
                     .toList(),
-                emptyMessage: 'No bills on hold.',
               ),
             ],
           ),
@@ -112,10 +112,12 @@ class _BillsList extends StatelessWidget {
   const _BillsList({
     required this.orders,
     required this.emptyMessage,
+    this.isRecentTab = false,
   });
 
   final List<OrderRecord> orders;
   final String emptyMessage;
+  final bool isRecentTab;
 
   @override
   Widget build(BuildContext context) {
@@ -181,22 +183,38 @@ class _BillsList extends StatelessWidget {
                         ),
                       ],
                       const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppTheme.background,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          order.statusLabel,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
+                      Builder(
+                        builder: (context) {
+                          final badgeText = isRecentTab &&
+                                  order.bucket == BillBucket.settled &&
+                                  !order.isComplimentary
+                              ? 'Paid'
+                              : order.statusLabel;
+                          final isGreen = badgeText == 'Paid' ||
+                              badgeText == 'Settled';
+                          return Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isGreen
+                                  ? const Color(0xFFDCFCE7)
+                                  : const Color(0xFFFEF3C7),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              badgeText,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: isGreen
+                                    ? const Color(0xFF15803D)
+                                    : const Color(0xFFB45309),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -208,6 +226,35 @@ class _BillsList extends StatelessWidget {
                       color: Color(0xFF4B5563),
                     ),
                   ),
+                  if (order.splitPayments.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEDE9FE),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.call_split,
+                              size: 14, color: Color(0xFF5B21B6)),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              order.splitSummary,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF5B21B6),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Row(
                     children: [
@@ -262,19 +309,160 @@ class _BillsList extends StatelessWidget {
                       children: [
                         OutlinedButton.icon(
                           onPressed: () async {
+                            var picked = order.paymentMethod;
                             final chosen = await showDialog<PaymentMethodType>(
                               context: context,
-                              builder: (dCtx) => SimpleDialog(
-                                title: Text('Update Payment (${order.billNumber})'),
-                                children: PaymentMethodType.values
-                                    .map(
-                                      (m) => SimpleDialogOption(
-                                        onPressed: () =>
-                                            Navigator.of(dCtx).pop(m),
-                                        child: Text(m.label),
+                              builder: (dCtx) => StatefulBuilder(
+                                builder: (dCtx, setD) {
+                                  final opts = [
+                                    (PaymentMethodType.cash, 'Cash', Icons.payments_outlined),
+                                    (PaymentMethodType.upi, 'UPI', Icons.qr_code_scanner),
+                                    (PaymentMethodType.card, 'Card', Icons.credit_card),
+                                    (PaymentMethodType.online, 'Wallet', Icons.account_balance_wallet_outlined),
+                                    (PaymentMethodType.due, 'Credit', Icons.assignment_outlined),
+                                    (PaymentMethodType.online, 'Complimentary', Icons.card_giftcard),
+                                  ];
+                                  return AlertDialog(
+                                    insetPadding: const EdgeInsets.symmetric(
+                                        horizontal: 16, vertical: 24),
+                                    title: const Text('Update Payment Method'),
+                                    content: SizedBox(
+                                      width: 360,
+                                      child: LayoutBuilder(
+                                        builder: (ctx, box) {
+                                          final tileW =
+                                              ((box.maxWidth - 16) / 3)
+                                                  .clamp(76.0, 120.0);
+                                          return Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Container(
+                                                width: double.infinity,
+                                                padding:
+                                                    const EdgeInsets.all(10),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      const Color(0xFFEFF6FF),
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
+                                                ),
+                                                child: Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    Text(order.billNumber,
+                                                        style: const TextStyle(
+                                                            fontWeight:
+                                                                FontWeight
+                                                                    .w800)),
+                                                    Text(
+                                                        '${order.customerName} • ₹${order.total.toStringAsFixed(2)}',
+                                                        style: const TextStyle(
+                                                            fontSize: 12,
+                                                            color: Color(
+                                                                0xFF4B5563))),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(height: 10),
+                                              Text(
+                                                'Current: ${order.paymentMethod.label}',
+                                                style: const TextStyle(
+                                                    fontSize: 12.5,
+                                                    fontWeight:
+                                                        FontWeight.w700),
+                                              ),
+                                              const SizedBox(height: 10),
+                                              Wrap(
+                                                spacing: 8,
+                                                runSpacing: 8,
+                                                children: opts.map((opt) {
+                                                  final (m, label, icon) = opt;
+                                                  final sel = picked == m &&
+                                                      label != 'Complimentary';
+                                                  return InkWell(
+                                                    onTap: () => setD(
+                                                        () => picked = m),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            10),
+                                                    child: Container(
+                                                      width: tileW,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          vertical: 10),
+                                                      decoration: BoxDecoration(
+                                                        color: sel
+                                                            ? const Color(
+                                                                0xFFF3E8FF)
+                                                            : Colors.white,
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(10),
+                                                        border: Border.all(
+                                                          color: sel
+                                                              ? AppTheme
+                                                                  .brandPlum
+                                                              : const Color(
+                                                                  0xFFE5E7EB),
+                                                          width: sel ? 1.8 : 1,
+                                                        ),
+                                                      ),
+                                                      child: Column(
+                                                        children: [
+                                                          Icon(icon, size: 18),
+                                                          const SizedBox(
+                                                              height: 4),
+                                                          Text(label,
+                                                              maxLines: 1,
+                                                              overflow:
+                                                                  TextOverflow
+                                                                      .ellipsis,
+                                                              style: const TextStyle(
+                                                                  fontSize:
+                                                                      11.5,
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .w600)),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  );
+                                                }).toList(),
+                                              ),
+                                              const SizedBox(height: 8),
+                                              const Center(
+                                                child: Text(
+                                                  'Payment method will be updated immediately',
+                                                  style: TextStyle(
+                                                      fontSize: 11,
+                                                      color: Color(0xFF6B7280)),
+                                                ),
+                                              ),
+                                            ],
+                                          );
+                                        },
                                       ),
-                                    )
-                                    .toList(),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(),
+                                        child: const Text('Cancel'),
+                                      ),
+                                      FilledButton(
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: AppTheme.brandPlum,
+                                        ),
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(picked),
+                                        child: const Text('Update'),
+                                      ),
+                                    ],
+                                  );
+                                },
                               ),
                             );
                             if (chosen != null && context.mounted) {
@@ -302,46 +490,96 @@ class _BillsList extends StatelessWidget {
                         ),
                         OutlinedButton.icon(
                           onPressed: () async {
+                            String mode = order.discount > 0 ? 'flat' : 'none';
                             final ctrl = TextEditingController(
                               text: order.discount > 0
                                   ? order.discount.toStringAsFixed(0)
                                   : '',
                             );
-                            final newDisc = await showDialog<double>(
+                            final result = await showDialog<double>(
                               context: context,
-                              builder: (dCtx) => AlertDialog(
-                                title: Text('Discount (${order.billNumber})'),
-                                content: TextField(
-                                  controller: ctrl,
-                                  autofocus: true,
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(
-                                    decimal: true,
+                              builder: (dCtx) => StatefulBuilder(
+                                builder: (dCtx, setD) => AlertDialog(
+                                  title: Text(
+                                      'Update Discount (${order.billNumber})'),
+                                  content: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Subtotal: ₹${order.subtotal.toStringAsFixed(2)}  •  Current: ₹${order.discount.toStringAsFixed(2)}',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Color(0xFF6B7280),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      SegmentedButton<String>(
+                                        showSelectedIcon: false,
+                                        segments: const [
+                                          ButtonSegment(
+                                              value: 'percent',
+                                              label: Text('%')),
+                                          ButtonSegment(
+                                              value: 'flat', label: Text('₹')),
+                                          ButtonSegment(
+                                              value: 'none',
+                                              label: Text('None')),
+                                        ],
+                                        selected: {mode},
+                                        onSelectionChanged: (s) =>
+                                            setD(() => mode = s.first),
+                                      ),
+                                      if (mode != 'none') ...[
+                                        const SizedBox(height: 10),
+                                        TextField(
+                                          controller: ctrl,
+                                          autofocus: true,
+                                          keyboardType: const TextInputType
+                                              .numberWithOptions(decimal: true),
+                                          decoration: InputDecoration(
+                                            labelText: mode == 'percent'
+                                                ? 'Discount (%)'
+                                                : 'Discount Amount (₹)',
+                                            border: const OutlineInputBorder(),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
-                                  decoration: const InputDecoration(
-                                    labelText: 'Discount Amount (₹)',
-                                    border: OutlineInputBorder(),
-                                  ),
-                                ),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => Navigator.of(dCtx).pop(),
-                                    child: const Text('Cancel'),
-                                  ),
-                                  FilledButton(
-                                    onPressed: () => Navigator.of(dCtx).pop(
-                                      double.tryParse(ctrl.text.trim()) ?? 0,
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.of(dCtx).pop(),
+                                      child: const Text('Cancel'),
                                     ),
-                                    child: const Text('Apply'),
-                                  ),
-                                ],
+                                    FilledButton(
+                                      onPressed: () {
+                                        if (mode == 'none') {
+                                          Navigator.of(dCtx).pop(0.0);
+                                          return;
+                                        }
+                                        final val =
+                                            double.tryParse(ctrl.text.trim()) ??
+                                                0.0;
+                                        final discAmt = mode == 'percent'
+                                            ? order.subtotal *
+                                                (val.clamp(0.0, 100.0) / 100.0)
+                                            : val.clamp(0.0, order.subtotal);
+                                        Navigator.of(dCtx).pop(discAmt);
+                                      },
+                                      child: const Text('Update'),
+                                    ),
+                                  ],
+                                ),
                               ),
                             );
-                            if (newDisc != null && context.mounted) {
+                            if (result != null && context.mounted) {
                               await state.updateBillItems(
                                 order.id,
                                 order.items,
-                                discountAmount: newDisc,
+                                discountAmount: result,
                               );
                               if (context.mounted) {
                                 showAppToast(context, 'Discount updated');
@@ -398,6 +636,7 @@ class _RecentBillsTabState extends State<_RecentBillsTab> {
 
   @override
   Widget build(BuildContext context) {
+    final state = AppStateScope.of(context);
     final filtered = _typeFilter == null
         ? widget.orders
         : widget.orders.where((o) => o.orderType == _typeFilter).toList();
@@ -407,46 +646,156 @@ class _RecentBillsTabState extends State<_RecentBillsTab> {
         Container(
           color: Colors.white,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                ChoiceChip(
-                  label: const Text('All'),
-                  selected: _typeFilter == null,
-                  onSelected: (_) => setState(() => _typeFilter = null),
+          child: Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      ChoiceChip(
+                        label: const Text('All'),
+                        selected: _typeFilter == null,
+                        onSelected: (_) => setState(() => _typeFilter = null),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('Dine-in'),
+                        selected: _typeFilter == OrderType.dineIn,
+                        onSelected: (_) =>
+                            setState(() => _typeFilter = OrderType.dineIn),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('Pickup'),
+                        selected: _typeFilter == OrderType.pickup,
+                        onSelected: (_) =>
+                            setState(() => _typeFilter = OrderType.pickup),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('Delivery'),
+                        selected: _typeFilter == OrderType.delivery,
+                        onSelected: (_) =>
+                            setState(() => _typeFilter = OrderType.delivery),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 6),
-                ChoiceChip(
-                  label: const Text('Dine-in'),
-                  selected: _typeFilter == OrderType.dineIn,
-                  onSelected: (_) =>
-                      setState(() => _typeFilter = OrderType.dineIn),
-                ),
-                const SizedBox(width: 6),
-                ChoiceChip(
-                  label: const Text('Pickup'),
-                  selected: _typeFilter == OrderType.pickup,
-                  onSelected: (_) =>
-                      setState(() => _typeFilter = OrderType.pickup),
-                ),
-                const SizedBox(width: 6),
-                ChoiceChip(
-                  label: const Text('Delivery'),
-                  selected: _typeFilter == OrderType.delivery,
-                  onSelected: (_) =>
-                      setState(() => _typeFilter = OrderType.delivery),
-                ),
-              ],
-            ),
+              ),
+              IconButton(
+                tooltip: 'Refresh Recent Bills',
+                icon: const Icon(Icons.refresh, size: 20),
+                onPressed: state.refreshData,
+              ),
+            ],
           ),
         ),
         Expanded(
           child: _BillsList(
             orders: filtered,
-            emptyMessage: 'No bills for today yet.',
+            emptyMessage: 'No recent bills right now.',
+            isRecentTab: true,
           ),
         ),
+      ],
+    );
+  }
+}
+
+class _HoldBillsTab extends StatelessWidget {
+  const _HoldBillsTab({required this.orders});
+
+  final List<OrderRecord> orders;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppStateScope.of(context);
+    final heldCarts = state.heldCartOrders;
+    if (orders.isEmpty && heldCarts.isEmpty) {
+      return const Center(
+        child: Text(
+          'No bills on hold.',
+          style: TextStyle(color: Color(0xFF6B7280)),
+        ),
+      );
+    }
+    if (heldCarts.isEmpty) {
+      return _BillsList(
+        orders: orders,
+        emptyMessage: 'No bills on hold.',
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        if (heldCarts.isNotEmpty) ...[
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text(
+              'HELD CART ORDERS',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF6B7280),
+              ),
+            ),
+          ),
+          ...heldCarts.map(
+            (h) => Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFFEF3C7),
+                  child: Icon(Icons.pause_circle_outline,
+                      color: Color(0xFFB45309)),
+                ),
+                title: Text(
+                  '${h.tableName} • ${h.heldBy.isNotEmpty ? h.heldBy : '${h.guestCount} guest(s)'}',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                    '${h.items.length} item(s) • ₹${h.items.fold<double>(0.0, (s, i) => s + i.lineTotal).toStringAsFixed(2)}'),
+                trailing: IconButton(
+                  tooltip: 'Discard Held Order',
+                  icon: const Icon(Icons.delete_outline,
+                      color: Color(0xFFDC2626)),
+                  onPressed: () => state.discardHeldCartOrder(h.id),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        if (orders.isNotEmpty) ...[
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text(
+              'DUE / HELD BILLS',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF6B7280),
+              ),
+            ),
+          ),
+          ...orders.map(
+            (order) => Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: ListTile(
+                onTap: () => showOrderDetailSheet(context, order),
+                title: Text('${order.billNumber} • ${order.tableName}',
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text(
+                    '${order.customerName} • ₹${order.total.toStringAsFixed(2)}'),
+                trailing: FilledButton.tonal(
+                  onPressed: () => showSettlePaymentDialog(context, order),
+                  child: const Text('Settle'),
+                ),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }

@@ -229,6 +229,60 @@ class ReceiptPrinter {
     final loyaltyTag =
         order.isLoyalty ? '<div class="badge">LOYALTY MEMBER</div>' : '';
 
+    final splitList = order.splitPayments.isNotEmpty
+        ? order.splitPayments
+        : <Map<String, dynamic>>[<String, dynamic>{}];
+    final pagesHtml = <String>[];
+    for (var i = 0; i < splitList.length; i++) {
+      final sp = splitList[i];
+      final isSplit = order.splitPayments.isNotEmpty;
+      final partAmt = (sp['amount'] as num?)?.toDouble();
+      final partMethod = (sp['method'] ?? '').toString();
+      final splitLabel = isSplit
+          ? 'TAX INVOICE (SPLIT ${i + 1} OF ${splitList.length})'
+          : 'TAX INVOICE / RESTAURANT BILL';
+      final splitRow = (isSplit && partAmt != null)
+          ? '<tr class="split-grand"><td>SPLIT ${i + 1}/${splitList.length} (${_esc(partMethod)})</td><td class="r">₹${partAmt.toStringAsFixed(2)}</td></tr>'
+          : '';
+      final pageBreakStyle =
+          i < splitList.length - 1 ? ' style="page-break-after: always;"' : '';
+      pagesHtml.add('''
+<div$pageBreakStyle>
+  <div class="center">
+    <h2>${_esc(restaurantName.toUpperCase())}</h2>
+    ${restaurantAddress.trim().isNotEmpty ? '<div class="sub">${_esc(restaurantAddress.trim())}</div>' : ''}
+    ${restaurantPhone.trim().isNotEmpty ? '<div class="sub">Ph: ${_esc(restaurantPhone.trim())}</div>' : ''}
+    ${restaurantGstin.trim().isNotEmpty ? '<div class="sub">GSTIN: ${_esc(restaurantGstin.trim())}</div>' : ''}
+    <div class="sub"><b>$splitLabel</b></div>
+    $loyaltyTag
+  </div>
+  <hr/>
+  <div><b>Bill:</b> ${_esc(order.billNumber)}</div>
+  <div><b>Table:</b> ${_esc(order.tableName)} (${_esc(order.orderType.label)})</div>
+  <div><b>Guest:</b> ${_esc(order.customerName)}</div>
+  <div><b>Token:</b> #${_esc(order.displayToken)}</div>
+  <hr/>
+  <table>
+    <thead><tr><th>ITEM</th><th class="c">QTY</th><th class="r">RATE</th><th class="r">AMT</th></tr></thead>
+    <tbody>$rows</tbody>
+  </table>
+  <hr/>
+  <table>
+    <tr><td>Subtotal</td><td class="r">₹${order.subtotal.toStringAsFixed(2)}</td></tr>
+    $discRow
+    <tr><td>CGST ($cgstStr%)</td><td class="r">₹${cgst.toStringAsFixed(2)}</td></tr>
+    <tr><td>SGST ($sgstStr%)</td><td class="r">₹${sgst.toStringAsFixed(2)}</td></tr>
+    <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${order.total.toStringAsFixed(2)}</td></tr>
+    $splitRow
+  </table>
+  <hr/>
+  <div class="center">
+    <div>Status: ${_esc(order.statusLabel)} • ${_esc(partMethod.isNotEmpty ? partMethod : order.paymentMethod.label)}</div>
+    <div style="margin-top:4px;font-weight:bold;">${_esc(restaurantFooter.trim().isEmpty ? 'Thank You! Visit Again!' : restaurantFooter.trim())}</div>
+  </div>
+</div>''');
+    }
+
     return '''<!DOCTYPE html>
 <html>
 <head>
@@ -243,6 +297,7 @@ class ReceiptPrinter {
     color: #111;
   }
   .center { text-align: center; }
+  .token { display:inline-block; border:1.5px solid #111; padding:2px 10px; font-size:16px; font-weight:900; margin-bottom:4px; letter-spacing:0.6px; }
   h2 { margin: 2px 0; font-size: 16px; letter-spacing: 0.4px; }
   .sub { font-size: 11px; color: #444; margin-bottom: 6px; }
   .badge { display:inline-block; border:1px solid #111; padding:1px 6px; font-size:10px; font-weight:bold; margin:4px 0; }
@@ -254,41 +309,11 @@ class ReceiptPrinter {
   .r { text-align: right; white-space: nowrap; }
   .notes { font-size: 10px; color: #555; }
   .grand { font-size: 14px; font-weight: bold; }
+  .split-grand { font-size: 18px; font-weight: 900; }
 </style>
 </head>
 <body>
-  <div class="center">
-    <h2>${_esc(restaurantName.toUpperCase())}</h2>
-    ${restaurantAddress.trim().isNotEmpty ? '<div class="sub">${_esc(restaurantAddress.trim())}</div>' : ''}
-    ${restaurantPhone.trim().isNotEmpty ? '<div class="sub">Ph: ${_esc(restaurantPhone.trim())}</div>' : ''}
-    ${restaurantGstin.trim().isNotEmpty ? '<div class="sub">GSTIN: ${_esc(restaurantGstin.trim())}</div>' : ''}
-    <div class="sub"><b>TAX INVOICE / RESTAURANT BILL</b></div>
-    $loyaltyTag
-  </div>
-  <hr/>
-  <div><b>Bill:</b> ${_esc(order.billNumber)}</div>
-  <div><b>Table:</b> ${_esc(order.tableName)} (${_esc(order.orderType.label)})</div>
-  <div><b>Guest:</b> ${_esc(order.customerName)}</div>
-  <div><b>Date:</b> ${_formatTime(order.createdAt)}</div>
-  <hr/>
-  <table>
-    <thead><tr><th>ITEM</th><th class="c">QTY</th><th class="r">RATE</th><th class="r">AMT</th></tr></thead>
-    <tbody>$rows</tbody>
-  </table>
-  <hr/>
-  <table>
-    <tr><td>Subtotal</td><td class="r">₹${order.subtotal.toStringAsFixed(2)}</td></tr>
-    $discRow
-    <tr><td>CGST ($cgstStr%)</td><td class="r">₹${cgst.toStringAsFixed(2)}</td></tr>
-    <tr><td>SGST ($sgstStr%)</td><td class="r">₹${sgst.toStringAsFixed(2)}</td></tr>
-    <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${order.total.toStringAsFixed(2)}</td></tr>
-  </table>
-  <hr/>
-  <div class="center">
-    <div>Status: ${_esc(order.statusLabel)} • ${_esc(order.paymentMethod.label)}</div>
-    <div style="margin-top:4px;font-weight:bold;">${_esc(restaurantFooter.trim().isEmpty ? 'Thank You! Visit Again!' : restaurantFooter.trim())}</div>
-    <div style="margin-top:6px;">*** Thank You! Visit Again! ***</div>
-  </div>
+${pagesHtml.join('\n')}
 </body>
 </html>''';
   }
@@ -300,6 +325,7 @@ class ReceiptPrinter {
     required String tableName,
     required DateTime timestamp,
     required List<OrderLineItem> kotItems,
+    String tokenNumber = '',
     int paperWidthMm = 80,
   }) {
     final rows = kotItems.map((it) {
@@ -323,6 +349,7 @@ class ReceiptPrinter {
     color: #111;
   }
   .center { text-align: center; }
+  .token { display:inline-block; border:1.5px solid #111; padding:2px 10px; font-size:16px; font-weight:900; margin-bottom:4px; letter-spacing:0.6px; }
   h2 { margin: 2px 0; font-size: 16px; }
   hr { border: none; border-top: 1px dashed #333; margin: 6px 0; }
   .item { padding: 4px 0; font-size: 14px; border-bottom: 1px dotted #ccc; }
@@ -337,7 +364,7 @@ class ReceiptPrinter {
   <hr/>
   <div><b>KOT:</b> ${_esc(kotNumber)}</div>
   <div><b>Table:</b> ${_esc(tableName)}</div>
-  <div><b>Time:</b> ${_formatTime(timestamp)}</div>
+  ${tokenNumber.trim().isNotEmpty ? '<div><b>Token:</b> #${_esc(tokenNumber.trim())}</div>' : '<div><b>Time:</b> ${_formatTime(timestamp)}</div>'}
   <hr/>
   $rows
   <hr/>
@@ -364,7 +391,7 @@ class ReceiptPrinter {
       sgstPercent: state.sgstPercent,
       paperWidthMm: state.printerPaperWidthMm,
     );
-    final bytes = EscPosBuilder.buildBillBytes(
+    final bytes = EscPosBuilder.buildSplitBillsBytes(
       order,
       restaurantName: state.activeRestaurantName,
       restaurantAddress: state.restaurantAddress,
@@ -412,6 +439,7 @@ class ReceiptPrinter {
       tableName: order.tableName,
       timestamp: now,
       kotItems: kotItems,
+      tokenNumber: order.displayToken,
       paperWidthMm: state.printerPaperWidthMm,
     );
     final bytes = EscPosBuilder.buildKotBytes(
@@ -420,6 +448,7 @@ class ReceiptPrinter {
       tableName: order.tableName,
       timestamp: now,
       kotItems: kotItems,
+      tokenNumber: order.displayToken,
       paperWidthMm: state.printerPaperWidthMm,
       autoCut: state.printerAutoCut,
     );
@@ -931,7 +960,10 @@ class ReceiptPrinter {
                     ),
                     Text('Table: ${order.tableName} (${order.orderType.label})'),
                     if (!isKot) Text('Guest: ${order.customerName}'),
-                    Text('Date: ${_formatTime(order.createdAt)}'),
+                    Text(
+                      'Token: #${order.displayToken}',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
                     const Divider(height: 14),
                     ...items.map(
                       (it) => Padding(
@@ -978,6 +1010,31 @@ class ReceiptPrinter {
                         '₹${order.total.toStringAsFixed(2)}',
                         bold: true,
                       ),
+                      if (order.splitPayments.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        for (var i = 0; i < order.splitPayments.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  'SPLIT ${i + 1}/${order.splitPayments.length} (${order.splitPayments[i]['method'] ?? 'Cash'})',
+                                  style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800),
+                                ),
+                                Text(
+                                  '₹${((order.splitPayments[i]['amount'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)}',
+                                  style: const TextStyle(
+                                      fontSize: 16.5,
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF5B21B6)),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
                       const SizedBox(height: 8),
                       Text(
                         state.restaurantFooter.trim().isEmpty

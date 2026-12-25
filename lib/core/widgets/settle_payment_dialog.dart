@@ -12,178 +12,350 @@ Future<bool> showSettlePaymentDialog(
 ) async {
   final state = AppStateScope.of(context);
   final overlay = Overlay.maybeOf(context, rootOverlay: true);
-  var selectedMethod = order.paymentMethod == PaymentMethodType.due
-      ? PaymentMethodType.upi
-      : order.paymentMethod;
 
-  final confirmed = await showDialog<PaymentMethodType>(
+  final confirmed =
+      await showDialog<({PaymentMethodType method, double extraDisc})>(
     context: context,
-    builder: (dialogContext) {
-      return StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            insetPadding:
-                const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-            title: Row(
-              children: [
-                const Icon(
-                  Icons.payments_outlined,
-                  color: AppTheme.primaryOrange,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Settle ${order.billNumber}',
-                    overflow: TextOverflow.ellipsis,
+    builder: (_) => _SettlePaymentDialog(order: order),
+  );
+
+  if (confirmed == null) return false;
+  if (confirmed.extraDisc > 0) {
+    await state.updateBillItems(
+      order.id,
+      order.items,
+      discountAmount: order.discount + confirmed.extraDisc,
+    );
+  }
+  state.settleOrder(order.id, paymentMethod: confirmed.method);
+  showAppToastWithOverlay(
+    overlay,
+    '${order.billNumber} settled via ${confirmed.method.label}',
+  );
+  return true;
+}
+
+class _SettlePaymentDialog extends StatefulWidget {
+  const _SettlePaymentDialog({required this.order});
+
+  final OrderRecord order;
+
+  @override
+  State<_SettlePaymentDialog> createState() => _SettlePaymentDialogState();
+}
+
+class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
+  late PaymentMethodType _selectedMethod;
+  bool _discIsPercent = true;
+  late final TextEditingController _discCtrl;
+  late final TextEditingController _recvCtrl;
+  late final TextEditingController _tipCtrl;
+  bool _showBreakdown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedMethod = widget.order.paymentMethod == PaymentMethodType.due
+        ? PaymentMethodType.upi
+        : widget.order.paymentMethod;
+    _discCtrl = TextEditingController();
+    _recvCtrl =
+        TextEditingController(text: widget.order.total.toStringAsFixed(2));
+    _tipCtrl = TextEditingController(text: '0');
+  }
+
+  @override
+  void dispose() {
+    _discCtrl.dispose();
+    _recvCtrl.dispose();
+    _tipCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppStateScope.of(context);
+    final order = widget.order;
+    final rawDisc = double.tryParse(_discCtrl.text.trim()) ?? 0.0;
+    final extraDisc = _discIsPercent
+        ? (order.total * (rawDisc.clamp(0.0, 100.0) / 100.0))
+        : rawDisc.clamp(0.0, order.total);
+    final grandTotal = (order.total - extraDisc).clamp(0.0, order.total);
+    final received = double.tryParse(_recvCtrl.text.trim()) ?? grandTotal;
+    final tip =
+        (double.tryParse(_tipCtrl.text.trim()) ?? 0.0).clamp(0.0, double.infinity);
+    final totalRate = state.cgstRate + state.sgstRate;
+    final cgst =
+        totalRate > 0 ? order.tax * (state.cgstRate / totalRate) : order.tax / 2;
+    final sgst = order.tax - cgst;
+
+    return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      title: Row(
+        children: [
+          const Icon(
+            Icons.payments_outlined,
+            color: AppTheme.primaryOrange,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Settle ${order.billNumber}',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFF5EE),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: AppTheme.primaryOrange.withAlpha(70),
                   ),
                 ),
-              ],
-            ),
-            content: SizedBox(
-              width: 360,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: Row(
                   children: [
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
+                    Expanded(
+                      child: Text(
+                        '${order.tableName} • ${order.customerName}',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      state.formatCurrency(grandTotal, respectHide: false),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                        color: AppTheme.primaryOrange,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Select Payment Mode',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ...PaymentMethodType.values.map((method) {
+                final isSelected = _selectedMethod == method;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => setState(() => _selectedMethod = method),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFFFF5EE),
+                        color: isSelected
+                            ? const Color(0xFFFFEDE0)
+                            : AppTheme.background,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: AppTheme.primaryOrange.withAlpha(70),
+                          color: isSelected
+                              ? AppTheme.primaryOrange
+                              : const Color(0xFFE5E7EB),
+                          width: isSelected ? 1.5 : 1,
                         ),
                       ),
                       child: Row(
                         children: [
+                          Icon(
+                            _iconForMethod(method),
+                            size: 20,
+                            color: isSelected
+                                ? AppTheme.primaryOrange
+                                : const Color(0xFF4B5563),
+                          ),
+                          const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              '${order.tableName} • ${order.customerName}',
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13,
+                              method.label,
+                              style: TextStyle(
+                                fontWeight: isSelected
+                                    ? FontWeight.bold
+                                    : FontWeight.w500,
+                                color: isSelected
+                                    ? AppTheme.primaryOrange
+                                    : const Color(0xFF111827),
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            state.formatCurrency(order.total, respectHide: false),
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                              color: AppTheme.primaryOrange,
-                            ),
+                          Icon(
+                            isSelected
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_off,
+                            size: 20,
+                            color: isSelected
+                                ? AppTheme.primaryOrange
+                                : const Color(0xFF9CA3AF),
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 14),
-                    const Text(
-                      'Select Payment Mode',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
+                  ),
+                );
+              }),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  SegmentedButton<bool>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: true, label: Text('%')),
+                      ButtonSegment(value: false, label: Text('₹')),
+                    ],
+                    selected: {_discIsPercent},
+                    onSelectionChanged: (s) => setState(() {
+                      _discIsPercent = s.first;
+                      _discCtrl.clear();
+                    }),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _discCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {
+                        final r = double.tryParse(_discCtrl.text.trim()) ?? 0.0;
+                        final d = _discIsPercent
+                            ? (order.total * (r.clamp(0.0, 100.0) / 100.0))
+                            : r.clamp(0.0, order.total);
+                        _recvCtrl.text = (order.total - d)
+                            .clamp(0.0, order.total)
+                            .toStringAsFixed(2);
+                      }),
+                      decoration: InputDecoration(
+                        labelText: _discIsPercent
+                            ? 'Extra Discount (%)'
+                            : 'Extra Discount (₹)',
+                        isDense: true,
+                        border: const OutlineInputBorder(),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    ...PaymentMethodType.values.map((method) {
-                      final isSelected = selectedMethod == method;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () =>
-                              setDialogState(() => selectedMethod = method),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: isSelected
-                                  ? const Color(0xFFFFEDE0)
-                                  : AppTheme.background,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: isSelected
-                                    ? AppTheme.primaryOrange
-                                    : const Color(0xFFE5E7EB),
-                                width: isSelected ? 1.5 : 1,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  _iconForMethod(method),
-                                  size: 20,
-                                  color: isSelected
-                                      ? AppTheme.primaryOrange
-                                      : const Color(0xFF4B5563),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    method.label,
-                                    style: TextStyle(
-                                      fontWeight: isSelected
-                                          ? FontWeight.bold
-                                          : FontWeight.w500,
-                                      color: isSelected
-                                          ? AppTheme.primaryOrange
-                                          : const Color(0xFF111827),
-                                    ),
-                                  ),
-                                ),
-                                Icon(
-                                  isSelected
-                                      ? Icons.radio_button_checked
-                                      : Icons.radio_button_off,
-                                  size: 20,
-                                  color: isSelected
-                                      ? AppTheme.primaryOrange
-                                      : const Color(0xFF9CA3AF),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      );
-                    }),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _recvCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Amount Received (₹)',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _tipCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Tip (₹)',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (received + tip > grandTotal + 0.01) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Change / Tip: ₹${(received + tip - grandTotal).toStringAsFixed(2)}',
+                  style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF047857)),
+                ),
+              ],
+              const SizedBox(height: 8),
+              InkWell(
+                onTap: () => setState(() => _showBreakdown = !_showBreakdown),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Tax & Charges Breakdown',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF4B5563)),
+                      ),
+                    ),
+                    Icon(
+                      _showBreakdown
+                          ? Icons.keyboard_arrow_up
+                          : Icons.keyboard_arrow_down,
+                      size: 18,
+                    ),
                   ],
                 ),
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: AppTheme.primaryOrange,
+              if (_showBreakdown) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Subtotal: ₹${order.subtotal.toStringAsFixed(2)}  •  CGST (${state.cgstPercent.toStringAsFixed(1)}%): ₹${cgst.toStringAsFixed(2)}  •  SGST (${state.sgstPercent.toStringAsFixed(1)}%): ₹${sgst.toStringAsFixed(2)}',
+                  style:
+                      const TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
                 ),
-                onPressed: () => Navigator.of(dialogContext).pop(selectedMethod),
-                child: Text(
-                  'Confirm (${state.formatCurrency(order.total, respectHide: false)})',
-                ),
-              ),
+              ],
             ],
-          );
-        },
-      );
-    },
-  );
-
-  if (confirmed == null) return false;
-  state.settleOrder(order.id, paymentMethod: confirmed);
-  showAppToastWithOverlay(
-    overlay,
-    '${order.billNumber} settled via ${confirmed.label}',
-  );
-  return true;
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: AppTheme.primaryOrange,
+          ),
+          onPressed: () => Navigator.of(context).pop(
+            (method: _selectedMethod, extraDisc: extraDisc),
+          ),
+          child: Text(
+            'Confirm (${state.formatCurrency(grandTotal, respectHide: false)})',
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 IconData _iconForMethod(PaymentMethodType method) {

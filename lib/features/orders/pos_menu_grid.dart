@@ -167,6 +167,32 @@ class PosMenuGrid extends StatelessWidget {
                                                 color: Color(0xFF1F2937),
                                               ),
                                             ),
+                                            if (item.category.toLowerCase() ==
+                                                    'combos' ||
+                                                item.itemCode.startsWith('CMB'))
+                                              Container(
+                                                margin: const EdgeInsets.only(
+                                                    top: 4),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  color:
+                                                      const Color(0xFF7C3AED),
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                          999),
+                                                ),
+                                                child: const Text(
+                                                  'Combo',
+                                                  style: TextStyle(
+                                                    color: Colors.white,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                                ),
+                                              ),
                                             if (item.variants.isNotEmpty ||
                                                 item.addonIds.isNotEmpty)
                                               Container(

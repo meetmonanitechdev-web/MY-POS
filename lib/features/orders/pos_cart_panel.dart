@@ -52,6 +52,14 @@ class PosCartPanel extends StatelessWidget {
     this.onToggleBogo,
     this.onOpenCustomerLookup,
     this.onMergeTable,
+    this.onShiftTable,
+    this.onOpenPeopleModal,
+    this.showInlineCustomer = false,
+    this.onToggleInlineCustomer,
+    this.onSplitBill,
+    this.splitSummary = '',
+    this.isPartPayment = false,
+    this.onTogglePartPayment,
     this.onCloseSheet,
   });
 
@@ -100,6 +108,14 @@ class PosCartPanel extends StatelessWidget {
   final ValueChanged<bool>? onToggleBogo;
   final VoidCallback? onOpenCustomerLookup;
   final VoidCallback? onMergeTable;
+  final VoidCallback? onShiftTable;
+  final VoidCallback? onOpenPeopleModal;
+  final bool showInlineCustomer;
+  final VoidCallback? onToggleInlineCustomer;
+  final VoidCallback? onSplitBill;
+  final String splitSummary;
+  final bool isPartPayment;
+  final ValueChanged<bool>? onTogglePartPayment;
   final VoidCallback? onCloseSheet;
 
   String _formatKotClock(DateTime dt) {
@@ -143,130 +159,294 @@ class PosCartPanel extends StatelessWidget {
             onChanged: onOrderTypeChanged,
             compact: false,
           ),
-        // Context header (Table / Guest Count / Close)
+        // Context header (Table / Guest Count / Merge / Customer / Close)
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          padding: const EdgeInsets.fromLTRB(12, 8, 10, 8),
           decoration: const BoxDecoration(
             border: Border(bottom: BorderSide(color: Color(0xFFE5E7EB))),
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Icon(
-                Icons.table_restaurant_outlined,
-                size: 18,
-                color: Color(0xFF4B5563),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      tableLabel,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13.5,
+              Row(
+                children: [
+                  const Icon(
+                    Icons.table_restaurant_outlined,
+                    size: 18,
+                    color: Color(0xFF4B5563),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: InkWell(
+                      onTap: orderType == OrderType.dineIn ? onShiftTable : null,
+                      borderRadius: BorderRadius.circular(6),
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              tableLabel,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ),
+                          if (orderType == OrderType.dineIn &&
+                              onShiftTable != null) ...[
+                            const SizedBox(width: 4),
+                            const Icon(Icons.swap_horiz,
+                                size: 15, color: AppTheme.brandPlum),
+                          ],
+                          if (editingOrderId != null) ...[
+                            const SizedBox(width: 6),
+                            const Text(
+                              '• Editing',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: AppTheme.primaryOrange,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
-                    if (editingOrderId != null)
-                      const Text(
-                        'Editing active bill',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: AppTheme.primaryOrange,
-                          fontWeight: FontWeight.w600,
+                  ),
+                  if (isModalSheet)
+                    IconButton(
+                      tooltip: 'Close Cart',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: const Icon(Icons.close, size: 20),
+                      onPressed: onCloseSheet,
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'Back to Table View',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: const Icon(Icons.grid_view_outlined, size: 19),
+                      onPressed: onBackToTables,
+                    ),
+                ],
+              ),
+              if (orderType == OrderType.dineIn) ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (onGuestCountChanged != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF3F4F6),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFD1D5DB)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.people_outline,
+                                size: 16, color: Color(0xFF374151)),
+                            const SizedBox(width: 2),
+                            InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: guestCount > 1
+                                  ? () => onGuestCountChanged!(guestCount - 1)
+                                  : null,
+                              child: Padding(
+                                padding: const EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.remove_circle_outline,
+                                  size: 19,
+                                  color: guestCount > 1
+                                      ? const Color(0xFF111827)
+                                      : const Color(0xFF9CA3AF),
+                                ),
+                              ),
+                            ),
+                            InkWell(
+                              onTap: onOpenPeopleModal,
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 5),
+                                child: Text(
+                                  '$guestCount',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () => onGuestCountChanged!(guestCount + 1),
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(Icons.add_circle_outline,
+                                    size: 19, color: Color(0xFF111827)),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (onMergeTable != null)
+                      InkWell(
+                        onTap: onMergeTable,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEDE9FE),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Text(
+                            'Merge',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF5B21B6),
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (onToggleInlineCustomer != null)
+                      InkWell(
+                        onTap: onToggleInlineCustomer,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: showInlineCustomer
+                                ? const Color(0xFFF3E8FF)
+                                : const Color(0xFFF3F4F6),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                showInlineCustomer
+                                    ? Icons.person
+                                    : Icons.person_outline,
+                                size: 15,
+                                color: showInlineCustomer
+                                    ? AppTheme.brandPlum
+                                    : const Color(0xFF374151),
+                              ),
+                              const SizedBox(width: 4),
+                              const Text(
+                                'Customer',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    if (onOpenCustomerLookup != null)
+                      InkWell(
+                        onTap: onOpenCustomerLookup,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF3F4F6),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Icon(Icons.person_search_outlined,
+                              size: 16, color: Color(0xFF374151)),
                         ),
                       ),
                   ],
                 ),
-              ),
-              if (orderType == OrderType.dineIn &&
-                  onGuestCountChanged != null) ...[
-                Container(
-                  margin: const EdgeInsets.only(right: 4),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF3F4F6),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: const Color(0xFFD1D5DB)),
+                if (isPartPayment) ...[
+                  const SizedBox(height: 8),
+                  _InlinePartPaymentCard(totalBill: total),
+                ],
+                if (splitSummary.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEDE9FE),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      splitSummary,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF5B21B6),
+                      ),
+                    ),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.people_outline,
-                          size: 17, color: Color(0xFF374151)),
-                      const SizedBox(width: 2),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: guestCount > 1
-                            ? () => onGuestCountChanged!(guestCount - 1)
-                            : null,
-                        child: Padding(
-                          padding: const EdgeInsets.all(2),
-                          child: Icon(
-                            Icons.remove_circle_outline,
-                            size: 20,
-                            color: guestCount > 1
-                                ? const Color(0xFF111827)
-                                : const Color(0xFF9CA3AF),
-                          ),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        child: Text(
-                          '$guestCount',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w800,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () => onGuestCountChanged!(guestCount + 1),
-                        child: const Padding(
-                          padding: EdgeInsets.all(2),
-                          child: Icon(Icons.add_circle_outline,
-                              size: 20, color: Color(0xFF111827)),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+                ],
               ],
-              if (orderType == OrderType.dineIn && onMergeTable != null)
-                IconButton(
-                  tooltip: 'Merge Table',
-                  icon: const Icon(Icons.merge_type, size: 19),
-                  onPressed: onMergeTable,
-                ),
-              if (orderType == OrderType.dineIn && onOpenCustomerLookup != null)
-                IconButton(
-                  tooltip: 'Customer Lookup',
-                  icon: const Icon(Icons.person_search_outlined, size: 19),
-                  onPressed: onOpenCustomerLookup,
-                ),
-              if (isModalSheet)
-                IconButton(
-                  tooltip: 'Close Cart',
-                  icon: const Icon(Icons.close, size: 20),
-                  onPressed: onCloseSheet,
-                )
-              else
-                IconButton(
-                  tooltip: 'Back to Table View',
-                  icon: const Icon(Icons.grid_view_outlined, size: 19),
-                  onPressed: onBackToTables,
-                ),
             ],
           ),
         ),
 
-        // Optional customer details for Pickup / Delivery / Loyalty
-        if (orderType != OrderType.dineIn &&
+        // Inline Dine-In Customer Strip OR Pickup/Delivery Customer fields
+        if (orderType == OrderType.dineIn && showInlineCustomer)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: customerNameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Customer name',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: TextField(
+                    controller: customerPhoneCtrl,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                      labelText: 'Mobile number',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                if (onToggleInlineCustomer != null) ...[
+                  const SizedBox(width: 6),
+                  FilledButton(
+                    onPressed: onToggleInlineCustomer,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppTheme.brandPlum,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 38),
+                    ),
+                    child: const Text('Save', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ],
+            ),
+          )
+        else if (orderType != OrderType.dineIn &&
             (state.customerDetailsPickup || orderType == OrderType.delivery))
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -477,7 +657,8 @@ class PosCartPanel extends StatelessWidget {
                       onTap: onPromptLoyalty,
                     ),
                   ),
-                  if (onToggleBogo != null) ...[
+                  if (orderType == OrderType.dineIn &&
+                      onToggleBogo != null) ...[
                     const SizedBox(width: 8),
                     Expanded(
                       child: InkWell(
@@ -512,6 +693,43 @@ class PosCartPanel extends StatelessWidget {
                                   color: hasBogo
                                       ? Colors.white
                                       : const Color(0xFFB91C1C),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (hasAnyItems && onSplitBill != null) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: InkWell(
+                        onTap: onSplitBill,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEDE9FE),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFF8B5CF6)),
+                          ),
+                          child: const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.call_split,
+                                  size: 16, color: Color(0xFF5B21B6)),
+                              SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  'Split Bill',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF5B21B6),
+                                  ),
                                 ),
                               ),
                             ],
@@ -557,6 +775,30 @@ class PosCartPanel extends StatelessWidget {
                     ),
                   ],
                 ),
+                if (isPartPayment) ...[
+                  const SizedBox(height: 8),
+                  _InlinePartPaymentCard(totalBill: total),
+                ],
+                if (splitSummary.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEDE9FE),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      splitSummary,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF5B21B6),
+                      ),
+                    ),
+                  ),
+                ],
               ],
               if (isDirectOrder && onDirectPaymentChanged != null) ...[
                 const SizedBox(height: 8),
@@ -576,31 +818,78 @@ class PosCartPanel extends StatelessWidget {
                 Wrap(
                   spacing: 6,
                   runSpacing: 4,
-                  children: PaymentMethodType.values.map((m) {
-                    final selected = m == directPaymentMethod;
-                    return ChoiceChip(
-                      label: Text(
-                        m == PaymentMethodType.upi
-                            ? 'UPI'
-                            : (m == PaymentMethodType.online
-                                ? 'Other'
-                                : m.label),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: selected
-                              ? Colors.white
-                              : const Color(0xFF374151),
+                  children: [
+                    ...PaymentMethodType.values.map((m) {
+                      final selected = !isPartPayment && m == directPaymentMethod;
+                      return ChoiceChip(
+                        label: Text(
+                          m == PaymentMethodType.upi
+                              ? 'UPI'
+                              : (m == PaymentMethodType.online
+                                  ? 'Other'
+                                  : m.label),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: selected
+                                ? Colors.white
+                                : const Color(0xFF374151),
+                          ),
                         ),
+                        selected: selected,
+                        selectedColor: AppTheme.brandPlum,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (_) {
+                          onTogglePartPayment?.call(false);
+                          onDirectPaymentChanged!(m);
+                        },
+                      );
+                    }),
+                    if (onTogglePartPayment != null)
+                      ChoiceChip(
+                        label: Text(
+                          'Part',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: isPartPayment
+                                ? Colors.white
+                                : const Color(0xFF374151),
+                          ),
+                        ),
+                        selected: isPartPayment,
+                        selectedColor: AppTheme.brandPlum,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (_) => onTogglePartPayment!(true),
                       ),
-                      selected: selected,
-                      selectedColor: AppTheme.brandPlum,
-                      visualDensity: VisualDensity.compact,
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      onSelected: (_) => onDirectPaymentChanged!(m),
-                    );
-                  }).toList(),
+                  ],
                 ),
+                if (isPartPayment) ...[
+                  const SizedBox(height: 8),
+                  _InlinePartPaymentCard(totalBill: total),
+                ],
+                if (splitSummary.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEDE9FE),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      splitSummary,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF5B21B6),
+                      ),
+                    ),
+                  ),
+                ],
               ],
               const SizedBox(height: 8),
               _ExpandableTotalBreakdown(
@@ -1681,6 +1970,149 @@ class _BreakdownLine extends StatelessWidget {
               fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
               color: bold ? const Color(0xFF15803D) : const Color(0xFF111827),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InlinePartPaymentCard extends StatefulWidget {
+  const _InlinePartPaymentCard({required this.totalBill});
+
+  final double totalBill;
+
+  @override
+  State<_InlinePartPaymentCard> createState() => _InlinePartPaymentCardState();
+}
+
+class _InlinePartPaymentCardState extends State<_InlinePartPaymentCard> {
+  static const _methods = ['Cash', 'UPI', 'Card', 'Cheque', 'Other'];
+  final List<({String method, TextEditingController ctrl})> _rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _rows.add((
+      method: 'Cash',
+      ctrl: TextEditingController(text: widget.totalBill.toStringAsFixed(2)),
+    ));
+  }
+
+  @override
+  void dispose() {
+    for (final r in _rows) {
+      r.ctrl.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalPaid = _rows.fold<double>(
+      0.0,
+      (s, r) => s + (double.tryParse(r.ctrl.text.trim()) ?? 0.0),
+    );
+    final remaining = (widget.totalBill - totalPaid).clamp(0.0, double.infinity);
+
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF9FAFB),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'SPLIT PAYMENT',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+              ),
+              Text(
+                'Total: ₹${widget.totalBill.toStringAsFixed(2)}',
+                style: const TextStyle(
+                    fontSize: 11.5, fontWeight: FontWeight.w700),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          for (var i = 0; i < _rows.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                children: [
+                  DropdownButton<String>(
+                    value: _rows[i].method,
+                    isDense: true,
+                    items: _methods
+                        .map((m) => DropdownMenuItem(value: m, child: Text(m)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setState(() => _rows[i] = (method: v, ctrl: _rows[i].ctrl));
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: TextField(
+                      controller: _rows[i].ctrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        prefixText: '₹',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: _rows.length > 1
+                        ? () => setState(() {
+                              _rows[i].ctrl.dispose();
+                              _rows.removeAt(i);
+                            })
+                        : null,
+                  ),
+                ],
+              ),
+            ),
+          TextButton.icon(
+            onPressed: () => setState(() {
+              _rows.add((
+                method: 'UPI',
+                ctrl: TextEditingController(text: remaining.toStringAsFixed(2)),
+              ));
+            }),
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('Add Another Payment Method',
+                style: TextStyle(fontSize: 12)),
+          ),
+          const Divider(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('Paid: ₹${totalPaid.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 11.5)),
+              Text(
+                remaining > 0.01
+                    ? 'Remaining: ₹${remaining.toStringAsFixed(2)}'
+                    : 'Balanced ✓',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: remaining > 0.01
+                      ? const Color(0xFFB45309)
+                      : const Color(0xFF047857),
+                ),
+              ),
+            ],
           ),
         ],
       ),

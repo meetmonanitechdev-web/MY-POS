@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../../features/admin/admin_modules.dart';
 import '../../features/admin/admin_screens.dart';
 import '../../features/admin/bogo_offers_screen.dart';
+import '../../features/admin/combos_page.dart';
 import '../../features/admin/menu_management_screen.dart';
 import '../../features/bills/bills_screen.dart';
 import '../../features/dashboard/dashboard_screen.dart';
@@ -65,6 +66,7 @@ class _AppShellState extends State<AppShell> {
       MaterialPageRoute<void>(
         builder: (_) => switch (title) {
           'Menu & Pricing' => const MenuPricingScreen(),
+          'Combo Meals' => const CombosPage(),
           'Staff & Roles' => const StaffRolesScreen(),
           'Tax & Discounts' => const TaxDiscountsScreen(),
           'Reports' => const ReportsScreen(),

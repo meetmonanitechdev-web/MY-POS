@@ -157,6 +157,63 @@ class EscPosBuilder {
     }
   }
 
+  static Uint8List buildSplitBillsBytes(
+    OrderRecord order, {
+    required String restaurantName,
+    String restaurantAddress = '',
+    String restaurantPhone = '',
+    String restaurantGstin = '',
+    String restaurantFooter = 'Thank You! Visit Again!',
+    required int taxPercent,
+    double? cgstPercent,
+    double? sgstPercent,
+    int paperWidthMm = 58,
+    bool autoCut = true,
+  }) {
+    if (order.splitPayments.isEmpty) {
+      return buildBillBytes(
+        order,
+        restaurantName: restaurantName,
+        restaurantAddress: restaurantAddress,
+        restaurantPhone: restaurantPhone,
+        restaurantGstin: restaurantGstin,
+        restaurantFooter: restaurantFooter,
+        taxPercent: taxPercent,
+        cgstPercent: cgstPercent,
+        sgstPercent: sgstPercent,
+        paperWidthMm: paperWidthMm,
+        autoCut: autoCut,
+      );
+    }
+    final all = <int>[];
+    final n = order.splitPayments.length;
+    for (var i = 0; i < n; i++) {
+      final sp = order.splitPayments[i];
+      final partAmt = (sp['amount'] as num?)?.toDouble() ?? 0.0;
+      final partMethod = (sp['method'] ?? 'Cash').toString();
+      all.addAll(
+        buildBillBytes(
+          order,
+          restaurantName: restaurantName,
+          restaurantAddress: restaurantAddress,
+          restaurantPhone: restaurantPhone,
+          restaurantGstin: restaurantGstin,
+          restaurantFooter: restaurantFooter,
+          taxPercent: taxPercent,
+          cgstPercent: cgstPercent,
+          sgstPercent: sgstPercent,
+          paperWidthMm: paperWidthMm,
+          autoCut: autoCut,
+          splitIndex: i + 1,
+          splitTotal: n,
+          splitAmount: partAmt,
+          splitMethod: partMethod,
+        ),
+      );
+    }
+    return Uint8List.fromList(all);
+  }
+
   static Uint8List buildBillBytes(
     OrderRecord order, {
     required String restaurantName,
@@ -169,6 +226,10 @@ class EscPosBuilder {
     double? sgstPercent,
     int paperWidthMm = 58,
     bool autoCut = true,
+    int? splitIndex,
+    int? splitTotal,
+    double? splitAmount,
+    String? splitMethod,
   }) {
     final cols = columnsForPaper(paperWidthMm);
     final sep = '-' * cols;
@@ -228,7 +289,9 @@ class EscPosBuilder {
     }
     _addCenteredWrapped(
       out,
-      'TAX INVOICE',
+      splitIndex != null && splitTotal != null
+          ? 'TAX INVOICE (SPLIT $splitIndex/$splitTotal)'
+          : 'TAX INVOICE',
       cols,
       bold: true,
     );
@@ -243,14 +306,14 @@ class EscPosBuilder {
 
     _addLine(out, sep);
     final billLeft = 'Bill: ${order.billNumber}';
-    final compactDate = _formatDateTime(order.createdAt, compact: cols <= 32);
-    if (billLeft.length + 1 + compactDate.length <= cols) {
-      _addLine(out, _padLR(billLeft, compactDate, cols));
+    final tokenRight = 'Token: #${order.displayToken}';
+    if (billLeft.length + 1 + tokenRight.length <= cols) {
+      _addLine(out, _padLR(billLeft, tokenRight, cols));
     } else {
       for (final bLn in _wrapText(billLeft, cols)) {
         _addLine(out, bLn);
       }
-      _addLine(out, 'Date: $compactDate');
+      _addLine(out, tokenRight);
     }
     final tableLine = order.tableName.toLowerCase() == order.orderType.label.toLowerCase()
         ? 'Type: ${order.orderType.label}'
@@ -317,11 +380,27 @@ class EscPosBuilder {
       _padLR('GRAND TOTAL', 'Rs.${order.total.toStringAsFixed(2)}', cols),
     );
     _setStyle(out);
+    if (splitIndex != null && splitTotal != null && splitAmount != null) {
+      _setStyle(out, bold: true, doubleHeight: true);
+      _addLine(
+        out,
+        _padLR(
+          'SPLIT $splitIndex/$splitTotal (${splitMethod ?? 'Cash'})',
+          'Rs.${splitAmount.toStringAsFixed(2)}',
+          cols,
+        ),
+      );
+      _setStyle(out);
+    }
     _addLine(out, sep);
 
     _addLine(
       out,
-      _padLR('Pay: ${order.paymentMethod.label}', order.statusLabel, cols),
+      _padLR(
+        'Pay: ${splitMethod ?? order.paymentMethod.label}',
+        order.statusLabel,
+        cols,
+      ),
     );
     _addCenteredWrapped(out, 'SAC 996331', cols);
     _addCenteredWrapped(
@@ -341,6 +420,7 @@ class EscPosBuilder {
     required String tableName,
     required DateTime timestamp,
     required List<OrderLineItem> kotItems,
+    String tokenNumber = '',
     int paperWidthMm = 58,
     bool autoCut = true,
   }) {
@@ -366,14 +446,16 @@ class EscPosBuilder {
     );
     _addLine(out, sep);
     final kotLeft = 'KOT: $kotNumber';
-    final compactKotDt = _formatDateTime(timestamp, compact: cols <= 32);
-    if (kotLeft.length + 1 + compactKotDt.length <= cols) {
-      _addLine(out, _padLR(kotLeft, compactKotDt, cols));
+    final tokenRight = tokenNumber.trim().isNotEmpty
+        ? 'Token: #${tokenNumber.trim()}'
+        : _formatDateTime(timestamp, compact: cols <= 32);
+    if (kotLeft.length + 1 + tokenRight.length <= cols) {
+      _addLine(out, _padLR(kotLeft, tokenRight, cols));
     } else {
       for (final kLn in _wrapText(kotLeft, cols)) {
         _addLine(out, kLn);
       }
-      _addLine(out, 'Time: $compactKotDt');
+      _addLine(out, tokenRight);
     }
     _setStyle(out, bold: true);
     for (final tLn in _wrapText('Table: $tableName', cols)) {

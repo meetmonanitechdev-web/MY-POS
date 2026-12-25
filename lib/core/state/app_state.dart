@@ -1715,6 +1715,7 @@ class AppState extends ChangeNotifier {
     bool? isLoyalty,
     String? action,
     List<OrderAuditEvent> auditEvents = const [],
+    List<Map<String, dynamic>> splitPayments = const [],
   }) async {
     _stateEpoch++;
     if (auditEvents.isNotEmpty) {
@@ -1787,6 +1788,8 @@ class AppState extends ChangeNotifier {
         isComplimentary: isComplimentary ?? prev.isComplimentary,
         isLoyalty: isLoyalty ?? prev.isLoyalty,
         isKotSent: kotFlag ?? prev.isKotSent,
+        splitPayments:
+            splitPayments.isNotEmpty ? splitPayments : prev.splitPayments,
         bucket: comp
             ? BillBucket.settled
             : (action == 'hold'
@@ -2205,9 +2208,24 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> mergeTablesAdmin(int sourceTableId, int targetTableId) async {
+  Future<void> mergeTablesAdmin(
+    List<int> sourceTableIds,
+    int targetTableId,
+  ) async {
     if (isApiConnected) {
       await _api.mergeTables(
+        sourceTableIds: sourceTableIds,
+        targetTableId: targetTableId,
+      );
+      await syncFromApi(silent: true);
+      return;
+    }
+    notifyListeners();
+  }
+
+  Future<void> shiftTableAdmin(int sourceTableId, int targetTableId) async {
+    if (isApiConnected) {
+      await _api.shiftTable(
         sourceTableId: sourceTableId,
         targetTableId: targetTableId,
       );
@@ -2451,6 +2469,7 @@ class AppState extends ChangeNotifier {
     String action = 'kot',
     PaymentMethodType? paymentMethod,
     List<OrderAuditEvent> auditEvents = const [],
+    List<Map<String, dynamic>> splitPayments = const [],
   }) async {
     _stateEpoch++;
     if (auditEvents.isNotEmpty) {
@@ -2473,6 +2492,7 @@ class AppState extends ChangeNotifier {
           guestCount: guestCount,
           action: action,
           auditEvents: auditEvents,
+          splitPayments: splitPayments,
         );
         if (orderType != OrderType.dineIn &&
             paymentMethod != null &&
@@ -2504,6 +2524,7 @@ class AppState extends ChangeNotifier {
       discount: discountAmount,
       paymentMethod: isDirectSettled ? paymentMethod : PaymentMethodType.due,
       items: items,
+      splitPayments: splitPayments,
       kotBatches: isKotAction
           ? [
               KotBatch(
@@ -2585,6 +2606,7 @@ class AppState extends ChangeNotifier {
     bool isComplimentary = false,
     bool isLoyalty = false,
     bool isKotSent = false,
+    List<Map<String, dynamic>> splitPayments = const [],
   }) {
     final seq = 1050 + _orders.length;
     final idPrefix = useLocalPrefix ? 'LOCAL' : 'ORD';
@@ -2612,6 +2634,7 @@ class AppState extends ChangeNotifier {
       isComplimentary: isComplimentary,
       isLoyalty: isLoyalty,
       isKotSent: isKotSent,
+      splitPayments: splitPayments,
     );
     _orders.insert(0, created);
     _lastUpdated = DateTime.now();
