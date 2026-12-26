@@ -810,13 +810,10 @@ void main() {
     expect(find.byIcon(Icons.volume_up_rounded), findsNWidgets(2));
     expect(find.byTooltip('Kitchen voice active'), findsOneWidget);
 
-    // Overflow menu has Refresh & Logout, NOT Hold Orders
-    await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
-    expect(find.text('Hold Orders'), findsNothing);
-    expect(find.text('Refresh'), findsOneWidget);
-    await tester.tapAt(const Offset(10, 10));
-    await tester.pumpAndSettle();
+    // Top bar has direct Logout button instead of three-dot overflow menu & Refresh
+    expect(find.byIcon(Icons.more_vert), findsNothing);
+    expect(find.byIcon(Icons.logout_rounded), findsOneWidget);
+    expect(find.text('Refresh'), findsNothing);
 
     await tester.tap(find.text('Dashboard'));
     await tester.pumpAndSettle();
@@ -1322,11 +1319,18 @@ void main() {
     final billHtml = ReceiptPrinter.buildBillHtml(
       sampleOrder,
       restaurantName: 'LiveRestro',
+      restaurantGstin: '29ABCDE1234F1Z5',
+      restaurantFssai: '11223344556677',
+      paymentQrBase64: 'iVBORw0KGgo=',
       taxPercent: 5,
     );
     expect(billHtml.contains('TAX INVOICE'), isTrue);
     expect(billHtml.contains('Pizza Margherita'), isTrue);
     expect(billHtml.contains('GRAND TOTAL'), isTrue);
+    expect(billHtml.contains('GSTIN: 29ABCDE1234F1Z5'), isTrue);
+    expect(billHtml.contains('FSSAI: 11223344556677'), isTrue);
+    expect(billHtml.contains('Token No.'), isTrue);
+    expect(billHtml.contains('SCAN TO PAY'), isTrue);
 
     final kotBytes = EscPosBuilder.buildKotBytes(
       restaurantName: 'LiveRestro',
@@ -1349,8 +1353,9 @@ void main() {
     final billText = String.fromCharCodes(billBytes);
     expect(billText.contains('ITEM'), isTrue);
     expect(billText.contains('QTY'), isTrue);
-    expect(billText.contains('RATE'), isTrue);
-    expect(billText.contains('AMT'), isTrue);
+    expect(billText.contains('UNIT'), isTrue);
+    expect(billText.contains('TOTAL'), isTrue);
+    expect(billText.contains('Token No.'), isTrue);
     expect(billText.contains('GRAND TOTAL'), isTrue);
     expect(billText.contains('Rs.1344.00'), isTrue);
     expect(billText.contains('\r\n'), isTrue);

@@ -198,6 +198,61 @@ class _DashboardScreenState extends State<DashboardScreen>
                     ),
                   ),
                 ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(24),
+                  onTap: () =>
+                      setState(() => _filtersExpanded = !_filtersExpanded),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: (_filtersExpanded || state.hasDashboardSubFilters)
+                          ? const Color(0xFFEDE9FE)
+                          : Colors.white,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: (_filtersExpanded || state.hasDashboardSubFilters)
+                            ? const Color(0xFF7C3AED)
+                            : const Color(0xFFE5E7EB),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.tune_rounded,
+                          size: 16,
+                          color: (_filtersExpanded || state.hasDashboardSubFilters)
+                              ? const Color(0xFF5B21B6)
+                              : const Color(0xFF374151),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Advance Filter',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: (_filtersExpanded || state.hasDashboardSubFilters)
+                                ? const Color(0xFF5B21B6)
+                                : const Color(0xFF1F2937),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          _filtersExpanded
+                              ? Icons.keyboard_arrow_up
+                              : Icons.keyboard_arrow_down,
+                          size: 16,
+                          color: (_filtersExpanded || state.hasDashboardSubFilters)
+                              ? const Color(0xFF5B21B6)
+                              : const Color(0xFF6B7280),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 if (state.outlets.isNotEmpty)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -289,8 +344,10 @@ class _DashboardScreenState extends State<DashboardScreen>
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            _buildAdvancedFiltersCard(context, state),
+            if (_filtersExpanded) ...[
+              const SizedBox(height: 12),
+              _buildAdvancedFiltersCard(context, state),
+            ],
             const SizedBox(height: 12),
             // Compact 1-Line Summary
             Container(

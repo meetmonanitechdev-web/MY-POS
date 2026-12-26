@@ -196,10 +196,16 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                             message: shareMsg,
                             order: order,
                             restaurantName: state.activeRestaurantName,
+                            restaurantTagline: state.restaurantTagline,
                             restaurantAddress: state.restaurantAddress,
                             restaurantPhone: state.restaurantPhone,
                             restaurantGstin: state.restaurantGstin,
+                            restaurantFssai: state.restaurantFssai,
                             restaurantFooter: state.restaurantFooter,
+                            paymentQrBase64: state.paymentQrBase64,
+                            taxPercent: state.taxPercent,
+                            cgstPercent: state.cgstPercent,
+                            sgstPercent: state.sgstPercent,
                           );
                         }
                         if (context.mounted) {

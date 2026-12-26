@@ -17,8 +17,6 @@ import 'app_toast.dart';
 import 'order_detail_sheet.dart';
 import 'pending_orders_dialog.dart';
 
-enum _OverflowAction { refresh, logout }
-
 /// Main responsive shell containing Top AppBar, Sidebar Drawer, and 5-item Bottom Nav.
 class AppShell extends StatefulWidget {
   const AppShell({super.key});
@@ -391,29 +389,13 @@ class _AppShellState extends State<AppShell> {
                   ),
                 ),
               ),
-              PopupMenuButton<_OverflowAction>(
+              IconButton(
+                tooltip: 'Logout',
+                visualDensity: VisualDensity.compact,
                 padding: EdgeInsets.zero,
-                iconSize: 20,
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                onSelected: (action) {
-                  switch (action) {
-                    case _OverflowAction.refresh:
-                      state.refreshData();
-                      showAppToast(context, 'Dashboard refreshed');
-                    case _OverflowAction.logout:
-                      _showLogoutNotice();
-                  }
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(
-                    value: _OverflowAction.refresh,
-                    child: Text('Refresh'),
-                  ),
-                  PopupMenuItem(
-                    value: _OverflowAction.logout,
-                    child: Text('Logout'),
-                  ),
-                ],
+                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                onPressed: _showLogoutNotice,
+                icon: const Icon(Icons.logout_rounded, size: 20),
               ),
             ],
           ),

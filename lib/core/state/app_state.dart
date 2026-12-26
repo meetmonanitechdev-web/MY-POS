@@ -268,7 +268,11 @@ class AppState extends ChangeNotifier {
   String restaurantAddress = '';
   String restaurantPhone = '';
   String restaurantGstin = '';
+  String restaurantFssai = '';
+  String restaurantTagline = '';
   String restaurantFooter = 'Thank You! Visit Again!';
+  String paymentQrBase64 = '';
+  String paymentQrEscPosBase64 = '';
 
   String get activeRestaurantName =>
       customRestaurantName.trim().isNotEmpty
@@ -726,6 +730,10 @@ class AppState extends ChangeNotifier {
         PrefsStorage.getString('restaurant_phone'),
         PrefsStorage.getString('restaurant_gstin'),
         PrefsStorage.getString('restaurant_footer'),
+        PrefsStorage.getString('restaurant_fssai'),
+        PrefsStorage.getString('restaurant_tagline'),
+        PrefsStorage.getString('payment_qr_base64'),
+        PrefsStorage.getString('payment_qr_escpos'),
       ]);
       if (_disposed) return;
 
@@ -778,6 +786,10 @@ class AppState extends ChangeNotifier {
       if (prefs[28] != null && prefs[28]!.trim().isNotEmpty) {
         restaurantFooter = prefs[28]!;
       }
+      if (prefs[29] != null) restaurantFssai = prefs[29]!;
+      if (prefs[30] != null) restaurantTagline = prefs[30]!;
+      if (prefs[31] != null) paymentQrBase64 = prefs[31]!;
+      if (prefs[32] != null) paymentQrEscPosBase64 = prefs[32]!;
       if (prefs[8] != null) {
         printerDriverMode = PrinterDriverMode.values.firstWhere(
           (m) => m.name == prefs[8],
@@ -997,7 +1009,11 @@ class AppState extends ChangeNotifier {
     String? address,
     String? phone,
     String? gstin,
+    String? fssai,
+    String? tagline,
     String? footer,
+    String? qrBase64,
+    String? qrEscPosBase64,
   }) {
     if (name != null) {
       customRestaurantName = name.trim();
@@ -1016,11 +1032,29 @@ class AppState extends ChangeNotifier {
       restaurantGstin = gstin.trim();
       unawaited(PrefsStorage.setString('restaurant_gstin', restaurantGstin));
     }
+    if (fssai != null) {
+      restaurantFssai = fssai.trim();
+      unawaited(PrefsStorage.setString('restaurant_fssai', restaurantFssai));
+    }
+    if (tagline != null) {
+      restaurantTagline = tagline.trim();
+      unawaited(
+          PrefsStorage.setString('restaurant_tagline', restaurantTagline));
+    }
     if (footer != null) {
       restaurantFooter = footer.trim().isEmpty
           ? 'Thank You! Visit Again!'
           : footer.trim();
       unawaited(PrefsStorage.setString('restaurant_footer', restaurantFooter));
+    }
+    if (qrBase64 != null) {
+      paymentQrBase64 = qrBase64.trim();
+      unawaited(PrefsStorage.setString('payment_qr_base64', paymentQrBase64));
+    }
+    if (qrEscPosBase64 != null) {
+      paymentQrEscPosBase64 = qrEscPosBase64.trim();
+      unawaited(
+          PrefsStorage.setString('payment_qr_escpos', paymentQrEscPosBase64));
     }
     notifyListeners();
   }

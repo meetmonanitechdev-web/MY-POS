@@ -71,6 +71,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     private var pendingScanReceiver: BroadcastReceiver? = null
     private var pendingScanCallback: ScanCallback? = null
     private var pendingScanStopper: Runnable? = null
+    private var pendingQrImageResult: MethodChannel.Result? = null
     private var cachedBtAddress: String? = null
     private var cachedBtSocket: BluetoothSocket? = null
 
@@ -80,6 +81,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         private const val REQ_BT_PERMISSIONS = 4091
+        private const val REQ_PICK_QR_IMAGE = 4092
         private const val ACTION_USB_PERMISSION = "com.liverestro.live_restro.USB_PERMISSION"
 
         private val PRINTER_BRIDGE_VIDS = setOf(
@@ -136,6 +138,46 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             val cb = pendingBtPermissionAction
             pendingBtPermissionAction = null
             cb?.invoke(granted)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_QR_IMAGE) {
+            val res = pendingQrImageResult
+            pendingQrImageResult = null
+            if (resultCode != RESULT_OK || data?.data == null) {
+                res?.success(null)
+                return
+            }
+            try {
+                val uri = data.data!!
+                val bmp = contentResolver.openInputStream(uri)?.use { stream ->
+                    android.graphics.BitmapFactory.decodeStream(stream)
+                }
+                if (bmp == null) {
+                    res?.success(null)
+                    return
+                }
+                val maxW = 280
+                val scaled = if (bmp.width > maxW) {
+                    val h = (bmp.height * maxW.toFloat() / bmp.width).toInt().coerceAtLeast(1)
+                    android.graphics.Bitmap.createScaledBitmap(bmp, maxW, h, true)
+                } else {
+                    bmp
+                }
+                val baos = java.io.ByteArrayOutputStream()
+                scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, baos)
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+                val encoded = android.util.Base64.encodeToString(
+                    baos.toByteArray(),
+                    android.util.Base64.NO_WRAP
+                )
+                res?.success(encoded)
+            } catch (_: Exception) {
+                res?.success(null)
+            }
         }
     }
 
@@ -421,29 +463,45 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     }
                     "sendPdfEBill" -> {
                         val billNumber = call.argument<String>("billNumber") ?: "BILL"
+                        val tokenNumber = call.argument<String>("tokenNumber") ?: ""
+                        val dateStr = call.argument<String>("dateStr") ?: ""
+                        val timeStr = call.argument<String>("timeStr") ?: ""
                         val restaurantName = call.argument<String>("restaurantName") ?: "LiveRestro"
+                        val restaurantTagline = call.argument<String>("restaurantTagline") ?: ""
                         val restaurantAddress = call.argument<String>("restaurantAddress") ?: ""
                         val restaurantPhone = call.argument<String>("restaurantPhone") ?: ""
                         val restaurantGstin = call.argument<String>("restaurantGstin") ?: ""
-                        val restaurantFooter = call.argument<String>("restaurantFooter") ?: "Thank You! Visit Again!"
+                        val restaurantFssai = call.argument<String>("restaurantFssai") ?: ""
+                        val restaurantFooter = call.argument<String>("restaurantFooter") ?: "THANK YOU, VISIT AGAIN!"
+                        val paymentQrBase64 = call.argument<String>("paymentQrBase64") ?: ""
                         val tableName = call.argument<String>("tableName") ?: ""
                         val orderType = call.argument<String>("orderType") ?: ""
                         val customerName = call.argument<String>("customerName") ?: ""
                         val subtotal = call.argument<Double>("subtotal") ?: 0.0
                         val discount = call.argument<Double>("discount") ?: 0.0
                         val tax = call.argument<Double>("tax") ?: 0.0
+                        val cgstPercent = call.argument<Double>("cgstPercent") ?: 2.5
+                        val sgstPercent = call.argument<Double>("sgstPercent") ?: 2.5
                         val total = call.argument<Double>("total") ?: 0.0
+                        val paymentStatus = call.argument<String>("paymentStatus") ?: ""
+                        val paymentMode = call.argument<String>("paymentMode") ?: ""
                         val payment = call.argument<String>("payment") ?: ""
                         @Suppress("UNCHECKED_CAST")
                         val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
                         try {
                             val pdfFile = generateEBillPdfFile(
                                 billNumber = billNumber,
+                                tokenNumber = tokenNumber,
+                                dateStr = dateStr,
+                                timeStr = timeStr,
                                 restaurantName = restaurantName,
+                                restaurantTagline = restaurantTagline,
                                 restaurantAddress = restaurantAddress,
                                 restaurantPhone = restaurantPhone,
                                 restaurantGstin = restaurantGstin,
+                                restaurantFssai = restaurantFssai,
                                 restaurantFooter = restaurantFooter,
+                                paymentQrBase64 = paymentQrBase64,
                                 tableName = tableName,
                                 orderType = orderType,
                                 customerName = customerName,
@@ -451,7 +509,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                                 subtotal = subtotal,
                                 discount = discount,
                                 tax = tax,
+                                cgstPercent = cgstPercent,
+                                sgstPercent = sgstPercent,
                                 total = total,
+                                paymentStatus = paymentStatus,
+                                paymentMode = paymentMode,
                                 payment = payment
                             )
                             val uri = FileProvider.getUriForFile(
@@ -504,6 +566,24 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                             result.success(true)
                         } catch (_: Exception) {
                             result.success(false)
+                        }
+                    }
+                    "pickImageBase64" -> {
+                        pendingQrImageResult?.success(null)
+                        pendingQrImageResult = result
+                        try {
+                            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                type = "image/*"
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(
+                                Intent.createChooser(intent, "Select Payment QR Code"),
+                                REQ_PICK_QR_IMAGE
+                            )
+                        } catch (_: Exception) {
+                            pendingQrImageResult = null
+                            result.success(null)
                         }
                     }
                     else -> result.notImplemented()
@@ -1277,11 +1357,17 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
     private fun generateEBillPdfFile(
         billNumber: String,
+        tokenNumber: String,
+        dateStr: String,
+        timeStr: String,
         restaurantName: String,
+        restaurantTagline: String,
         restaurantAddress: String,
         restaurantPhone: String,
         restaurantGstin: String,
+        restaurantFssai: String,
         restaurantFooter: String,
+        paymentQrBase64: String,
         tableName: String,
         orderType: String,
         customerName: String,
@@ -1289,7 +1375,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         subtotal: Double,
         discount: Double,
         tax: Double,
+        cgstPercent: Double,
+        sgstPercent: Double,
         total: Double,
+        paymentStatus: String,
+        paymentMode: String,
         payment: String
     ): File {
         val dir = File(cacheDir, "ebills")
@@ -1297,121 +1387,220 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         val safeBill = billNumber.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val outFile = File(dir, "EBill_$safeBill.pdf")
 
+        var qrBitmap: android.graphics.Bitmap? = null
+        if (paymentQrBase64.isNotBlank()) {
+            try {
+                val decoded = android.util.Base64.decode(paymentQrBase64.trim(), android.util.Base64.DEFAULT)
+                qrBitmap = android.graphics.BitmapFactory.decodeByteArray(decoded, 0, decoded.size)
+            } catch (_: Exception) {
+                qrBitmap = null
+            }
+        }
+
         val pageWidth = 420
-        val lineHeight = 20
-        val pageHeight = (360 + items.size * lineHeight).coerceAtLeast(500)
+        val lineHeight = 22
+        val qrExtra = if (qrBitmap != null) 185 else 0
+        val pageHeight = (540 + items.size * lineHeight + qrExtra).coerceAtLeast(620)
         val doc = PdfDocument()
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
         val page = doc.startPage(pageInfo)
         val canvas = page.canvas
 
+        val mono = Typeface.MONOSPACE
         val titlePaint = Paint().apply {
             color = Color.BLACK
-            textSize = 18f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textSize = 19f
+            typeface = Typeface.create(mono, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
         val boldPaint = Paint().apply {
             color = Color.BLACK
-            textSize = 12f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textSize = 11.5f
+            typeface = Typeface.create(mono, Typeface.BOLD)
         }
         val bodyPaint = Paint().apply {
             color = Color.DKGRAY
             textSize = 11.5f
+            typeface = mono
         }
         val rightPaint = Paint().apply {
             color = Color.BLACK
             textSize = 11.5f
+            typeface = mono
             textAlign = Paint.Align.RIGHT
         }
         val dividerPaint = Paint().apply {
-            color = Color.LTGRAY
+            color = Color.GRAY
             strokeWidth = 1f
+            pathEffect = android.graphics.DashPathEffect(floatArrayOf(5f, 4f), 0f)
+        }
+        val solidLinePaint = Paint().apply {
+            color = Color.BLACK
+            strokeWidth = 2f
         }
 
         var y = 36f
         canvas.drawText(restaurantName.uppercase(), pageWidth / 2f, y, titlePaint)
-        y += 16f
+        y += 17f
         bodyPaint.textAlign = Paint.Align.CENTER
+        if (restaurantTagline.isNotBlank()) {
+            boldPaint.textAlign = Paint.Align.CENTER
+            boldPaint.textSize = 10.5f
+            canvas.drawText(restaurantTagline.uppercase(), pageWidth / 2f, y, boldPaint)
+            boldPaint.textAlign = Paint.Align.LEFT
+            boldPaint.textSize = 11.5f
+            y += 16f
+        }
         if (restaurantAddress.isNotBlank()) {
             canvas.drawText(restaurantAddress, pageWidth / 2f, y, bodyPaint)
-            y += 14f
+            y += 15f
         }
         if (restaurantPhone.isNotBlank()) {
             canvas.drawText("Ph: $restaurantPhone", pageWidth / 2f, y, bodyPaint)
-            y += 14f
+            y += 15f
         }
         if (restaurantGstin.isNotBlank()) {
-            canvas.drawText("GSTIN: $restaurantGstin", pageWidth / 2f, y, bodyPaint)
-            y += 14f
+            boldPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText("GSTIN: $restaurantGstin", pageWidth / 2f, y, boldPaint)
+            boldPaint.textAlign = Paint.Align.LEFT
+            y += 15f
         }
-        canvas.drawText("TAX INVOICE / E-BILL", pageWidth / 2f, y, bodyPaint)
+        if (restaurantFssai.isNotBlank()) {
+            boldPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText("FSSAI: $restaurantFssai", pageWidth / 2f, y, boldPaint)
+            boldPaint.textAlign = Paint.Align.LEFT
+            y += 15f
+        }
         bodyPaint.textAlign = Paint.Align.LEFT
-        y += 16f
+        y += 4f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
         y += 18f
 
-        canvas.drawText("Bill #: $billNumber", 20f, y, boldPaint)
-        canvas.drawText("$orderType • $tableName", pageWidth - 20f, y, rightPaint)
-        y += 16f
-        if (customerName.isNotBlank()) {
-            canvas.drawText("Guest: $customerName", 20f, y, bodyPaint)
-            y += 16f
+        fun drawMetaRow(label: String, value: String) {
+            canvas.drawText(label, 20f, y, boldPaint)
+            canvas.drawText(":", 145f, y, boldPaint)
+            canvas.drawText(value, pageWidth - 20f, y, rightPaint)
+            y += 17f
         }
+
+        drawMetaRow("Bill No.", billNumber)
+        if (dateStr.isNotBlank()) drawMetaRow("Date", dateStr)
+        if (timeStr.isNotBlank()) drawMetaRow("Time", timeStr)
+        drawMetaRow("Order Type", orderType)
+        drawMetaRow("Table No.", tableName)
+        if (tokenNumber.isNotBlank()) drawMetaRow("Token No.", "#$tokenNumber")
+
+        y += 2f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
         y += 18f
 
         canvas.drawText("ITEM", 20f, y, boldPaint)
-        canvas.drawText("QTY", 260f, y, boldPaint)
-        rightPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        canvas.drawText("AMOUNT", pageWidth - 20f, y, rightPaint)
-        rightPaint.typeface = Typeface.DEFAULT
+        canvas.drawText("QTY", 215f, y, boldPaint)
+        rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
+        canvas.drawText("UNIT", 310f, y, rightPaint)
+        canvas.drawText("TOTAL", pageWidth - 20f, y, rightPaint)
+        rightPaint.typeface = mono
         y += 10f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
         y += 18f
 
-        for (it in items) {
-            val name = (it["name"] ?: "").toString()
+        items.forEachIndexed { idx, it ->
+            val name = "${idx + 1}. ${(it["name"] ?: "").toString()}"
             val qty = (it["qty"] as? Number)?.toInt() ?: 1
             val amt = (it["total"] as? Number)?.toDouble() ?: 0.0
-            val clipped = if (name.length > 28) name.substring(0, 27) + "…" else name
-            canvas.drawText(clipped, 20f, y, bodyPaint)
-            canvas.drawText("x$qty", 264f, y, bodyPaint)
+            val unit = (it["unitPrice"] as? Number)?.toDouble() ?: (if (qty > 0) amt / qty else amt)
+            val clipped = if (name.length > 23) name.substring(0, 22) + "…" else name
+            canvas.drawText(clipped, 20f, y, boldPaint)
+            canvas.drawText("$qty", 222f, y, bodyPaint)
+            canvas.drawText("₹${String.format(Locale.US, "%.2f", unit)}", 310f, y, rightPaint)
+            rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
             canvas.drawText("₹${String.format(Locale.US, "%.2f", amt)}", pageWidth - 20f, y, rightPaint)
+            rightPaint.typeface = mono
             y += lineHeight.toFloat()
         }
 
         y += 4f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
         y += 18f
-        canvas.drawText("Subtotal", 20f, y, bodyPaint)
+        canvas.drawText("SUBTOTAL", 20f, y, bodyPaint)
         canvas.drawText("₹${String.format(Locale.US, "%.2f", subtotal)}", pageWidth - 20f, y, rightPaint)
-        y += 16f
+        y += 17f
         if (discount > 0) {
-            canvas.drawText("Discount", 20f, y, bodyPaint)
+            canvas.drawText("DISCOUNT", 20f, y, bodyPaint)
             canvas.drawText("-₹${String.format(Locale.US, "%.2f", discount)}", pageWidth - 20f, y, rightPaint)
-            y += 16f
+            y += 17f
         }
-        canvas.drawText("GST", 20f, y, bodyPaint)
-        canvas.drawText("₹${String.format(Locale.US, "%.2f", tax)}", pageWidth - 20f, y, rightPaint)
-        y += 18f
-        titlePaint.textAlign = Paint.Align.LEFT
-        titlePaint.textSize = 14f
-        canvas.drawText("GRAND TOTAL", 20f, y, titlePaint)
-        rightPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        rightPaint.textSize = 14f
-        canvas.drawText("₹${String.format(Locale.US, "%.2f", total)}", pageWidth - 20f, y, rightPaint)
+        val totalPct = cgstPercent + sgstPercent
+        val cgstAmt = if (totalPct > 0) tax * (cgstPercent / totalPct) else tax / 2.0
+        val sgstAmt = tax - cgstAmt
+        canvas.drawText("CGST (${String.format(Locale.US, "%.1f", cgstPercent)}%)", 20f, y, bodyPaint)
+        canvas.drawText("₹${String.format(Locale.US, "%.2f", cgstAmt)}", pageWidth - 20f, y, rightPaint)
+        y += 17f
+        canvas.drawText("SGST (${String.format(Locale.US, "%.1f", sgstPercent)}%)", 20f, y, bodyPaint)
+        canvas.drawText("₹${String.format(Locale.US, "%.2f", sgstAmt)}", pageWidth - 20f, y, rightPaint)
+        y += 14f
+
+        canvas.drawLine(20f, y, pageWidth - 20f, y, solidLinePaint)
         y += 22f
-        canvas.drawText("Payment: $payment", 20f, y, bodyPaint)
-        y += 20f
-        bodyPaint.textAlign = Paint.Align.CENTER
+        titlePaint.textAlign = Paint.Align.LEFT
+        titlePaint.textSize = 15f
+        canvas.drawText("GRAND TOTAL", 20f, y, titlePaint)
+        rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
+        rightPaint.textSize = 16f
+        canvas.drawText("₹${String.format(Locale.US, "%.2f", total)}", pageWidth - 20f, y, rightPaint)
+        rightPaint.typeface = mono
+        rightPaint.textSize = 11.5f
+        y += 10f
+        canvas.drawLine(20f, y, pageWidth - 20f, y, solidLinePaint)
+        y += 18f
+
+        if (customerName.isNotBlank()) {
+            drawMetaRow("Customer Name", customerName)
+            canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
+            y += 18f
+        }
+
+        val pStatus = if (paymentStatus.isNotBlank()) paymentStatus else payment
+        val pMode = if (paymentMode.isNotBlank()) paymentMode else payment
+        canvas.drawText("Payment Status", 20f, y, bodyPaint)
+        rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
+        canvas.drawText(pStatus.uppercase(), pageWidth - 20f, y, rightPaint)
+        y += 18f
+        canvas.drawText("Payment Mode", 20f, y, bodyPaint)
+        canvas.drawText(pMode.uppercase(), pageWidth - 20f, y, rightPaint)
+        rightPaint.typeface = mono
+        y += 24f
+
+        boldPaint.textAlign = Paint.Align.CENTER
         canvas.drawText(
-            if (restaurantFooter.isNotBlank()) restaurantFooter else "Thank you for dining with $restaurantName!",
+            if (restaurantFooter.isNotBlank()) restaurantFooter.uppercase() else "THANK YOU, VISIT AGAIN!",
             pageWidth / 2f,
             y,
-            bodyPaint
+            boldPaint
         )
+        y += 16f
+        bodyPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText("─── ★ ───", pageWidth / 2f, y, bodyPaint)
+        y += 16f
+        canvas.drawText("THANK YOU", pageWidth / 2f, y, boldPaint)
+        y += 15f
+        canvas.drawText("Visit Again!", pageWidth / 2f, y, bodyPaint)
+
+        if (qrBitmap != null) {
+            y += 14f
+            canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
+            y += 18f
+            canvas.drawText("SCAN TO PAY", pageWidth / 2f, y, boldPaint)
+            y += 8f
+            val qrSize = 130f
+            val left = (pageWidth - qrSize) / 2f
+            val destRect = android.graphics.RectF(left, y, left + qrSize, y + qrSize)
+            canvas.drawBitmap(qrBitmap, null, destRect, null)
+            qrBitmap.recycle()
+        }
+
+        boldPaint.textAlign = Paint.Align.LEFT
+        bodyPaint.textAlign = Paint.Align.LEFT
 
         doc.finishPage(page)
         FileOutputStream(outFile).use { out ->

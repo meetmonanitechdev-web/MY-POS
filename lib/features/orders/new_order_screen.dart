@@ -1032,10 +1032,16 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
           message: shareMsg,
           order: resultingOrder,
           restaurantName: state.activeRestaurantName,
+          restaurantTagline: state.restaurantTagline,
           restaurantAddress: state.restaurantAddress,
           restaurantPhone: state.restaurantPhone,
           restaurantGstin: state.restaurantGstin,
+          restaurantFssai: state.restaurantFssai,
           restaurantFooter: state.restaurantFooter,
+          paymentQrBase64: state.paymentQrBase64,
+          taxPercent: state.taxPercent,
+          cgstPercent: state.cgstPercent,
+          sgstPercent: state.sgstPercent,
         );
       }
       if (!mounted) return;

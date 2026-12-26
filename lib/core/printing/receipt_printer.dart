@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -196,7 +197,10 @@ class ReceiptPrinter {
     String restaurantAddress = '',
     String restaurantPhone = '',
     String restaurantGstin = '',
+    String restaurantFssai = '',
+    String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
+    String paymentQrBase64 = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -209,25 +213,45 @@ class ReceiptPrinter {
     final sgst = order.tax - cgst;
     final cgstStr = cgstPctNum.toStringAsFixed(1);
     final sgstStr = sgstPctNum.toStringAsFixed(1);
-    final rows = order.items.map((it) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final dt = order.createdAt;
+    final dateOnly =
+        '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}';
+    final timeOnly =
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+    final rows = order.items.asMap().entries.map((entry) {
+      final idx = entry.key + 1;
+      final it = entry.value;
       final notes = it.hasNotes
           ? '<div class="notes">${_esc(it.notesSummary)}</div>'
           : '';
       return '''
-<tr>
-  <td>${_esc(it.name)}$notes</td>
+<tr class="item-row">
+  <td><b>$idx. ${_esc(it.name)}</b>$notes</td>
   <td class="c">${it.quantity}</td>
-  <td class="r">₹${it.unitPrice.toStringAsFixed(0)}</td>
-  <td class="r">₹${it.lineTotal.toStringAsFixed(2)}</td>
+  <td class="r">₹${it.unitPrice.toStringAsFixed(2)}</td>
+  <td class="r"><b>₹${it.lineTotal.toStringAsFixed(2)}</b></td>
 </tr>''';
     }).join('\n');
 
     final discRow = order.discount > 0
-        ? '<tr><td>Discount</td><td class="r">-₹${order.discount.toStringAsFixed(2)}</td></tr>'
+        ? '<tr><td>DISCOUNT</td><td class="r">-₹${order.discount.toStringAsFixed(2)}</td></tr>'
         : '';
 
     final loyaltyTag =
         order.isLoyalty ? '<div class="badge">LOYALTY MEMBER</div>' : '';
+
+    final qrBlock = paymentQrBase64.trim().isNotEmpty
+        ? '''
+  <div class="qr-box">
+    <div class="qr-title">SCAN TO PAY</div>
+    <img src="data:image/png;base64,${paymentQrBase64.trim()}" alt="Payment QR"/>
+  </div>'''
+        : '';
 
     final splitList = order.splitPayments.isNotEmpty
         ? order.splitPayments
@@ -238,9 +262,9 @@ class ReceiptPrinter {
       final isSplit = order.splitPayments.isNotEmpty;
       final partAmt = (sp['amount'] as num?)?.toDouble();
       final partMethod = (sp['method'] ?? '').toString();
-      final splitLabel = isSplit
-          ? 'TAX INVOICE (SPLIT ${i + 1} OF ${splitList.length})'
-          : 'TAX INVOICE / RESTAURANT BILL';
+      final splitBadge = isSplit
+          ? '<div class="sub"><b>TAX INVOICE (SPLIT ${i + 1} OF ${splitList.length})</b></div>'
+          : '';
       final splitRow = (isSplit && partAmt != null)
           ? '<tr class="split-grand"><td>SPLIT ${i + 1}/${splitList.length} (${_esc(partMethod)})</td><td class="r">₹${partAmt.toStringAsFixed(2)}</td></tr>'
           : '';
@@ -250,36 +274,57 @@ class ReceiptPrinter {
 <div$pageBreakStyle>
   <div class="center">
     <h2>${_esc(restaurantName.toUpperCase())}</h2>
+    ${restaurantTagline.trim().isNotEmpty ? '<div class="tagline"><span>${_esc(restaurantTagline.trim().toUpperCase())}</span></div>' : ''}
     ${restaurantAddress.trim().isNotEmpty ? '<div class="sub">${_esc(restaurantAddress.trim())}</div>' : ''}
     ${restaurantPhone.trim().isNotEmpty ? '<div class="sub">Ph: ${_esc(restaurantPhone.trim())}</div>' : ''}
-    ${restaurantGstin.trim().isNotEmpty ? '<div class="sub">GSTIN: ${_esc(restaurantGstin.trim())}</div>' : ''}
-    <div class="sub"><b>$splitLabel</b></div>
+    ${restaurantGstin.trim().isNotEmpty ? '<div class="reg">GSTIN: ${_esc(restaurantGstin.trim())}</div>' : ''}
+    ${restaurantFssai.trim().isNotEmpty ? '<div class="reg">FSSAI: ${_esc(restaurantFssai.trim())}</div>' : ''}
+    $splitBadge
     $loyaltyTag
   </div>
   <hr/>
-  <div><b>Bill:</b> ${_esc(order.billNumber)}</div>
-  <div><b>Table:</b> ${_esc(order.tableName)} (${_esc(order.orderType.label)})</div>
-  <div><b>Guest:</b> ${_esc(order.customerName)}</div>
-  <div><b>Token:</b> #${_esc(order.displayToken)}</div>
+  <table class="meta">
+    <tr><td class="mk">Bill No.</td><td class="mc">:</td><td class="mv">${_esc(order.billNumber)}</td></tr>
+    <tr><td class="mk">Date</td><td class="mc">:</td><td class="mv">$dateOnly</td></tr>
+    <tr><td class="mk">Time</td><td class="mc">:</td><td class="mv">$timeOnly</td></tr>
+    <tr><td class="mk">Order Type</td><td class="mc">:</td><td class="mv">${_esc(order.orderType.label)}</td></tr>
+    <tr><td class="mk">Table No.</td><td class="mc">:</td><td class="mv">${_esc(order.tableName)}</td></tr>
+    <tr><td class="mk">Token No.</td><td class="mc">:</td><td class="mv">#${_esc(order.displayToken)}</td></tr>
+  </table>
   <hr/>
   <table>
-    <thead><tr><th>ITEM</th><th class="c">QTY</th><th class="r">RATE</th><th class="r">AMT</th></tr></thead>
+    <thead><tr><th>ITEM</th><th class="c">QTY</th><th class="r">UNIT</th><th class="r">TOTAL</th></tr></thead>
     <tbody>$rows</tbody>
   </table>
   <hr/>
-  <table>
-    <tr><td>Subtotal</td><td class="r">₹${order.subtotal.toStringAsFixed(2)}</td></tr>
+  <table class="totals">
+    <tr><td>SUBTOTAL</td><td class="r">₹${order.subtotal.toStringAsFixed(2)}</td></tr>
     $discRow
     <tr><td>CGST ($cgstStr%)</td><td class="r">₹${cgst.toStringAsFixed(2)}</td></tr>
     <tr><td>SGST ($sgstStr%)</td><td class="r">₹${sgst.toStringAsFixed(2)}</td></tr>
-    <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${order.total.toStringAsFixed(2)}</td></tr>
-    $splitRow
+  </table>
+  <div class="grand-box">
+    <table>
+      <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${order.total.toStringAsFixed(2)}</td></tr>
+      $splitRow
+    </table>
+  </div>
+  <hr/>
+  <table class="meta">
+    <tr><td class="mk">Customer Name</td><td class="mc">:</td><td class="mv">${_esc(order.customerName)}</td></tr>
   </table>
   <hr/>
-  <div class="center">
-    <div>Status: ${_esc(order.statusLabel)} • ${_esc(partMethod.isNotEmpty ? partMethod : order.paymentMethod.label)}</div>
-    <div style="margin-top:4px;font-weight:bold;">${_esc(restaurantFooter.trim().isEmpty ? 'Thank You! Visit Again!' : restaurantFooter.trim())}</div>
+  <table class="pay">
+    <tr class="pay-row"><td>Payment Status</td><td class="r"><b>${_esc(order.statusLabel.toUpperCase())}</b></td></tr>
+    <tr><td>Payment Mode</td><td class="r"><b>${_esc((partMethod.isNotEmpty ? partMethod : order.paymentMethod.label).toUpperCase())}</b></td></tr>
+  </table>
+  <div class="center footer">
+    <div class="f-main">${_esc(restaurantFooter.trim().isEmpty ? 'THANK YOU, VISIT AGAIN!' : restaurantFooter.trim().toUpperCase())}</div>
+    <div class="f-star">★</div>
+    <div class="f-ty">THANK YOU</div>
+    <div class="f-sub">Visit Again!</div>
   </div>
+  $qrBlock
 </div>''');
     }
 
@@ -287,6 +332,7 @@ class ReceiptPrinter {
 <html>
 <head>
 <meta charset="utf-8" />
+<title>TAX INVOICE</title>
 <style>
   @page { margin: 4mm; }
   body {
@@ -297,19 +343,35 @@ class ReceiptPrinter {
     color: #111;
   }
   .center { text-align: center; }
-  .token { display:inline-block; border:1.5px solid #111; padding:2px 10px; font-size:16px; font-weight:900; margin-bottom:4px; letter-spacing:0.6px; }
-  h2 { margin: 2px 0; font-size: 16px; letter-spacing: 0.4px; }
-  .sub { font-size: 11px; color: #444; margin-bottom: 6px; }
+  h2 { margin: 4px 0 2px; font-size: 17px; letter-spacing: 0.6px; }
+  .tagline { font-size: 10px; font-weight: bold; letter-spacing: 0.8px; margin: 3px 0 6px; }
+  .sub { font-size: 11px; color: #333; margin: 2px 0; }
+  .reg { font-size: 11px; font-weight: bold; margin: 3px 0; }
   .badge { display:inline-block; border:1px solid #111; padding:1px 6px; font-size:10px; font-weight:bold; margin:4px 0; }
-  hr { border: none; border-top: 1px dashed #333; margin: 6px 0; }
+  hr { border: none; border-top: 1px dashed #666; margin: 7px 0; }
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 3px 1px; vertical-align: top; text-align: left; }
-  th { font-size: 10.5px; border-bottom: 1px dashed #333; }
+  th { font-size: 10.5px; border-bottom: 1px dashed #666; }
+  .item-row td { border-bottom: 1px dashed #ddd; padding: 5px 1px; }
+  .meta .mk { font-weight: bold; width: 42%; }
+  .meta .mc { width: 6%; text-align: center; }
+  .meta .mv { text-align: right; }
   .c { text-align: center; width: 28px; }
   .r { text-align: right; white-space: nowrap; }
-  .notes { font-size: 10px; color: #555; }
-  .grand { font-size: 14px; font-weight: bold; }
-  .split-grand { font-size: 18px; font-weight: 900; }
+  .notes { font-size: 10px; color: #555; font-weight: normal; }
+  .totals td { padding: 3px 1px; }
+  .grand-box { border-top: 2px solid #111; border-bottom: 2px solid #111; margin: 6px 0; padding: 4px 0; }
+  .grand { font-size: 15px; font-weight: 900; }
+  .split-grand { font-size: 17px; font-weight: 900; }
+  .pay-row td { border-bottom: 1px dashed #ddd; padding-bottom: 5px; }
+  .footer { margin-top: 10px; }
+  .f-main { font-weight: bold; font-size: 11.5px; letter-spacing: 0.5px; }
+  .f-star { margin: 5px 0; font-size: 12px; }
+  .f-ty { font-weight: 900; font-size: 12.5px; letter-spacing: 1px; }
+  .f-sub { font-style: italic; font-size: 11px; margin-top: 2px; }
+  .qr-box { text-align: center; margin-top: 10px; padding-top: 8px; border-top: 1px dashed #666; }
+  .qr-title { font-size: 10.5px; font-weight: bold; letter-spacing: 0.8px; margin-bottom: 5px; }
+  .qr-box img { width: 145px; height: 145px; object-fit: contain; }
 </style>
 </head>
 <body>
@@ -339,6 +401,7 @@ ${pagesHtml.join('\n')}
 <html>
 <head>
 <meta charset="utf-8" />
+<title>TAX INVOICE</title>
 <style>
   @page { margin: 4mm; }
   body {
@@ -385,7 +448,10 @@ ${pagesHtml.join('\n')}
       restaurantAddress: state.restaurantAddress,
       restaurantPhone: state.restaurantPhone,
       restaurantGstin: state.restaurantGstin,
+      restaurantFssai: state.restaurantFssai,
+      restaurantTagline: state.restaurantTagline,
       restaurantFooter: state.restaurantFooter,
+      paymentQrBase64: state.paymentQrBase64,
       taxPercent: state.taxPercent,
       cgstPercent: state.cgstPercent,
       sgstPercent: state.sgstPercent,
@@ -397,7 +463,10 @@ ${pagesHtml.join('\n')}
       restaurantAddress: state.restaurantAddress,
       restaurantPhone: state.restaurantPhone,
       restaurantGstin: state.restaurantGstin,
+      restaurantFssai: state.restaurantFssai,
+      restaurantTagline: state.restaurantTagline,
       restaurantFooter: state.restaurantFooter,
+      paymentQrEscPosBase64: state.paymentQrEscPosBase64,
       taxPercent: state.taxPercent,
       cgstPercent: state.cgstPercent,
       sgstPercent: state.sgstPercent,
@@ -928,6 +997,16 @@ ${pagesHtml.join('\n')}
                         fontSize: 15,
                       ),
                     ),
+                    if (state.restaurantTagline.trim().isNotEmpty)
+                      Text(
+                        state.restaurantTagline.trim().toUpperCase(),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.6,
+                        ),
+                      ),
                     if (state.restaurantAddress.trim().isNotEmpty)
                       Text(
                         state.restaurantAddress.trim(),
@@ -944,7 +1023,15 @@ ${pagesHtml.join('\n')}
                       Text(
                         'GSTIN: ${state.restaurantGstin.trim()}',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 11),
+                        style: const TextStyle(
+                            fontSize: 11, fontWeight: FontWeight.w700),
+                      ),
+                    if (state.restaurantFssai.trim().isNotEmpty)
+                      Text(
+                        'FSSAI: ${state.restaurantFssai.trim()}',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 11, fontWeight: FontWeight.w700),
                       ),
                     Text(
                       isKot ? '** KITCHEN ORDER TICKET **' : 'TAX INVOICE / BILL',
@@ -1036,14 +1123,47 @@ ${pagesHtml.join('\n')}
                           ),
                       ],
                       const SizedBox(height: 8),
+                      _previewRow(
+                        'Payment Status',
+                        order.statusLabel.toUpperCase(),
+                        bold: true,
+                      ),
+                      _previewRow(
+                        'Payment Mode',
+                        order.paymentMethod.label.toUpperCase(),
+                        bold: true,
+                      ),
+                      const SizedBox(height: 8),
                       Text(
                         state.restaurantFooter.trim().isEmpty
-                            ? 'Thank You! Visit Again!'
-                            : state.restaurantFooter.trim(),
+                            ? 'THANK YOU, VISIT AGAIN!'
+                            : state.restaurantFooter.trim().toUpperCase(),
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                             fontSize: 11, fontWeight: FontWeight.w700),
                       ),
+                      if (state.paymentQrBase64.trim().isNotEmpty) ...[
+                        const Divider(height: 16),
+                        const Text(
+                          'SCAN TO PAY',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.6,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Center(
+                          child: Image.memory(
+                            base64Decode(state.paymentQrBase64.trim()),
+                            width: 140,
+                            height: 140,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                          ),
+                        ),
+                      ],
                     ],
                   ],
                 ),

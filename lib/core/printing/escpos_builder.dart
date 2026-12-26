@@ -163,7 +163,10 @@ class EscPosBuilder {
     String restaurantAddress = '',
     String restaurantPhone = '',
     String restaurantGstin = '',
+    String restaurantFssai = '',
+    String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
+    String paymentQrEscPosBase64 = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -177,7 +180,10 @@ class EscPosBuilder {
         restaurantAddress: restaurantAddress,
         restaurantPhone: restaurantPhone,
         restaurantGstin: restaurantGstin,
+        restaurantFssai: restaurantFssai,
+        restaurantTagline: restaurantTagline,
         restaurantFooter: restaurantFooter,
+        paymentQrEscPosBase64: paymentQrEscPosBase64,
         taxPercent: taxPercent,
         cgstPercent: cgstPercent,
         sgstPercent: sgstPercent,
@@ -198,7 +204,10 @@ class EscPosBuilder {
           restaurantAddress: restaurantAddress,
           restaurantPhone: restaurantPhone,
           restaurantGstin: restaurantGstin,
+          restaurantFssai: restaurantFssai,
+          restaurantTagline: restaurantTagline,
           restaurantFooter: restaurantFooter,
+          paymentQrEscPosBase64: paymentQrEscPosBase64,
           taxPercent: taxPercent,
           cgstPercent: cgstPercent,
           sgstPercent: sgstPercent,
@@ -220,7 +229,10 @@ class EscPosBuilder {
     String restaurantAddress = '',
     String restaurantPhone = '',
     String restaurantGstin = '',
+    String restaurantFssai = '',
+    String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
+    String paymentQrEscPosBase64 = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -278,6 +290,9 @@ class EscPosBuilder {
       bold: true,
       doubleHeight: true,
     );
+    if (restaurantTagline.trim().isNotEmpty) {
+      _addCenteredWrapped(out, restaurantTagline.trim().toUpperCase(), cols);
+    }
     if (restaurantAddress.trim().isNotEmpty) {
       _addCenteredWrapped(out, restaurantAddress.trim(), cols);
     }
@@ -285,16 +300,19 @@ class EscPosBuilder {
       _addCenteredWrapped(out, 'Ph: ${restaurantPhone.trim()}', cols);
     }
     if (restaurantGstin.trim().isNotEmpty) {
-      _addCenteredWrapped(out, 'GSTIN: ${restaurantGstin.trim()}', cols);
+      _addCenteredWrapped(out, 'GSTIN: ${restaurantGstin.trim()}', cols, bold: true);
     }
-    _addCenteredWrapped(
-      out,
-      splitIndex != null && splitTotal != null
-          ? 'TAX INVOICE (SPLIT $splitIndex/$splitTotal)'
-          : 'TAX INVOICE',
-      cols,
-      bold: true,
-    );
+    if (restaurantFssai.trim().isNotEmpty) {
+      _addCenteredWrapped(out, 'FSSAI: ${restaurantFssai.trim()}', cols, bold: true);
+    }
+    if (splitIndex != null && splitTotal != null) {
+      _addCenteredWrapped(
+        out,
+        'TAX INVOICE (SPLIT $splitIndex/$splitTotal)',
+        cols,
+        bold: true,
+      );
+    }
     if (order.isLoyalty) {
       _addCenteredWrapped(
         out,
@@ -304,39 +322,35 @@ class EscPosBuilder {
       );
     }
 
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final dt = order.createdAt;
+    final dateOnly =
+        '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}';
+    final timeOnly =
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
     _addLine(out, sep);
-    final billLeft = 'Bill: ${order.billNumber}';
-    final tokenRight = 'Token: #${order.displayToken}';
-    if (billLeft.length + 1 + tokenRight.length <= cols) {
-      _addLine(out, _padLR(billLeft, tokenRight, cols));
-    } else {
-      for (final bLn in _wrapText(billLeft, cols)) {
-        _addLine(out, bLn);
-      }
-      _addLine(out, tokenRight);
-    }
-    final tableLine = order.tableName.toLowerCase() == order.orderType.label.toLowerCase()
-        ? 'Type: ${order.orderType.label}'
-        : 'Table: ${order.tableName} (${order.orderType.label})';
-    for (final tLn in _wrapText(tableLine, cols)) {
-      _addLine(out, tLn);
-    }
-    if (order.customerName.trim().isNotEmpty) {
-      for (final gLn in _wrapText('Guest: ${order.customerName}', cols)) {
-        _addLine(out, gLn);
-      }
-    }
+    _addLine(out, _padLR('Bill No.   :', order.billNumber, cols));
+    _addLine(out, _padLR('Date       :', dateOnly, cols));
+    _addLine(out, _padLR('Time       :', timeOnly, cols));
+    _addLine(out, _padLR('Order Type :', order.orderType.label, cols));
+    _addLine(out, _padLR('Table No.  :', order.tableName, cols));
+    _addLine(out, _padLR('Token No.  :', '#${order.displayToken}', cols));
 
     _addLine(out, sep);
     final colHeader =
-        '${_fitLeft('ITEM', itemW)} ${_fitRight('QTY', qtyW)} ${_fitRight('RATE', rateW)} ${_fitRight('AMT', amtW)}';
+        '${_fitLeft('ITEM', itemW)} ${_fitRight('QTY', qtyW)} ${_fitRight('UNIT', rateW)} ${_fitRight('TOTAL', amtW)}';
     _setStyle(out, bold: true);
     _addLine(out, colHeader);
     _setStyle(out);
     _addLine(out, sep);
 
-    for (final it in order.items) {
-      final cleanName = _ascii(it.name).trim();
+    for (var i = 0; i < order.items.length; i++) {
+      final it = order.items[i];
+      final cleanName = '${i + 1}. ${_ascii(it.name).trim()}';
       final qtyStr = _fitRight('${it.quantity}', qtyW);
       final rateStr = _fitRight(_fmtPrice(it.unitPrice, rateW), rateW);
       final amtStr = _fitRight(_fmtPrice(it.lineTotal, amtW), amtW);
@@ -360,20 +374,20 @@ class EscPosBuilder {
     _addLine(out, sep);
     _addLine(
       out,
-      _padLR('Subtotal ($totalQty items)', order.subtotal.toStringAsFixed(2), cols),
+      _padLR('SUBTOTAL ($totalQty)', 'Rs.${order.subtotal.toStringAsFixed(2)}', cols),
     );
     if (order.discount > 0) {
       _addLine(
         out,
-        _padLR('Discount', '-${order.discount.toStringAsFixed(2)}', cols),
+        _padLR('DISCOUNT', '-Rs.${order.discount.toStringAsFixed(2)}', cols),
       );
     }
     if (taxPercent > 0 || order.tax > 0) {
-      _addLine(out, _padLR('CGST ($cgstPctStr%)', cgst.toStringAsFixed(2), cols));
-      _addLine(out, _padLR('SGST ($sgstPctStr%)', sgst.toStringAsFixed(2), cols));
+      _addLine(out, _padLR('CGST ($cgstPctStr%)', 'Rs.${cgst.toStringAsFixed(2)}', cols));
+      _addLine(out, _padLR('SGST ($sgstPctStr%)', 'Rs.${sgst.toStringAsFixed(2)}', cols));
     }
 
-    _addLine(out, sep);
+    _addLine(out, '=' * cols);
     _setStyle(out, bold: true, doubleHeight: true);
     _addLine(
       out,
@@ -392,23 +406,43 @@ class EscPosBuilder {
       );
       _setStyle(out);
     }
-    _addLine(out, sep);
+    _addLine(out, '=' * cols);
 
+    if (order.customerName.trim().isNotEmpty) {
+      _addLine(out, _padLR('Customer Name :', order.customerName, cols));
+      _addLine(out, sep);
+    }
+
+    _setStyle(out, bold: true);
+    _addLine(out, _padLR('Payment Status', order.statusLabel.toUpperCase(), cols));
     _addLine(
       out,
-      _padLR(
-        'Pay: ${splitMethod ?? order.paymentMethod.label}',
-        order.statusLabel,
-        cols,
-      ),
+      _padLR('Payment Mode', (splitMethod ?? order.paymentMethod.label).toUpperCase(), cols),
     );
-    _addCenteredWrapped(out, 'SAC 996331', cols);
+    _setStyle(out);
+    _addLine(out, sep);
     _addCenteredWrapped(
       out,
-      restaurantFooter.trim().isEmpty ? 'Thank You! Visit Again!' : restaurantFooter.trim(),
+      restaurantFooter.trim().isEmpty
+          ? 'THANK YOU, VISIT AGAIN!'
+          : restaurantFooter.trim().toUpperCase(),
       cols,
       bold: true,
     );
+    _addCenteredWrapped(out, '--- * ---', cols);
+    _addCenteredWrapped(out, 'THANK YOU', cols, bold: true);
+    _addCenteredWrapped(out, 'Visit Again!', cols);
+
+    if (paymentQrEscPosBase64.trim().isNotEmpty) {
+      try {
+        final qrBytes = base64Decode(paymentQrEscPosBase64.trim());
+        if (qrBytes.isNotEmpty) {
+          _addLine(out, sep);
+          _addCenteredWrapped(out, 'SCAN TO PAY', cols, bold: true);
+          out.addAll(qrBytes);
+        }
+      } catch (_) {}
+    }
 
     _finishAndCut(out, autoCut: autoCut);
     return Uint8List.fromList(out);

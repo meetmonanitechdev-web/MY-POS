@@ -50,33 +50,61 @@ class EBillSender {
     String restaurantAddress = '',
     String restaurantPhone = '',
     String restaurantGstin = '',
+    String restaurantFssai = '',
+    String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
+    String paymentQrBase64 = '',
+    int taxPercent = 5,
+    double? cgstPercent,
+    double? sgstPercent,
   }) async {
     await Clipboard.setData(ClipboardData(text: message));
     if (kIsWeb) return true;
     try {
       if (order != null) {
+        const months = [
+          'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+        ];
+        final dt = order.createdAt;
+        final dateOnly =
+            '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}';
+        final timeOnly =
+            '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+        final cgstPctNum = cgstPercent ?? (taxPercent / 2.0);
+        final sgstPctNum = sgstPercent ?? (taxPercent / 2.0);
         final pdfOk = await _channel.invokeMethod<bool>('sendPdfEBill', {
           'phone': phone,
           'message': message,
           'billNumber': order.billNumber,
+          'tokenNumber': order.displayToken,
+          'dateStr': dateOnly,
+          'timeStr': timeOnly,
           'restaurantName': restaurantName ?? 'LiveRestro',
+          'restaurantTagline': restaurantTagline,
           'restaurantAddress': restaurantAddress,
           'restaurantPhone': restaurantPhone,
           'restaurantGstin': restaurantGstin,
+          'restaurantFssai': restaurantFssai,
           'restaurantFooter': restaurantFooter,
+          'paymentQrBase64': paymentQrBase64,
           'tableName': order.tableName,
           'orderType': order.orderType.label,
           'customerName': order.customerName,
           'subtotal': order.subtotal,
           'discount': order.discount,
           'tax': order.tax,
+          'cgstPercent': cgstPctNum,
+          'sgstPercent': sgstPctNum,
           'total': order.total,
+          'paymentStatus': order.statusLabel.toUpperCase(),
+          'paymentMode': order.paymentMethod.label.toUpperCase(),
           'payment': '${order.paymentMethod.label} (${order.statusLabel})',
           'items': order.items
               .map((it) => {
                     'name': it.name,
                     'qty': it.quantity,
+                    'unitPrice': it.unitPrice,
                     'total': it.lineTotal,
                   })
               .toList(),

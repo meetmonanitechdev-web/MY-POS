@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../../core/data/mock_data.dart';
+import '../../core/printing/qr_image_picker.dart';
 import '../../core/printing/receipt_printer.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
@@ -1243,29 +1245,58 @@ class _RestaurantProfileCard extends StatefulWidget {
 
 class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
   late final TextEditingController _nameCtrl;
+  late final TextEditingController _taglineCtrl;
   late final TextEditingController _addrCtrl;
   late final TextEditingController _phoneCtrl;
   late final TextEditingController _gstinCtrl;
+  late final TextEditingController _fssaiCtrl;
   late final TextEditingController _footerCtrl;
+  bool _uploadingQr = false;
 
   @override
   void initState() {
     super.initState();
     _nameCtrl = TextEditingController(text: widget.state.activeRestaurantName);
+    _taglineCtrl = TextEditingController(text: widget.state.restaurantTagline);
     _addrCtrl = TextEditingController(text: widget.state.restaurantAddress);
     _phoneCtrl = TextEditingController(text: widget.state.restaurantPhone);
     _gstinCtrl = TextEditingController(text: widget.state.restaurantGstin);
+    _fssaiCtrl = TextEditingController(text: widget.state.restaurantFssai);
     _footerCtrl = TextEditingController(text: widget.state.restaurantFooter);
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
+    _taglineCtrl.dispose();
     _addrCtrl.dispose();
     _phoneCtrl.dispose();
     _gstinCtrl.dispose();
+    _fssaiCtrl.dispose();
     _footerCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickAndSaveQr() async {
+    if (_uploadingQr) return;
+    setState(() => _uploadingQr = true);
+    try {
+      final b64 = await pickQrImageBase64();
+      if (!mounted) return;
+      if (b64 == null || b64.isEmpty) {
+        showAppToast(context, 'No QR photo selected');
+        return;
+      }
+      final escpos = await buildEscPosQrRasterBase64(b64);
+      if (!mounted) return;
+      widget.state.setRestaurantProfile(
+        qrBase64: b64,
+        qrEscPosBase64: escpos,
+      );
+      showAppToast(context, 'Payment QR photo saved for bills');
+    } finally {
+      if (mounted) setState(() => _uploadingQr = false);
+    }
   }
 
   @override
@@ -1300,6 +1331,15 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
             ),
             const SizedBox(height: 10),
             TextField(
+              controller: _taglineCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Restaurant Tagline (e.g. GOOD FOOD. GREAT MEMORIES.)',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
               controller: _addrCtrl,
               maxLines: 2,
               decoration: const InputDecoration(
@@ -1309,14 +1349,23 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
               ),
             ),
             const SizedBox(height: 10),
+            TextField(
+              controller: _phoneCtrl,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: 'Phone Number',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
                   child: TextField(
-                    controller: _phoneCtrl,
-                    keyboardType: TextInputType.phone,
+                    controller: _gstinCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'Phone Number',
+                      labelText: 'GSTIN',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
@@ -1325,9 +1374,9 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
-                    controller: _gstinCtrl,
+                    controller: _fssaiCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'GSTIN / FSSAI',
+                      labelText: 'FSSAI Number',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
@@ -1345,6 +1394,114 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
               ),
             ),
             const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.grey.shade300),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.grey.shade300),
+                    ),
+                    child: widget.state.paymentQrBase64.isNotEmpty
+                        ? ClipRRect(
+                            borderRadius: BorderRadius.circular(7),
+                            child: Image.memory(
+                              base64Decode(widget.state.paymentQrBase64),
+                              fit: BoxFit.contain,
+                              errorBuilder: (_, _, _) => const Icon(
+                                Icons.qr_code_2,
+                                size: 32,
+                                color: Colors.grey,
+                              ),
+                            ),
+                          )
+                        : const Icon(
+                            Icons.qr_code_2,
+                            size: 32,
+                            color: Colors.grey,
+                          ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Payment QR Code',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          widget.state.paymentQrBase64.isNotEmpty
+                              ? 'Printed at the bottom of bills for customer payment'
+                              : 'Upload your UPI / payment QR photo to print on bills',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: _uploadingQr ? null : _pickAndSaveQr,
+                              icon: _uploadingQr
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.upload_outlined, size: 16),
+                              label: Text(
+                                widget.state.paymentQrBase64.isNotEmpty
+                                    ? 'Change QR'
+                                    : 'Upload QR Photo',
+                              ),
+                            ),
+                            if (widget.state.paymentQrBase64.isNotEmpty)
+                              TextButton.icon(
+                                onPressed: () {
+                                  widget.state.setRestaurantProfile(
+                                    qrBase64: '',
+                                    qrEscPosBase64: '',
+                                  );
+                                  showAppToast(context, 'Payment QR removed');
+                                },
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  size: 16,
+                                  color: Colors.red,
+                                ),
+                                label: const Text(
+                                  'Remove',
+                                  style: TextStyle(color: Colors.red),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
@@ -1355,9 +1512,11 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
                 onPressed: () {
                   widget.state.setRestaurantProfile(
                     name: _nameCtrl.text,
+                    tagline: _taglineCtrl.text,
                     address: _addrCtrl.text,
                     phone: _phoneCtrl.text,
                     gstin: _gstinCtrl.text,
+                    fssai: _fssaiCtrl.text,
                     footer: _footerCtrl.text,
                   );
                   showAppToast(context, 'Restaurant details saved');
