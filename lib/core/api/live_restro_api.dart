@@ -235,13 +235,13 @@ class SalesMetricsSnapshot {
   final double totalTax;
 
   factory SalesMetricsSnapshot.fromJson(Map<String, dynamic> json) {
+    double asD(dynamic v) =>
+        v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
+    int asI(dynamic v) =>
+        v is num ? v.toInt() : (int.tryParse('${v ?? ''}') ?? 0);
     return SalesMetricsSnapshot(
-      totalRevenue: (json['total_revenue'] as num?)?.toDouble() ??
-          (json['totalRevenue'] as num?)?.toDouble() ??
-          0.0,
-      totalOrders: (json['total_orders'] as num?)?.toInt() ??
-          (json['totalOrders'] as num?)?.toInt() ??
-          0,
+      totalRevenue: asD(json['total_revenue'] ?? json['totalRevenue']),
+      totalOrders: asI(json['total_orders'] ?? json['totalOrders']),
       dineInRevenue: (json['dine_in_revenue'] as num?)?.toDouble() ??
           (json['dineInRevenue'] as num?)?.toDouble() ??
           0.0,
@@ -363,6 +363,8 @@ class DashboardSnapshot {
     required this.dailyTrend,
     this.modifiedOrders = const AuditSummary.empty(),
     this.cancelledKot = const AuditSummary.empty(),
+    this.openingTime = '',
+    this.closingTime = '',
   });
 
   final int outletId;
@@ -374,6 +376,8 @@ class DashboardSnapshot {
   final List<TrendPoint> dailyTrend;
   final AuditSummary modifiedOrders;
   final AuditSummary cancelledKot;
+  final String openingTime;
+  final String closingTime;
 
   factory DashboardSnapshot.fromJson(Map<String, dynamic> rawJson) {
     final json = (rawJson['data'] is Map<String, dynamic>)
@@ -398,6 +402,17 @@ class DashboardSnapshot {
         (json['cancelledKot'] as Map<String, dynamic>?) ??
         const {};
 
+    int asInt(dynamic v) =>
+        v is num ? v.toInt() : (int.tryParse('${v ?? ''}') ?? 0);
+    final totalTbl = asInt(
+      floor['total_tables'] ?? floor['totalTables'] ?? json['totalTableCount'],
+    );
+    final occTbl = asInt(
+      floor['occupied_tables'] ?? floor['occupiedTables'] ?? json['activeTableCount'],
+    );
+    final availRaw = floor['available_tables'] ?? floor['availableTables'];
+    final availTbl =
+        availRaw != null ? asInt(availRaw) : (totalTbl - occTbl).clamp(0, totalTbl);
     return DashboardSnapshot(
       outletId: (json['outlet_id'] as num?)?.toInt() ??
           (json['RestroID'] as num?)?.toInt() ??
@@ -408,27 +423,13 @@ class DashboardSnapshot {
           .toString(),
       isOnline: json['is_online'] != false && json['is_online'] != 0,
       floorStats: FloorStats(
-        totalTables: (floor['total_tables'] as num?)?.toInt() ??
-            (floor['totalTables'] as num?)?.toInt() ??
-            0,
-        availableTables: (floor['available_tables'] as num?)?.toInt() ??
-            (floor['availableTables'] as num?)?.toInt() ??
-            0,
-        billRequested: (floor['bill_requested'] as num?)?.toInt() ??
-            (floor['billRequested'] as num?)?.toInt() ??
-            0,
-        expectingVacant: (floor['expecting_vacant'] as num?)?.toInt() ??
-            (floor['expectingVacant'] as num?)?.toInt() ??
-            0,
-        occupiedTables: (floor['occupied_tables'] as num?)?.toInt() ??
-            (floor['occupiedTables'] as num?)?.toInt() ??
-            0,
-        holdTables: (floor['hold_tables'] as num?)?.toInt() ??
-            (floor['holdTables'] as num?)?.toInt() ??
-            0,
-        reservedTables: (floor['reserved_tables'] as num?)?.toInt() ??
-            (floor['reservedTables'] as num?)?.toInt() ??
-            0,
+        totalTables: totalTbl,
+        availableTables: availTbl,
+        billRequested: asInt(floor['bill_requested'] ?? floor['billRequested']),
+        expectingVacant: asInt(floor['expecting_vacant'] ?? floor['expectingVacant']),
+        occupiedTables: occTbl,
+        holdTables: asInt(floor['hold_tables'] ?? floor['holdTables']),
+        reservedTables: asInt(floor['reserved_tables'] ?? floor['reservedTables']),
       ),
       salesMetrics: SalesMetricsSnapshot.fromJson(sales),
       paymentMethods: {
@@ -464,6 +465,8 @@ class DashboardSnapshot {
           .toList(),
       modifiedOrders: AuditSummary.fromJson(modRaw, amountKey: 'amount'),
       cancelledKot: AuditSummary.fromJson(kotRaw, amountKey: 'removed_amount'),
+      openingTime: (json['opening_time'] ?? '').toString(),
+      closingTime: (json['closing_time'] ?? '').toString(),
     );
   }
 }
@@ -516,11 +519,13 @@ class MenuVariantOption {
   final double cost;
 
   factory MenuVariantOption.fromJson(Map<String, dynamic> json) {
+    double asD(dynamic v) =>
+        v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
     return MenuVariantOption(
-      id: (json['id'] ?? json['name'] ?? '').toString(),
-      name: (json['name'] ?? '').toString(),
-      price: (json['price'] as num?)?.toDouble() ?? 0.0,
-      cost: (json['cost'] as num?)?.toDouble() ?? 0.0,
+      id: (json['id'] ?? json['variant_id'] ?? json['name'] ?? '').toString(),
+      name: (json['name'] ?? json['variant_name'] ?? '').toString(),
+      price: asD(json['price'] ?? json['variant_price']),
+      cost: asD(json['cost'] ?? json['variant_cost']),
     );
   }
 
@@ -636,36 +641,44 @@ class MenuItemOption {
     Map<String, dynamic> json, {
     Map<int, String> categoryLookup = const {},
   }) {
-    final catId = (json['category_id'] as num?)?.toInt();
-    final rawPrice = (json['price'] as num?)?.toDouble() ??
-        (json['item_price'] as num?)?.toDouble() ??
-        (json['base_price_per_unit'] as num?)?.toDouble() ??
-        0.0;
+    double asD(dynamic v) =>
+        v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
+    int asI(dynamic v) =>
+        v is num ? v.toInt() : (int.tryParse('${v ?? ''}') ?? 0);
+    final catId = json['category_id'] == null ? null : asI(json['category_id']);
+    final rawPrice = asD(
+      json['price'] ?? json['item_price'] ?? json['base_price_per_unit'],
+    );
     final rawCat = json['category'] ??
         json['category_name'] ??
         (catId != null ? categoryLookup[catId] : null) ??
         'Menu';
-    final isVegVal = json['is_veg'] != false && json['is_veg'] != 0;
+    final isVegVal = json['is_veg'] != false &&
+        json['is_veg'] != 0 &&
+        json['is_veg'] != '0';
     final rawVariants = (json['variants'] as List?) ?? const [];
     final rawAddons = (json['addon_ids'] as List?) ?? const [];
     return MenuItemOption(
-      id: (json['id'] as num?)?.toInt() ??
-          (json['item_id'] as num?)?.toInt() ??
-          0,
+      id: asI(json['id'] ?? json['item_id']),
       name: (json['name'] ?? json['item_name'] ?? 'Item').toString(),
       price: rawPrice,
       isVeg: isVegVal,
       category: rawCat.toString(),
-      isAvailable:
-          json['is_available'] != false && json['is_available'] != 0,
-      costPrice: (json['cost_price'] as num?)?.toDouble() ?? 0.0,
-      prepTime: (json['prep_time'] as num?)?.toInt() ?? 15,
+      isAvailable: json['is_available'] != false &&
+          json['is_available'] != 0 &&
+          json['is_available'] != '0',
+      costPrice: asD(json['cost_price'] ?? json['item_cost']),
+      prepTime: asI(json['prep_time'] ?? json['preparation_time'] ?? 15),
       itemCode: (json['item_code'] ?? '').toString(),
-      foodType: (json['food_type'] ?? (isVegVal ? 'veg' : 'non_veg')).toString(),
+      foodType:
+          (json['food_type'] ?? (isVegVal ? 'veg' : 'non_veg')).toString(),
       pricingMode: (json['pricing_mode'] ?? 'fixed').toString(),
-      description: (json['description'] ?? '').toString(),
-      isFavorite: json['is_favorite'] == true || json['is_favorite'] == 1,
-      displayOrder: (json['display_order'] as num?)?.toInt() ?? 0,
+      description:
+          (json['description'] ?? json['item_description'] ?? '').toString(),
+      isFavorite: json['is_favorite'] == true ||
+          json['is_favorite'] == 1 ||
+          json['is_favorite'] == '1',
+      displayOrder: asI(json['display_order']),
       variants: rawVariants
           .whereType<Map>()
           .map((e) => MenuVariantOption.fromJson(Map<String, dynamic>.from(e)))
@@ -711,32 +724,32 @@ class TableOption {
     Map<String, dynamic> json, {
     Map<int, String> zoneLookup = const {},
   }) {
+    double asD(dynamic v) =>
+        v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
+    int asI(dynamic v) =>
+        v is num ? v.toInt() : (int.tryParse('${v ?? ''}') ?? 0);
     final fullName =
         (json['name'] ?? json['table_number'] ?? 'Table').toString();
     final rawShort = (json['short_name'] ?? '').toString();
     final fallbackShort = fullName.contains(' - ')
         ? fullName.split(' - ').last.trim()
         : fullName;
-    final zid = (json['zone_id'] as num?)?.toInt();
+    final zid = json['zone_id'] == null ? null : asI(json['zone_id']);
     final rawZone = json['zone'] ??
         json['zone_name'] ??
         (zid != null ? zoneLookup[zid] : null) ??
         (fullName.contains(' - ') ? fullName.split(' - ').first.trim() : null) ??
         'DINING HALL';
     return TableOption(
-      id: (json['id'] as num?)?.toInt() ??
-          (json['table_id'] as num?)?.toInt() ??
-          0,
+      id: asI(json['id'] ?? json['table_id']),
       name: fullName,
       shortName: rawShort.isNotEmpty ? rawShort : fallbackShort,
       zone: rawZone.toString().toUpperCase(),
-      capacity: (json['capacity'] as num?)?.toInt() ??
-          (json['table_capacity'] as num?)?.toInt() ??
-          4,
+      capacity: asI(json['capacity'] ?? json['table_capacity'] ?? 4),
       status: (json['status'] ?? json['table_status'] ?? 'available').toString(),
-      runningBill: (json['running_bill'] as num?)?.toDouble() ?? 0.0,
+      runningBill: asD(json['running_bill']),
       activeOrderId: json['active_order_id']?.toString(),
-      elapsedMinutes: (json['elapsed_minutes'] as num?)?.toInt() ?? 0,
+      elapsedMinutes: asI(json['elapsed_minutes']),
     );
   }
 }
@@ -755,7 +768,7 @@ class LiveRestroApi {
   })  : baseUrl = baseUrl ??
             const String.fromEnvironment(
               'API_URL',
-              defaultValue: 'http://127.0.0.1:8080',
+              defaultValue: 'https://pos.liverestro.com',
             ),
         _client = client ?? http.Client(),
         endpoints = endpoints ?? const ApiEndpointConfig();
@@ -827,8 +840,21 @@ class LiveRestroApi {
     return const [];
   }
 
+  Future<bool>? _refreshInFlight;
+
   Future<bool> _tryRefreshAuth() async {
     if (refreshToken.isEmpty) return false;
+    if (_refreshInFlight != null) return _refreshInFlight!;
+    final fut = _performRefreshAuth();
+    _refreshInFlight = fut;
+    try {
+      return await fut;
+    } finally {
+      _refreshInFlight = null;
+    }
+  }
+
+  Future<bool> _performRefreshAuth() async {
     try {
       final resp = await _client
           .post(
@@ -848,15 +874,27 @@ class LiveRestroApi {
       final container = (decoded['data'] is Map<String, dynamic>)
           ? (decoded['data'] as Map<String, dynamic>)
           : decoded;
-      final newToken = (container['token'] ??
+      final tokensMap = (container['tokens'] is Map<String, dynamic>)
+          ? (container['tokens'] as Map<String, dynamic>)
+          : (decoded['tokens'] is Map<String, dynamic>
+              ? (decoded['tokens'] as Map<String, dynamic>)
+              : const <String, dynamic>{});
+      final newToken = (tokensMap['accessToken'] ??
+              tokensMap['access_token'] ??
+              container['token'] ??
               container['accessToken'] ??
               container['access_token'] ??
+              decoded['token'] ??
+              decoded['accessToken'] ??
               '')
           .toString();
       if (newToken.isEmpty) return false;
       authToken = newToken;
-      final nextRefresh = (container['refreshToken'] ??
+      final nextRefresh = (tokensMap['refreshToken'] ??
+              tokensMap['refresh_token'] ??
+              container['refreshToken'] ??
               container['refresh_token'] ??
+              decoded['refreshToken'] ??
               refreshToken)
           .toString();
       refreshToken = nextRefresh;
@@ -940,6 +978,11 @@ class LiveRestroApi {
   /// Queries the server's endpoint manifest (`/api/v1/app-config` or `/health`)
   /// so route/API changes on the server propagate to the app automatically.
   Future<bool> syncServerManifest() async {
+    if (baseUrl.toLowerCase().contains('liverestro.com')) {
+      supportsSse = false;
+      serverPollIntervalSeconds = 5;
+      return false;
+    }
     for (final path in [endpoints.appConfig, endpoints.health]) {
       try {
         final json = await _getJson(path);
@@ -1018,8 +1061,11 @@ class LiveRestroApi {
     String? paymentMethod,
   }) async {
     final (defStart, defEnd) = _dateBoundsForFilter(filter);
-    final effStart = startDate ?? defStart;
-    final effEnd = endDate ?? defEnd;
+    final now = DateTime.now();
+    String iso(DateTime d) =>
+        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final effStart = startDate ?? defStart ?? (outletId == 0 ? iso(now.subtract(const Duration(days: 29))) : null);
+    final effEnd = endDate ?? defEnd ?? (outletId == 0 ? iso(now) : null);
     final query = <String, String>{
       'outlet_id': '$outletId',
       if (outletId > 0) 'RestroID': '$outletId',
@@ -1150,9 +1196,77 @@ class LiveRestroApi {
     }
 
     final list = _extractList(tablesJson, const ['tables']);
-    return list
-        .map((raw) => TableOption.fromJson(raw, zoneLookup: zoneLookup))
-        .toList();
+    if (list.isNotEmpty) {
+      return list
+          .map((raw) => TableOption.fromJson(raw, zoneLookup: zoneLookup))
+          .toList();
+    }
+
+    // Fallback for live pos.liverestro.com where GET /tables may return []
+    // while GET /qr-codes/all returns every active zone & table and
+    // GET /dashboard/table-analytics returns live pending bills.
+    try {
+      final qrFuture = _getJson('/api/v1/qr-codes/all', query);
+      final analyticsFuture = _getJson('/api/v1/dashboard/table-analytics', query)
+          .catchError((_) => <String, dynamic>{});
+      final fbRes = await Future.wait([qrFuture, analyticsFuture]);
+      final qrJson = fbRes[0];
+      final anJson = fbRes[1];
+
+      final pendingByTableId = <int, Map<String, dynamic>>{};
+      final anData = (anJson['data'] is Map<String, dynamic>)
+          ? (anJson['data'] as Map<String, dynamic>)
+          : anJson;
+      final pendingBills = anData['tables_with_pending_bills'];
+      if (pendingBills is List) {
+        for (final pb in pendingBills) {
+          if (pb is Map) {
+            final tid = (pb['table_id'] as num?)?.toInt() ?? 0;
+            if (tid > 0) {
+              pendingByTableId[tid] = Map<String, dynamic>.from(pb);
+            }
+          }
+        }
+      }
+
+      final qrData = (qrJson['data'] is Map<String, dynamic>)
+          ? (qrJson['data'] as Map<String, dynamic>)
+          : qrJson;
+      final out = <TableOption>[];
+      qrData.forEach((zoneName, zVal) {
+        if (zVal is Map<String, dynamic> && zVal['tables'] is List) {
+          for (final t in zVal['tables'] as List) {
+            if (t is Map) {
+              final tid = (t['table_id'] as num?)?.toInt() ?? 0;
+              final tNum = '${t['table_number'] ?? 'Table'}';
+              final cap = (t['capacity'] as num?)?.toInt() ?? 4;
+              if (tid > 0) {
+                final pb = pendingByTableId[tid];
+                final billAmt = pb == null
+                    ? 0.0
+                    : (double.tryParse('${pb['amount_due'] ?? pb['order_total'] ?? 0}') ?? 0.0);
+                final mins = pb == null
+                    ? 0
+                    : ((pb['time_pending_minutes'] as num?)?.toInt() ?? 0);
+                out.add(TableOption(
+                  id: tid,
+                  name: '$zoneName/$tNum',
+                  shortName: tNum,
+                  zone: zoneName.toUpperCase(),
+                  capacity: cap,
+                  status: pb != null ? 'bill_requested' : 'available',
+                  runningBill: billAmt,
+                  activeOrderId: pb != null ? pb['bill_id']?.toString() : null,
+                  elapsedMinutes: mins > 1440 ? 0 : mins,
+                ));
+              }
+            }
+          }
+        }
+      });
+      if (out.isNotEmpty) return out;
+    } catch (_) {}
+    return const [];
   }
 
   Future<List<QrOrder>> fetchQrOrders({required int outletId}) async {
@@ -1357,6 +1471,28 @@ class LiveRestroApi {
     });
   }
 
+  /// Fetches live KOT records from `GET /api/v1/kitchen/display` and returns
+  /// a mapping of `order_id` -> latest `kot_id` for accurate status updates.
+  Future<Map<int, int>> fetchKitchenKotIds({required int outletId}) async {
+    final query = <String, String>{
+      'outlet_id': '$outletId',
+      if (outletId > 0) 'RestroID': '$outletId',
+    };
+    final json = await _getJson(endpoints.kitchenDisplay, query);
+    final kots = _extractList(json, const ['kots', 'orders']);
+    final map = <int, int>{};
+    for (final k in kots) {
+      final rawOid = k['order_id'];
+      final rawKid = k['kot_id'] ?? k['id'];
+      final oid = rawOid is num ? rawOid.toInt() : int.tryParse('${rawOid ?? ''}');
+      final kid = rawKid is num ? rawKid.toInt() : int.tryParse('${rawKid ?? ''}');
+      if (oid != null && oid > 0 && kid != null && kid > 0) {
+        map[oid] = kid;
+      }
+    }
+    return map;
+  }
+
   Future<void> updateKitchenStatus({
     required String id,
     required KitchenStatus status,
@@ -1392,6 +1528,26 @@ class LiveRestroApi {
         )
         .timeout(_timeout);
 
+    // Live pos.liverestro.com uses POST /api/v1/auth/staff/login/pin for phone+PIN login.
+    if (baseUrl.toLowerCase().contains('liverestro.com')) {
+      final pinResp = await _client
+          .post(
+            _uri('/api/v1/auth/staff/login/pin'),
+            headers: const {
+              'Accept': 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'phone_number': identifier.replaceAll(RegExp(r'\D'), ''),
+              'pin': pin,
+            }),
+          )
+          .timeout(_timeout);
+      if (pinResp.statusCode >= 200 && pinResp.statusCode < 300) {
+        resp = pinResp;
+      }
+    }
+
     // Fallback to staff login route if primary login returns 401/404
     if ((resp.statusCode == 401 || resp.statusCode == 404) &&
         endpoints.authStaffLogin.isNotEmpty &&
@@ -1416,14 +1572,23 @@ class LiveRestroApi {
       final container = (decoded['data'] is Map<String, dynamic>)
           ? (decoded['data'] as Map<String, dynamic>)
           : decoded;
-      final token = (container['token'] ??
+      final tokensMap = (container['tokens'] is Map<String, dynamic>)
+          ? (container['tokens'] as Map<String, dynamic>)
+          : (decoded['tokens'] is Map<String, dynamic>
+              ? (decoded['tokens'] as Map<String, dynamic>)
+              : const <String, dynamic>{});
+      final token = (tokensMap['accessToken'] ??
+              tokensMap['access_token'] ??
+              container['token'] ??
               container['accessToken'] ??
               container['access_token'] ??
               decoded['token'] ??
               decoded['accessToken'] ??
               '')
           .toString();
-      final nextRefresh = (container['refreshToken'] ??
+      final nextRefresh = (tokensMap['refreshToken'] ??
+              tokensMap['refresh_token'] ??
+              container['refreshToken'] ??
               container['refresh_token'] ??
               decoded['refreshToken'] ??
               '')
@@ -1804,45 +1969,120 @@ class LiveRestroApi {
     });
   }
 
+  /// Assigns variants/sizes using the official API_LIST.md endpoint
+  /// `PUT /api/v1/menu/items/:itemId` (no custom `/menu/bulk-sizes` route).
   Future<void> bulkAssignSizes({
     required List<int> itemIds,
     required List<MenuVariantOption> variants,
   }) async {
-    await _postJson('/api/v1/menu/bulk-sizes', {
-      'item_ids': itemIds,
-      'variants': variants.map((v) => v.toJson()).toList(),
-    });
+    final vList = variants.map((v) => v.toJson()).toList();
+    for (final itemId in itemIds) {
+      await _putJson('${endpoints.menuItems}/$itemId', {
+        'variants': vList,
+      });
+    }
   }
 
   Future<void> mergeTables({
     required List<int> sourceTableIds,
     required int targetTableId,
   }) async {
-    await _postJson('/api/v1/tables/merge', {
+    await _postJson('/api/v1/tables/$targetTableId/merge', {
       'source_table_ids': sourceTableIds,
       'target_table_id': targetTableId,
     });
   }
 
+  /// Splits specific items on a table into a new order using the official
+  /// `API_LIST.md` endpoint `POST /api/v1/tables/:tableId/split`.
+  Future<Map<String, dynamic>> splitTable({
+    required int tableId,
+    required List<Map<String, dynamic>> items,
+  }) async {
+    return _postJson('/api/v1/tables/$tableId/split', {
+      'table_id': tableId,
+      'items': items,
+    });
+  }
+
+  Future<void> updateTableApi({
+    required int tableId,
+    required String tableName,
+    required int capacity,
+    String? zone,
+    String? status,
+  }) async {
+    await _putJson('${endpoints.tables}/$tableId', {
+      'table_number': tableName,
+      'table_name': tableName,
+      'table_capacity': capacity,
+      'capacity': capacity,
+      if (zone != null && zone.isNotEmpty) 'zone_name': zone,
+      if (status != null && status.isNotEmpty) 'table_status': status,
+    });
+  }
+
+  Future<void> deleteTableApi(int tableId) async {
+    await _requestJson('DELETE', '${endpoints.tables}/$tableId');
+  }
+
+  Future<Map<String, dynamic>> createZoneApi({
+    required int outletId,
+    required String name,
+    String description = '',
+  }) async {
+    return _postJson(endpoints.zones, {
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+      'zone_name': name,
+      'name': name,
+      if (description.isNotEmpty) 'description': description,
+    });
+  }
+
+  Future<void> updateZoneApi({
+    required String zoneId,
+    required String name,
+  }) async {
+    await _putJson('${endpoints.zones}/$zoneId', {
+      'zone_name': name,
+      'name': name,
+    });
+  }
+
+  Future<void> deleteZoneApi(String zoneId) async {
+    await _requestJson('DELETE', '${endpoints.zones}/$zoneId');
+  }
+
+  /// Transfers/shifts a table order using the official API_LIST.md endpoint
+  /// `POST /api/v1/tables/:tableId/transfer`.
   Future<void> shiftTable({
     required int sourceTableId,
     required int targetTableId,
   }) async {
-    await _postJson('/api/v1/tables/shift', {
+    await _postJson('/api/v1/tables/$sourceTableId/transfer', {
       'source_table_id': sourceTableId,
       'target_table_id': targetTableId,
+      'targetTableId': targetTableId,
     });
   }
 
+  /// Imports menu items using the official API_LIST.md endpoint
+  /// `POST /api/v1/menu/items` (no custom `/menu/import` route).
   Future<int> importMenuItems({
     required int outletId,
     required List<Map<String, dynamic>> items,
   }) async {
-    final json = await _postJson('/api/v1/menu/import', {
-      'outlet_id': outletId,
-      'items': items,
-    });
-    return (json['imported'] as num?)?.toInt() ?? items.length;
+    var imported = 0;
+    for (final raw in items) {
+      await _postJson(endpoints.menuItems, {
+        ...raw,
+        'outlet_id': outletId,
+        if (outletId > 0) 'RestroID': outletId,
+      });
+      imported++;
+    }
+    return imported;
   }
 
   Future<List<Map<String, dynamic>>> fetchStaff({required int outletId}) async {
@@ -2006,5 +2246,387 @@ class LiveRestroApi {
         client.close();
       }
     }
+  }
+
+  // ── Management Roles, Staff, Auth PIN & Company Tax (pos-api routes) ──
+
+  Future<bool> verifyManagementPin(String pin) async {
+    try {
+      final res = await _postJson('/api/v1/auth/verify-pin', {'pin': pin});
+      return res['ok'] == true || res['valid'] == true || res['verified'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> identifyPhone(String phoneNumber) async {
+    final res = await _postJson('/api/v1/auth/login/identify', {
+      'phone_number': phoneNumber,
+    });
+    // Normalize live pos.liverestro.com shape into { ok: true, user: {...} }
+    if (res['ok'] != true && res['user_found'] == true) {
+      return {
+        'ok': true,
+        'exists': true,
+        'identify_token': res['identify_token'],
+        'user': {
+          'name': res['user_name'] ?? phoneNumber,
+          'role': res['userType'] ?? 'staff',
+          'phone_number': phoneNumber,
+        },
+      };
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> registerAccount({
+    required String businessName,
+    required String name,
+    required String phone,
+    required String pin,
+  }) async {
+    return _postJson('/api/v1/auth/register', {
+      'business_name': businessName,
+      'name': name,
+      'phone': phone,
+      'pin': pin,
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> fetchRoles({required int outletId}) async {
+    final json = await _requestJson(
+      'GET',
+      '/api/v1/roles',
+      query: {
+        'outlet_id': '$outletId',
+        if (outletId > 0) 'RestroID': '$outletId',
+      },
+    );
+    final raw = (json['roles'] as List?) ?? (json['data'] as List?) ?? const [];
+    return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  Future<Map<String, dynamic>> createRole({
+    required int outletId,
+    required String name,
+    required String description,
+    required List<String> permissions,
+  }) {
+    return _postJson('/api/v1/roles', {
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+      'name': name,
+      'description': description,
+      'permissions': permissions,
+    });
+  }
+
+  Future<Map<String, dynamic>> updateRole(
+    String roleId, {
+    required String name,
+    required String description,
+    required List<String> permissions,
+  }) {
+    return _requestJson('PUT', '/api/v1/roles/$roleId', body: {
+      'name': name,
+      'description': description,
+      'permissions': permissions,
+    });
+  }
+
+  Future<void> deleteRoleApi(String roleId) async {
+    await _requestJson('DELETE', '/api/v1/roles/$roleId');
+  }
+
+  Future<void> disableStaff(String staffId) async {
+    await _postJson('/api/v1/staff/$staffId/disable', const {});
+  }
+
+  Future<void> enableStaff(String staffId) async {
+    await _postJson('/api/v1/staff/$staffId/enable', const {});
+  }
+
+  Future<void> resetStaffPin(String staffId) async {
+    await _postJson('/api/v1/staff/$staffId/reset-pin', const {});
+  }
+
+  Future<void> updateTaxSettings({
+    required int restaurantId,
+    required double cgstPercent,
+    required double sgstPercent,
+  }) async {
+    await _requestJson(
+      'PUT',
+      '/api/v1/company/$restaurantId/tax-settings',
+      body: {
+        'cgst_percent': cgstPercent,
+        'sgst_percent': sgstPercent,
+        'tax_percent': cgstPercent + sgstPercent,
+      },
+    );
+  }
+
+  Future<void> updateOperatingHours({
+    required int outletId,
+    required String openingTime,
+    required String closingTime,
+  }) async {
+    await _requestJson(
+      'PUT',
+      endpoints.companySettings.replaceAll('{restaurantId}', '$outletId'),
+      body: {
+        'outlet_id': outletId,
+        'opening_time': openingTime,
+        'closing_time': closingTime,
+        'settings': {
+          'opening_time': openingTime,
+          'closing_time': closingTime,
+        },
+      },
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> fetchLoyaltyCustomers({
+    required int outletId,
+  }) async {
+    final json = await _requestJson(
+      'GET',
+      '/api/v1/loyalty/customers',
+      query: {
+        'outlet_id': '$outletId',
+        if (outletId > 0) 'RestroID': '$outletId',
+      },
+    );
+    final raw = (json['customers'] as List?) ?? (json['data'] as List?) ?? const [];
+    return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  // ==================== PRIORITY 2: LIVE API_LIST.md INTEGRATIONS ====================
+
+  Map<String, String> _outletQuery(int outletId) => {
+        'outlet_id': '$outletId',
+        if (outletId > 0) 'RestroID': '$outletId',
+      };
+
+  // --- Combos (/api/v1/menu/combos) ---
+  Future<List<Map<String, dynamic>>> fetchCombos({required int outletId}) async {
+    final json = await _getJson('/api/v1/menu/combos', _outletQuery(outletId));
+    return _extractList(json, const ['combos']);
+  }
+
+  Future<Map<String, dynamic>> createCombo({
+    required int outletId,
+    required Map<String, dynamic> body,
+  }) async {
+    return _postJson('/api/v1/menu/combos', {
+      ...body,
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+    });
+  }
+
+  Future<Map<String, dynamic>> updateCombo(
+    String comboId,
+    Map<String, dynamic> body,
+  ) async {
+    return _putJson('/api/v1/menu/combos/$comboId', body);
+  }
+
+  Future<void> deleteCombo(String comboId) async {
+    await _requestJson('DELETE', '/api/v1/menu/combos/$comboId');
+  }
+
+  // --- Expenses (/api/v1/expenses) ---
+  Future<List<Map<String, dynamic>>> fetchExpenses({
+    required int outletId,
+  }) async {
+    final json = await _getJson('/api/v1/expenses', _outletQuery(outletId));
+    return _extractList(json, const ['expenses']);
+  }
+
+  Future<Map<String, dynamic>> createExpense({
+    required int outletId,
+    required Map<String, dynamic> body,
+  }) async {
+    return _postJson('/api/v1/expenses', {
+      ...body,
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+    });
+  }
+
+  Future<Map<String, dynamic>> updateExpense(
+    String expenseId,
+    Map<String, dynamic> body,
+  ) async {
+    return _putJson('/api/v1/expenses/$expenseId', body);
+  }
+
+  Future<void> deleteExpense(String expenseId) async {
+    await _requestJson('DELETE', '/api/v1/expenses/$expenseId');
+  }
+
+  Future<List<Map<String, dynamic>>> fetchExpenseCategories({
+    required int outletId,
+  }) async {
+    final json =
+        await _getJson('/api/v1/expenses/categories', _outletQuery(outletId));
+    return _extractList(json, const ['categories']);
+  }
+
+  Future<Map<String, dynamic>> fetchExpenseReportSummary({
+    required int outletId,
+  }) async {
+    return _getJson('/api/v1/expenses/reports/summary', _outletQuery(outletId));
+  }
+
+  // --- Audit Logs (/api/v1/audit-logs) ---
+  Future<List<Map<String, dynamic>>> fetchAuditLogs({
+    required int outletId,
+  }) async {
+    final json = await _getJson('/api/v1/audit-logs', _outletQuery(outletId));
+    return _extractList(json, const ['logs', 'audit_logs']);
+  }
+
+  Future<Map<String, dynamic>> fetchAuditLogStats({
+    required int outletId,
+  }) async {
+    return _getJson(
+        '/api/v1/audit-logs/summary/stats', _outletQuery(outletId));
+  }
+
+  // --- Loyalty Program (/api/v1/loyalty/*) ---
+  Future<Map<String, dynamic>> fetchLoyaltyProgram({
+    required int outletId,
+  }) async {
+    return _getJson('/api/v1/loyalty/program', _outletQuery(outletId));
+  }
+
+  Future<Map<String, dynamic>> updateLoyaltyProgram({
+    required int outletId,
+    required Map<String, dynamic> body,
+  }) async {
+    return _putJson('/api/v1/loyalty/program', {
+      ...body,
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+    });
+  }
+
+  Future<Map<String, dynamic>> fetchLoyaltyStats({
+    required int outletId,
+  }) async {
+    return _getJson('/api/v1/loyalty/stats', _outletQuery(outletId));
+  }
+
+  Future<Map<String, dynamic>> earnLoyaltyPoints({
+    required int outletId,
+    required Map<String, dynamic> body,
+  }) async {
+    return _postJson('/api/v1/loyalty/earn', {
+      ...body,
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+    });
+  }
+
+  // --- Printers (/api/v1/printers) ---
+  Future<List<Map<String, dynamic>>> fetchPrinters({
+    required int outletId,
+  }) async {
+    final json = await _getJson('/api/v1/printers', _outletQuery(outletId));
+    return _extractList(json, const ['printers']);
+  }
+
+  Future<Map<String, dynamic>> createPrinter({
+    required int outletId,
+    required Map<String, dynamic> body,
+  }) async {
+    return _postJson('/api/v1/printers', {
+      ...body,
+      'outlet_id': outletId,
+      if (outletId > 0) 'RestroID': outletId,
+    });
+  }
+
+  Future<Map<String, dynamic>> updatePrinter(
+    String printerId,
+    Map<String, dynamic> body,
+  ) async {
+    return _putJson('/api/v1/printers/$printerId', body);
+  }
+
+  Future<void> deletePrinter(String printerId) async {
+    await _requestJson('DELETE', '/api/v1/printers/$printerId');
+  }
+
+  // --- Company & Tax Settings (/api/v1/company/:restaurantId/*) ---
+  Future<Map<String, dynamic>> fetchCompanyDetails(int restaurantId) async {
+    return _getJson('/api/v1/company/$restaurantId');
+  }
+
+  Future<Map<String, dynamic>> updateCompanyDetails(
+    int restaurantId,
+    Map<String, dynamic> body,
+  ) async {
+    return _putJson('/api/v1/company/$restaurantId', body);
+  }
+
+  Future<Map<String, dynamic>> fetchCompanySettings(int restaurantId) async {
+    return _getJson('/api/v1/company/$restaurantId/settings');
+  }
+
+  Future<Map<String, dynamic>> updateCompanySettings(
+    int restaurantId,
+    Map<String, dynamic> body,
+  ) async {
+    return _putJson('/api/v1/company/$restaurantId/settings', body);
+  }
+
+  Future<Map<String, dynamic>> fetchTaxSettings(int restaurantId) async {
+    return _getJson('/api/v1/company/$restaurantId/tax-settings');
+  }
+
+  // --- Reports & Analytics ---
+  Future<Map<String, dynamic>> fetchDashboardKpis({
+    required int outletId,
+  }) async {
+    return _getJson(endpoints.dashboardKpis, _outletQuery(outletId));
+  }
+
+  Future<Map<String, dynamic>> fetchDashboardRevenue({
+    required int outletId,
+    String? startDate,
+    String? endDate,
+  }) async {
+    return _getJson(endpoints.dashboardRevenue, {
+      ..._outletQuery(outletId),
+      if (startDate != null && startDate.isNotEmpty) 'startDate': startDate,
+      if (endDate != null && endDate.isNotEmpty) 'endDate': endDate,
+    });
+  }
+
+  Future<Map<String, dynamic>> fetchPaymentBreakdownReport({
+    required int outletId,
+    String? startDate,
+    String? endDate,
+  }) async {
+    return _getJson(endpoints.paymentBreakdown, {
+      ..._outletQuery(outletId),
+      if (startDate != null && startDate.isNotEmpty) 'startDate': startDate,
+      if (endDate != null && endDate.isNotEmpty) 'endDate': endDate,
+    });
+  }
+
+  Future<Map<String, dynamic>> fetchModifiedOrdersReport({
+    required int outletId,
+  }) async {
+    return _getJson(endpoints.modifiedOrdersReport, _outletQuery(outletId));
+  }
+
+  Future<Map<String, dynamic>> fetchCancelledKotsReport({
+    required int outletId,
+  }) async {
+    return _getJson(endpoints.cancelledKotsReport, _outletQuery(outletId));
   }
 }

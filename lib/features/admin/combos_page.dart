@@ -60,13 +60,12 @@ class _CombosPageState extends State<CombosPage> {
       final desc = picked.isEmpty
           ? 'Combo Meal'
           : 'Combo: ${picked.map((e) => e.name).join(' + ')}';
-      await state.createMenuItemAdmin(
+      await state.createLiveCombo(
         name: name,
         price: price,
-        category: 'Combos',
-        isVeg: picked.isEmpty ? true : picked.every((e) => e.isVeg),
-        itemCode: 'CMB${DateTime.now().millisecondsSinceEpoch % 10000}',
         description: desc,
+        itemIds: picked.map((e) => e.id).toList(),
+        isVeg: picked.isEmpty ? true : picked.every((e) => e.isVeg),
       );
       _nameCtrl.clear();
       _priceCtrl.clear();

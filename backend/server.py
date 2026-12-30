@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import secrets
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,6 +29,7 @@ from db_queries import (  # noqa: E402
     DB_PATH,
     ensure_schema,
     get_conn,
+    get_operating_hours,
     normalize_payment,
     now_str,
     outlet_clause,
@@ -37,6 +40,7 @@ from db_queries import (  # noqa: E402
     record_audit_events,
     refresh_table_state,
     resolve_item_id,
+    set_operating_hours,
 )
 
 
@@ -223,6 +227,45 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
             return "7days"
         return "today"
 
+    def _verify_qr_token(
+        self, conn: sqlite3.Connection, token: str
+    ) -> tuple[int, int, str, str] | None:
+        tok = (token or "").strip()
+        if not tok:
+            return None
+        row = conn.execute(
+            "SELECT outlet_id, table_id, table_number, zone_name, expires_at FROM qr_tokens WHERE token = ?",
+            (tok,),
+        ).fetchone()
+        if not row:
+            return None
+        exp = str(row["expires_at"] or "").strip()
+        if exp and exp < now_str():
+            return None
+        return (
+            int(row["outlet_id"]),
+            int(row["table_id"]),
+            str(row["table_number"] or "Table"),
+            str(row["zone_name"] or ""),
+        )
+
+    def _send_qr_forbidden(self, message: str) -> None:
+        body = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'/>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+            "<title>Invalid Table QR</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#111827;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;}"
+            ".box{max-width:400px;background:#fff;border:1px solid #fecaca;border-radius:16px;padding:24px;text-align:center;}"
+            "h2{color:#991b1b;margin:0 0 8px;font-size:18px;}p{color:#4b5563;font-size:14px;margin:0;}</style>"
+            f"</head><body><div class='box'><h2>QR Verification Failed</h2><p>{html.escape(message)}</p></div></body></html>"
+        ).encode("utf-8")
+        self.send_response(403)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -234,6 +277,162 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
 
         conn = get_conn()
         try:
+            if path == "/customer-menu/logo.png":
+                logo_path = Path(__file__).resolve().parent.parent / "assets" / "images" / "logo.png"
+                if logo_path.exists():
+                    data = logo_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json({"error": "logo not found"}, status=404)
+                return
+            if path in ("/customer-menu", "/qr-order"):
+                token = str(qs.get("token", [""])[0] or "").strip()
+                resolved = self._verify_qr_token(conn, token)
+                if resolved is None:
+                    self._send_qr_forbidden(
+                        "Invalid or tampered Table QR link. Please scan the QR code placed on your table."
+                    )
+                    return
+                tok_oid, tok_tid, tok_tnum, tok_zone = resolved
+                self._handle_qr_order_page(
+                    conn,
+                    tok_oid,
+                    {
+                        "table": [tok_tnum],
+                        "table_id": [str(tok_tid)],
+                        "zone": [tok_zone],
+                        "token": [token],
+                    },
+                )
+                return
+            if path == "/api/v1/qr-codes/restaurant-info":
+                dash = query_dashboard(conn, outlet_id, "today")
+                r_row = conn.execute(
+                    "SELECT * FROM restaurants WHERE RestroID = ?",
+                    (dash["outlet_id"],),
+                ).fetchone()
+                phone = ""
+                if r_row:
+                    keys = r_row.keys()
+                    phone = str(
+                        (r_row["PhoneNumber"] if "PhoneNumber" in keys else None)
+                        or (r_row["phone_number"] if "phone_number" in keys else None)
+                        or "+91 81280 10202"
+                    )
+                self._send_json(
+                    {
+                        "success": True,
+                        "data": {
+                            "restaurant_name": dash["restaurant_name"],
+                            "phone_number": phone or "+91 81280 10202",
+                        },
+                    }
+                )
+                return
+            if path == "/api/v1/qr-codes/customer-menu/all":
+                base_url = str(qs.get("baseUrl", ["https://pos.liverestro.com"])[0] or "https://pos.liverestro.com").rstrip("/")
+                oid = outlet_id or 79
+                rows = query_tables(conn, oid)
+                zones_map: dict[str, dict] = {}
+                ts_now = now_str()
+                perm_exp = "2099-12-31 23:59:59"
+                changed = False
+                for idx_t, t in enumerate(rows):
+                    z_name = str(t.get("zone") or "DINING HALL")
+                    t_id = int(t.get("id") or (idx_t + 1))
+                    t_num = str(t.get("short_name") or t.get("name") or f"Table {idx_t + 1}")
+                    existing = conn.execute(
+                        """
+                        SELECT token, table_number, zone_name, expires_at
+                        FROM qr_tokens
+                        WHERE outlet_id = ? AND table_id = ?
+                        ORDER BY created_at DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (oid, t_id),
+                    ).fetchone()
+                    if existing:
+                        tok = str(existing["token"])
+                        if (
+                            str(existing["table_number"] or "") != t_num
+                            or str(existing["zone_name"] or "") != z_name
+                            or str(existing["expires_at"] or "") < perm_exp
+                        ):
+                            conn.execute(
+                                """
+                                UPDATE qr_tokens
+                                SET table_number = ?, zone_name = ?, expires_at = ?
+                                WHERE token = ?
+                                """,
+                                (t_num, z_name, perm_exp, tok),
+                            )
+                            changed = True
+                    else:
+                        tok = secrets.token_hex(16)
+                        conn.execute(
+                            """
+                            INSERT INTO qr_tokens (
+                              token, outlet_id, table_id, table_number, zone_name, created_at, expires_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (tok, oid, t_id, t_num, z_name, ts_now, perm_exp),
+                        )
+                        changed = True
+                    z_entry = zones_map.setdefault(
+                        z_name,
+                        {"zone_id": len(zones_map) + 1, "table_count": 0, "tables": []},
+                    )
+                    z_entry["table_count"] += 1
+                    z_entry["tables"].append(
+                        {
+                            "table_id": t_id,
+                            "table_number": t_num,
+                            "capacity": int(t.get("capacity") or 4),
+                            "zone_name": z_name,
+                            "token": tok,
+                            "url": f"{base_url}/customer-menu?token={tok}",
+                            "qr_code": "",
+                        }
+                    )
+                if changed:
+                    conn.commit()
+                self._send_json(
+                    {
+                        "success": True,
+                        "data": {
+                            "RestroID": oid,
+                            "baseUrl": base_url,
+                            "generatedAt": ts_now,
+                            "zones": zones_map,
+                        },
+                    }
+                )
+                return
+            if path.startswith("/api/v1/qr-codes/validate-token/"):
+                tok = path.rsplit("/", 1)[-1].strip()
+                row = conn.execute("SELECT * FROM qr_tokens WHERE token = ?", (tok,)).fetchone()
+                if not row:
+                    self._send_json({"success": False, "error": "Invalid token"}, status=404)
+                    return
+                dash = query_dashboard(conn, int(row["outlet_id"]), "today")
+                self._send_json(
+                    {
+                        "success": True,
+                        "data": {
+                            "RestroID": int(row["outlet_id"]),
+                            "table_id": int(row["table_id"]),
+                            "zone_name": str(row["zone_name"]),
+                            "table_name": str(row["table_number"]),
+                            "restaurant_name": dash["restaurant_name"],
+                        },
+                    }
+                )
+                return
             if path in ("/health", "/health/live", "/health/ready", "/health/db", "/api/health"):
                 dash = query_dashboard(conn, outlet_id, "today")
                 self._send_json(
@@ -382,13 +581,20 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 parts = [p for p in path.split("/") if p]
                 comp_outlet = int(parts[3]) if len(parts) == 5 and parts[3].isdigit() else (outlet_id or 79)
                 dash = query_dashboard(conn, comp_outlet, "today")
+                op_open, op_close = get_operating_hours(conn)
                 self._send_json(
                     {
                         "ok": True,
                         "outlet_id": dash["outlet_id"],
                         "restaurant_name": dash["restaurant_name"],
                         "is_online": dash["is_online"],
-                        "settings": {"is_online": dash["is_online"]},
+                        "opening_time": op_open,
+                        "closing_time": op_close,
+                        "settings": {
+                            "is_online": dash["is_online"],
+                            "opening_time": op_open,
+                            "closing_time": op_close,
+                        },
                     }
                 )
             elif path in ("/api/v1/orders", "/api/v1/orders/recent/today", "/api/v1/kitchen/display", "/api/v1/kots/kitchen/live", "/api/orders"):
@@ -549,6 +755,12 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 self._handle_kitchen_status(conn, parts[2], body)
             elif path in ("/api/v1/auth/login", "/api/v1/auth/staff/login", "/api/auth/login"):
                 self._handle_login(conn, body)
+            elif path == "/api/v1/auth/register":
+                self._handle_register(conn, body)
+            elif path == "/api/v1/auth/login/identify":
+                self._handle_auth_identify(conn, body)
+            elif path == "/api/v1/auth/verify-pin":
+                self._handle_verify_pin(conn, body)
             elif path == "/api/v1/auth/refresh":
                 self._send_json({"ok": True, "token": "lr-refreshed", "refreshToken": "lr-refresh"})
             elif path == "/api/v1/auth/logout":
@@ -577,6 +789,10 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 self._handle_import_menu_items(conn, body)
             elif path == "/api/v1/tables/merge":
                 self._handle_merge_tables(conn, body)
+            elif len(parts) == 5 and parts[:3] == ["api", "v1", "tables"] and parts[4] == "merge":
+                merged_body = dict(body)
+                merged_body.setdefault("target_table_id", int(parts[3]) if parts[3].isdigit() else parts[3])
+                self._handle_merge_tables(conn, merged_body)
             elif path == "/api/v1/tables/shift":
                 self._handle_shift_table(conn, body)
             elif path == "/api/v1/staff":
@@ -590,14 +806,47 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 self._handle_resume_held_order(conn, parts[4])
             elif len(parts) == 6 and parts[:4] == ["api", "v1", "orders", "held"] and parts[5] == "move":
                 self._handle_move_held_order(conn, parts[4], body)
-            elif path in ("/api/v1/orders/qr", "/api/qr-orders"):
+            elif path in ("/api/v1/orders/qr", "/api/qr-orders", "/api/v1/orders/public/create"):
                 self._handle_create_qr_order(conn, body)
             elif (
                 (len(parts) == 6 and parts[:3] == ["api", "v1", "orders"] and parts[4:] == ["qr", "accept"])
                 or (len(parts) == 4 and parts[:2] == ["api", "qr-orders"] and parts[3] == "accept")
             ):
                 order_id = int(parts[3] if parts[1] == "v1" else parts[2])
-                conn.execute("UPDATE orders SET status = 'in_progress' WHERE order_id = ?", (order_id,))
+                o_row = conn.execute(
+                    "SELECT outlet_id, table_id FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                ts = now_str()
+                conn.execute(
+                    "UPDATE orders SET status = 'accepted', kot_sent = 1, updated_at = ? WHERE order_id = ?",
+                    (ts, order_id),
+                )
+                if o_row:
+                    existing_kot = conn.execute(
+                        "SELECT id FROM kots WHERE order_id = ? LIMIT 1",
+                        (order_id,),
+                    ).fetchone()
+                    if existing_kot is None:
+                        oi_rows = conn.execute(
+                            "SELECT ItemName, quantity, Price, modifications_json, special_instructions FROM order_items WHERE order_id = ? AND COALESCE(is_deleted, 0) = 0",
+                            (order_id,),
+                        ).fetchall()
+                        kot_items = [
+                            {
+                                "name": r["ItemName"] or "Item",
+                                "quantity": int(r["quantity"] or 1),
+                                "unit_price": float(r["Price"] or 0.0),
+                                "modifications": json.loads(r["modifications_json"]) if r["modifications_json"] else [],
+                                "special_instructions": r["special_instructions"] or "",
+                            }
+                            for r in oi_rows
+                        ]
+                        conn.execute(
+                            "INSERT INTO kots (outlet_id, order_id, kot_number, status, items_json, created_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+                            (o_row["outlet_id"] or 79, order_id, f"KOT-{order_id}", json.dumps(kot_items), ts),
+                        )
+                    refresh_table_state(conn, o_row["table_id"], preferred_status="running_kot")
                 conn.commit()
                 EVENT_BUS.notify("qr_accepted", f"QR order #{order_id} accepted")
                 self._send_json({"ok": True})
@@ -606,7 +855,13 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                 or (len(parts) == 4 and parts[:2] == ["api", "qr-orders"] and parts[3] == "decline")
             ):
                 order_id = int(parts[3] if parts[1] == "v1" else parts[2])
-                conn.execute("UPDATE orders SET status = 'declined' WHERE order_id = ?", (order_id,))
+                o_row = conn.execute(
+                    "SELECT table_id FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+                conn.execute("UPDATE orders SET status = 'declined', updated_at = ? WHERE order_id = ?", (now_str(), order_id))
+                if o_row:
+                    refresh_table_state(conn, o_row["table_id"])
                 conn.commit()
                 EVENT_BUS.notify("qr_declined", f"QR order #{order_id} declined")
                 self._send_json({"ok": True})
@@ -703,19 +958,45 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
     def _handle_store_status(self, conn: sqlite3.Connection, body: dict) -> None:
         outlet_id = int(body.get("outlet_id") or 79)
         settings = body.get("settings") if isinstance(body.get("settings"), dict) else {}
-        raw_online = body.get("is_online", settings.get("is_online", True))
-        is_online = 1 if raw_online else 0
-        conn.execute(
-            """
-            INSERT INTO store_state (outlet_id, is_online, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(outlet_id) DO UPDATE SET is_online = excluded.is_online, updated_at = excluded.updated_at
-            """,
-            (outlet_id, is_online, now_str()),
+        new_open = body.get("opening_time", settings.get("opening_time"))
+        new_close = body.get("closing_time", settings.get("closing_time"))
+        has_hours = new_open is not None or new_close is not None
+        op_open, op_close = (
+            set_operating_hours(conn, new_open, new_close)
+            if has_hours
+            else get_operating_hours(conn)
         )
-        conn.commit()
-        EVENT_BUS.notify("store_status", "Store is now Online" if is_online else "Store is now Offline")
-        self._send_json({"ok": True, "is_online": bool(is_online)})
+        has_online = "is_online" in body or "is_online" in settings
+        if has_online:
+            raw_online = body.get("is_online", settings.get("is_online", True))
+            is_online = 1 if raw_online else 0
+            conn.execute(
+                """
+                INSERT INTO store_state (outlet_id, is_online, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(outlet_id) DO UPDATE SET is_online = excluded.is_online, updated_at = excluded.updated_at
+                """,
+                (outlet_id, is_online, now_str()),
+            )
+            conn.commit()
+        else:
+            row = conn.execute(
+                "SELECT is_online FROM store_state WHERE outlet_id = ?",
+                (outlet_id,),
+            ).fetchone()
+            is_online = int(row["is_online"]) if row else 1
+        if has_hours and not has_online:
+            EVENT_BUS.notify("settings_updated", f"Operating hours updated: {op_open} - {op_close}")
+        else:
+            EVENT_BUS.notify("store_status", "Store is now Online" if is_online else "Store is now Offline")
+        self._send_json(
+            {
+                "ok": True,
+                "is_online": bool(is_online),
+                "opening_time": op_open,
+                "closing_time": op_close,
+            }
+        )
 
     def _handle_create_order(self, conn: sqlite3.Connection, body: dict) -> None:
         outlet_id = int(body.get("outlet_id") or 79)
@@ -1491,6 +1772,13 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
         for c_ln in ("SAC 996331", "Thank You! Visit Again!"):
             raw.extend(f"{c_ln}\r\n".encode("ascii", "replace"))
             lines.append(c_ln.center(cols))
+        upi_id = str(order.get("merchant_upi_id") or "").strip()
+        if upi_id:
+            ro_tot = float(round(tot))
+            pay_ln = f"SCAN / PAY UPI: Rs.{ro_tot:.2f}"
+            upi_ln = f"UPI ID: {upi_id}"
+            raw.extend(f"{sep}\r\n{pay_ln}\r\n{upi_ln}\r\n".encode("ascii", "replace"))
+            lines.extend([sep, pay_ln.center(cols), upi_ln.center(cols)])
         raw.extend(b"\x1ba\x00")
         raw.extend(b"\x1bd\x05" if auto_cut else b"\x1bd\x04")
         if auto_cut:
@@ -1554,20 +1842,86 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
 
         self._send_json({"ok": True, "mode": "preview", "text": plain_text})
 
+    def _outlet_name_for(self, conn: sqlite3.Connection, oid: int) -> str:
+        row = conn.execute(
+            "SELECT RestroName FROM restaurants WHERE RestroID = ? LIMIT 1",
+            (oid,),
+        ).fetchone()
+        return str(row["RestroName"]) if row and row["RestroName"] else "LiveRestro"
+
+    def _handle_register(self, conn: sqlite3.Connection, body: dict) -> None:
+        biz = str(body.get("business_name") or body.get("restaurant_name") or "").strip()
+        name = str(body.get("name") or "").strip()
+        raw_phone = str(body.get("phone") or body.get("phone_number") or "")
+        digits = "".join(ch for ch in raw_phone if ch.isdigit())[-10:]
+        pin = str(body.get("pin") or "").strip()
+        if not biz or not name:
+            self._send_json({"ok": False, "error": "Business name and your name are required"}, status=400)
+            return
+        if len(digits) != 10:
+            self._send_json({"ok": False, "error": "Enter a valid 10-digit mobile number"}, status=400)
+            return
+        if len(pin) != 4 or not pin.isdigit():
+            self._send_json({"ok": False, "error": "Enter a 4-digit PIN"}, status=400)
+            return
+        dup = self._find_user_by_identifier(conn, digits)
+        if dup is not None:
+            self._send_json({"ok": False, "error": "Phone number already registered"}, status=409)
+            return
+        max_row = conn.execute("SELECT COALESCE(MAX(RestroID), 79) FROM restaurants").fetchone()
+        new_oid = int(max_row[0] or 79) + 1
+        conn.execute(
+            """
+            INSERT INTO restaurants (RestroID, RestroName, RestroEmail, RestroPhone, Status)
+            VALUES (?, ?, ?, ?, 'active')
+            """,
+            (new_oid, biz, f"+91{digits}@liverestro.local", digits),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO store_state (outlet_id, is_online, updated_at) VALUES (?, 1, ?)",
+            (new_oid, now_str()),
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO users (role, RestroID, UserName, Email, pin, FirstName, LastName, Status, phone_number)
+            VALUES ('owner', ?, ?, ?, ?, ?, '', 'active', ?)
+            """,
+            (new_oid, digits, f"+91{digits}@liverestro.local", pin, name, digits),
+        )
+        conn.commit()
+        new_uid = int(cur.lastrowid or 0)
+        self._send_json(
+            {
+                "ok": True,
+                "token": f"lr-session-{new_uid}",
+                "refreshToken": f"lr-refresh-{new_uid}",
+                "user": {
+                    "id": new_uid,
+                    "name": name,
+                    "role": "owner",
+                    "outlet_id": new_oid,
+                    "business_name": biz,
+                    "phone_number": digits,
+                },
+            },
+            status=201,
+        )
+
     def _handle_login(self, conn: sqlite3.Connection, body: dict) -> None:
         identifier = str(
             body.get("identifier") or body.get("email") or body.get("phone_number") or ""
         ).strip()
+        digits = "".join(ch for ch in identifier if ch.isdigit())
         pin = str(body.get("pin") or body.get("password") or "").strip()
         user = conn.execute(
             """
-            SELECT UserID, role, RestroID, UserName, Email, pin, FirstName, LastName, Status
+            SELECT UserID, role, RestroID, UserName, Email, pin, FirstName, LastName, Status, phone_number
             FROM users
-            WHERE (LOWER(UserName) = LOWER(?) OR LOWER(Email) = LOWER(?) OR phone_number = ? OR LOWER(FirstName) = LOWER(?))
+            WHERE (LOWER(UserName) = LOWER(?) OR LOWER(Email) = LOWER(?) OR phone_number = ? OR phone_number = ? OR LOWER(FirstName) = LOWER(?))
               AND (Status IS NULL OR Status = 'active')
             LIMIT 1
             """,
-            (identifier, identifier, identifier, identifier),
+            (identifier, identifier, identifier, digits or identifier, identifier),
         ).fetchone()
 
         if user is None:
@@ -1575,13 +1929,11 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
             return
 
         stored_pin = (user["pin"] or "").strip()
-        if stored_pin and pin != stored_pin:
+        if not stored_pin or pin != stored_pin:
             self._send_json({"ok": False, "error": "Incorrect PIN"}, status=401)
             return
-        if not stored_pin and pin not in ("1234", "1111"):
-            self._send_json({"ok": False, "error": "Incorrect PIN (use 1234)"}, status=401)
-            return
 
+        oid = int(user["RestroID"] or 79)
         full_name = f"{user['FirstName'] or ''} {user['LastName'] or ''}".strip() or user["UserName"]
         self._send_json(
             {
@@ -1592,10 +1944,63 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
                     "id": user["UserID"],
                     "name": full_name,
                     "role": user["role"] or "staff",
-                    "outlet_id": user["RestroID"] or 79,
+                    "outlet_id": oid,
+                    "business_name": self._outlet_name_for(conn, oid),
+                    "phone_number": str(user["phone_number"] or ""),
                 },
             }
         )
+
+    def _find_user_by_identifier(self, conn: sqlite3.Connection, identifier: str):
+        ident = identifier.strip()
+        digits = "".join(ch for ch in ident if ch.isdigit())
+        return conn.execute(
+            """
+            SELECT UserID, role, RestroID, UserName, Email, pin, FirstName, LastName, Status, phone_number
+            FROM users
+            WHERE (LOWER(UserName) = LOWER(?) OR LOWER(Email) = LOWER(?) OR phone_number = ? OR phone_number = ? OR LOWER(FirstName) = LOWER(?))
+              AND (Status IS NULL OR Status = 'active')
+            LIMIT 1
+            """,
+            (ident, ident, ident, digits or ident, ident),
+        ).fetchone()
+
+    def _handle_auth_identify(self, conn: sqlite3.Connection, body: dict) -> None:
+        phone = str(body.get("phone_number") or body.get("identifier") or "").strip()
+        user = self._find_user_by_identifier(conn, phone)
+        if user is None:
+            self._send_json({"ok": False, "exists": False, "error": "Account not found"}, status=404)
+            return
+        oid = int(user["RestroID"] or 79)
+        full_name = f"{user['FirstName'] or ''} {user['LastName'] or ''}".strip() or user["UserName"]
+        self._send_json(
+            {
+                "ok": True,
+                "exists": True,
+                "user": {
+                    "id": user["UserID"],
+                    "name": full_name,
+                    "role": user["role"] or "staff",
+                    "outlet_id": oid,
+                    "business_name": self._outlet_name_for(conn, oid),
+                    "phone_number": str(user["phone_number"] or ""),
+                },
+            }
+        )
+
+    def _handle_verify_pin(self, conn: sqlite3.Connection, body: dict) -> None:
+        pin = str(body.get("pin") or "").strip()
+        if not pin:
+            self._send_json({"ok": False, "verified": False, "error": "PIN required"}, status=400)
+            return
+        row = conn.execute(
+            "SELECT UserID FROM users WHERE pin = ? AND (Status IS NULL OR Status = 'active') LIMIT 1",
+            (pin,),
+        ).fetchone()
+        if row is not None:
+            self._send_json({"ok": True, "verified": True})
+            return
+        self._send_json({"ok": False, "verified": False, "error": "Incorrect PIN"}, status=401)
 
     def _handle_search_customers_by_phone(
         self, conn: sqlite3.Connection, outlet_id: int | None, raw_prefix: str
@@ -1929,27 +2334,170 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
             EVENT_BUS.notify("bill_held", f"Bill {raw_id} placed on hold")
         self._send_json({"ok": True})
 
-    def _handle_create_qr_order(self, conn: sqlite3.Connection, body: dict) -> None:
-        outlet_id = int(body.get("outlet_id") or 79)
-        table_name = str(body.get("table_name") or "Ac hall - Table 1")
-        t_row = conn.execute(
-            "SELECT id FROM admin_tables WHERE RestroID = ? AND table_number = ?",
-            (outlet_id, table_name),
+    def _resolve_qr_item_price(
+        self, conn: sqlite3.Connection, outlet_id: int, item: dict, fallback: float
+    ) -> float:
+        raw_iid = item.get("item_id")
+        if raw_iid is None or not str(raw_iid).isdigit():
+            return max(0.0, float(fallback))
+        m_row = conn.execute(
+            "SELECT item_price, variants_json FROM admin_menu_items WHERE id = ? AND RestroID = ?",
+            (int(raw_iid), outlet_id),
         ).fetchone()
-        table_id = t_row["id"] if t_row else None
+        if not m_row:
+            return max(0.0, float(fallback))
+        base = float(m_row["item_price"] or 0.0)
+        iname = str(item.get("name") or "")
+        variants = db._safe_json_list(m_row["variants_json"])
+        for v in variants:
+            if isinstance(v, dict):
+                vname = str(v.get("name") or v.get("label") or "").strip()
+                if vname and f"({vname})" in iname:
+                    base = float(v.get("price") or base)
+                    break
+        mods = item.get("modifications") or []
+        addon_sum = 0.0
+        if isinstance(mods, list) and mods:
+            addon_rows = conn.execute(
+                "SELECT name, price FROM menu_addons WHERE outlet_id = ? OR outlet_id IS NULL",
+                (outlet_id,),
+            ).fetchall()
+            addon_prices = {str(r["name"]).strip().lower(): float(r["price"] or 0.0) for r in addon_rows}
+            for m in mods:
+                ms = str(m).strip()
+                if ms.startswith("+ "):
+                    aname = ms[2:].split(" (", 1)[0].strip().lower()
+                    addon_sum += addon_prices.get(aname, 0.0)
+        return round(base + addon_sum, 2)
+
+    def _handle_create_qr_order(self, conn: sqlite3.Connection, body: dict) -> None:
+        token = str(body.get("token") or body.get("qr_token") or "").strip()
+        resolved = self._verify_qr_token(conn, token)
+        if resolved is None:
+            self._send_json(
+                {"ok": False, "error": "Invalid or expired QR token. Please scan your table QR again."},
+                status=403,
+            )
+            return
+        outlet_id, table_id, tok_tnum, _tok_zone = resolved
+        t_row = conn.execute(
+            "SELECT table_number FROM admin_tables WHERE id = ? AND RestroID = ?",
+            (table_id, outlet_id),
+        ).fetchone()
+        table_name = str(t_row["table_number"]) if t_row else tok_tnum
         customer_name = str(body.get("customer_name") or "QR Guest")
-        items = body.get("items") or [{"name": "Pizza Margherita", "quantity": 1, "unit_price": 200.0}]
-        subtotal = round(
-            sum(
-                float(i.get("unit_price") if i.get("unit_price") is not None else i.get("price", 0))
-                * int(i.get("quantity", 1))
-                for i in items
-            ),
-            2,
-        )
+        items = body.get("items") or []
+        if not items:
+            self._send_json({"ok": False, "error": "At least one item is required"}, status=400)
+            return
+        ts = now_str()
+
+        # Check if this table already has an active / pending order to append repeat QR items to
+        existing = None
+        if table_id is not None:
+            existing = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE outlet_id = ? AND table_id = ?
+                  AND LOWER(COALESCE(status, '')) NOT IN ('settled', 'completed', 'cancelled', 'declined')
+                ORDER BY order_id DESC
+                LIMIT 1
+                """,
+                (outlet_id, table_id),
+            ).fetchone()
+
+        if existing:
+            oid = int(existing["order_id"])
+            kot_batch_items = []
+            for item in items:
+                q = max(1, int(item.get("quantity") if item.get("quantity") is not None else item.get("qty", 1)))
+                raw_p = float(item.get("unit_price") if item.get("unit_price") is not None else item.get("price", 0.0))
+                p = self._resolve_qr_item_price(conn, outlet_id, item, raw_p)
+                iname = str(item.get("name") or item.get("ItemName") or "Item")
+                iid = resolve_item_id(conn, outlet_id, iname, item.get("item_id"))
+                mods = item.get("modifications") or []
+                mods_json = json.dumps(mods if isinstance(mods, list) else [])
+                notes = str(item.get("special_instructions") or "").strip()
+                item_status = "pending" if str(existing["status"]).lower() == "pending" else "sent_to_kitchen"
+                cur_oi = conn.execute(
+                    """
+                    INSERT INTO order_items (
+                      order_id, item_id, ItemName, Price, quantity, status,
+                      created_at, modifications_json, special_instructions
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (oid, iid, iname, p, q, item_status, ts, mods_json, notes),
+                )
+                kot_batch_items.append({
+                    "name": iname,
+                    "quantity": q,
+                    "unit_price": p,
+                    "modifications": mods if isinstance(mods, list) else [],
+                    "special_instructions": notes,
+                })
+                b_row = conn.execute("SELECT bill_id FROM bills WHERE order_id = ?", (oid,)).fetchone()
+                if b_row:
+                    conn.execute(
+                        """
+                        INSERT INTO bill_items (
+                          bill_id, order_item_id, item_id, ItemName, quantity, price, total,
+                          modifications_json, special_instructions
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (b_row["bill_id"], cur_oi.lastrowid, iid, iname, q, p, round(q * p, 2), mods_json, notes),
+                    )
+
+            all_oi = conn.execute(
+                "SELECT Price, quantity FROM order_items WHERE order_id = ? AND COALESCE(is_deleted, 0) = 0",
+                (oid,),
+            ).fetchall()
+            new_qty = sum(int(r["quantity"] or 1) for r in all_oi)
+            new_sub = round(sum(float(r["Price"] or 0.0) * int(r["quantity"] or 1) for r in all_oi), 2)
+            prev_sub = float(existing["subtotal"] or 0.0)
+            prev_tax = float(existing["tax_amount"] or 0.0)
+            tax_ratio = (prev_tax / prev_sub) if prev_sub > 0 else 0.05
+            new_tax = round(new_sub * tax_ratio, 2)
+            new_total = round(new_sub + new_tax, 2)
+            conn.execute(
+                """
+                UPDATE orders
+                SET total_items = ?, subtotal = ?, tax_amount = ?, total = ?, updated_at = ?
+                WHERE order_id = ?
+                """,
+                (new_qty, new_sub, new_tax, new_total, ts, oid),
+            )
+            b_row = conn.execute("SELECT bill_id, discount_amount FROM bills WHERE order_id = ?", (oid,)).fetchone()
+            if b_row:
+                disc = float(b_row["discount_amount"] or 0.0)
+                b_total = round(max(0.0, new_sub - disc) + new_tax, 2)
+                cgst = round(new_tax / 2, 2)
+                sgst = round(new_tax - cgst, 2)
+                conn.execute(
+                    "UPDATE bills SET subtotal = ?, cgst = ?, sgst = ?, total = ?, amount_due = ? WHERE bill_id = ?",
+                    (new_sub, cgst, sgst, b_total, b_total, b_row["bill_id"]),
+                )
+            if str(existing["status"]).lower() != "pending" and kot_batch_items:
+                kot_seq = conn.execute("SELECT COUNT(*) FROM kots WHERE order_id = ?", (oid,)).fetchone()[0] + 1
+                conn.execute(
+                    "INSERT INTO kots (outlet_id, order_id, kot_number, status, items_json, created_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+                    (outlet_id, oid, f"KOT-{oid}-{kot_seq}", json.dumps(kot_batch_items), ts),
+                )
+            conn.commit()
+            EVENT_BUS.notify("qr_repeat_order", f"Added more items to {table_name} (Order #{oid})")
+            self._send_json({"ok": True, "order_id": oid, "is_repeat_order": True}, status=201)
+            return
+
+        priced_items = []
+        for item in items:
+            q = max(1, int(item.get("quantity") if item.get("quantity") is not None else item.get("qty", 1)))
+            raw_p = float(item.get("unit_price") if item.get("unit_price") is not None else item.get("price", 0.0))
+            p = self._resolve_qr_item_price(conn, outlet_id, item, raw_p)
+            priced_items.append((item, q, p))
+
+        subtotal = round(sum(p * q for _, q, p in priced_items), 2)
         tax = round(subtotal * 0.05, 2)
         total = round(subtotal + tax, 2)
-        ts = now_str()
+        total_qty = sum(q for _, q, _ in priced_items)
         cur_o = conn.execute(
             """
             INSERT INTO orders (
@@ -1958,17 +2506,1825 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
               total, tax_amount, qr_order
             ) VALUES (?, ?, ?, 'pending', 'dine-in', ?, ?, ?, ?, ?, ?, ?, 1)
             """,
-            (outlet_id, table_id, f"QR-{datetime.now().strftime('%H%M%S')}", ts, ts, sum(int(i.get("quantity", 1)) for i in items), subtotal, customer_name, total, tax),
+            (outlet_id, table_id, f"QR-{datetime.now().strftime('%H%M%S')}", ts, ts, total_qty, subtotal, customer_name, total, tax),
         )
         oid = cur_o.lastrowid
-        for item in items:
+        for item, q, p in priced_items:
+            iname = str(item.get("name") or item.get("ItemName") or "Item")
+            iid = resolve_item_id(conn, outlet_id, iname, item.get("item_id"))
+            mods = item.get("modifications") or []
+            mods_json = json.dumps(mods if isinstance(mods, list) else [])
+            notes = str(item.get("special_instructions") or "").strip()
             conn.execute(
-                "INSERT INTO order_items (order_id, ItemName, Price, quantity, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-                (oid, str(item.get("name", "Item")), float(item.get("unit_price", 0.0)), int(item.get("quantity", 1)), ts),
+                """
+                INSERT INTO order_items (
+                  order_id, item_id, ItemName, Price, quantity, status,
+                  created_at, modifications_json, special_instructions
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                """,
+                (oid, iid, iname, p, q, ts, mods_json, notes),
             )
         conn.commit()
         EVENT_BUS.notify("new_qr_order", f"New QR order from {table_name}")
-        self._send_json({"ok": True, "order_id": oid}, status=201)
+        self._send_json({"ok": True, "order_id": oid, "is_repeat_order": False}, status=201)
+
+    def _handle_qr_order_page(self, conn: sqlite3.Connection, outlet_id: int, qs: dict) -> None:
+        table_name = str(qs.get("table", ["Table 1"])[0] or "Table 1")
+        zone_name = str(qs.get("zone", [""])[0] or "")
+        token = str(qs.get("token", [""])[0] or "")
+        dash = query_dashboard(conn, outlet_id, "today")
+        r_name = html.escape(str(dash.get("restaurant_name") or "LiveRestro POS"))
+        z_esc = html.escape(zone_name)
+        t_only_esc = html.escape(table_name)
+        t_label = f"{zone_name} • {table_name}" if zone_name else table_name
+        t_esc = html.escape(t_label)
+        items = query_menu(conn, outlet_id)
+        addon_rows = conn.execute(
+            "SELECT id, name, price FROM menu_addons WHERE outlet_id = ? OR outlet_id IS NULL ORDER BY name COLLATE NOCASE",
+            (outlet_id,),
+        ).fetchall()
+        addons = [
+            {"id": str(r["id"]), "name": str(r["name"]), "price": float(r["price"] or 0.0)}
+            for r in addon_rows
+        ]
+        # Read CGST/SGST tax settings if configured, default to 2.5% + 2.5% (5% GST)
+        cgst_pct = 2.5
+        sgst_pct = 2.5
+        try:
+            s_rows = conn.execute(
+                "SELECT setting_key, setting_value FROM restaurant_settings WHERE outlet_id = ?",
+                (outlet_id,),
+            ).fetchall()
+            s_map = {str(r["setting_key"]).lower(): str(r["setting_value"]) for r in s_rows}
+            if "cgst_rate" in s_map:
+                cgst_pct = float(s_map["cgst_rate"])
+            if "sgst_rate" in s_map:
+                sgst_pct = float(s_map["sgst_rate"])
+        except Exception:
+            pass
+        items_json = json.dumps(items)
+        addons_json = json.dumps(addons)
+        zone_pill_html = (
+            f'<span class="pill pill-zone"><span class="pill-ico">📍</span>{z_esc}</span>'
+            if zone_name
+            else ""
+        )
+        page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+<title>{r_name} — {t_esc}</title>
+<style>
+  :root {{
+    --plum: #734866;
+    --plum-dark: #5b3650;
+    --plum-soft: #f5eff3;
+    --plum-border: #e5d6e0;
+    --green: #16a34a;
+    --green-soft: #ecfdf3;
+    --green-border: #86efac;
+    --ink: #111827;
+    --muted: #6b7280;
+    --bg: #f6f4f7;
+    --card: #ffffff;
+    --line: #eae6ec;
+    --radius: 16px;
+    --shadow-sm: 0 2px 8px rgba(17, 24, 39, 0.05);
+    --shadow-md: 0 8px 24px rgba(115, 72, 102, 0.14);
+  }}
+  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
+  html, body {{ margin: 0; padding: 0; }}
+  body {{
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    padding-bottom: calc(96px + env(safe-area-inset-bottom));
+    min-height: 100vh;
+  }}
+
+  /* Pending Order Status Banner */
+  .order-banner {{
+    display: none;
+    background: linear-gradient(90deg, #fffbeb 0%, #fef3c7 100%);
+    border-bottom: 1px solid #fde68a;
+    padding: 10px 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .order-banner.show {{ display: flex; }}
+  .ob-left {{ display: flex; flex-direction: column; gap: 2px; }}
+  .ob-title {{ font-size: 13.5px; font-weight: 800; color: #1f2937; }}
+  .ob-sub {{ font-size: 12px; font-weight: 600; color: #92400e; display: flex; align-items: center; gap: 6px; }}
+  .ob-right {{ display: flex; align-items: center; gap: 8px; }}
+  .ob-timer {{
+    font-variant-numeric: tabular-nums;
+    font-size: 12.5px;
+    font-weight: 800;
+    color: #1d4ed8;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    border-radius: 999px;
+    padding: 4px 10px;
+  }}
+  .ob-close {{
+    width: 28px; height: 28px;
+    border-radius: 8px;
+    border: none;
+    background: #ef4444;
+    color: #fff;
+    font-size: 16px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }}
+
+  /* Sticky Top Header */
+  header {{
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    box-shadow: 0 2px 12px rgba(17, 24, 39, 0.04);
+  }}
+  .hdr-inner {{
+    max-width: 680px;
+    margin: 0 auto;
+    padding: 10px 14px 12px;
+  }}
+  .hdr-top {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .brand-wrap {{ display: flex; align-items: center; gap: 8px; min-width: 0; }}
+  .brand-logo {{
+    height: 30px;
+    width: auto;
+    max-width: 126px;
+    object-fit: contain;
+    display: block;
+  }}
+  .brand-fallback {{
+    display: none;
+    font-size: 20px;
+    font-weight: 900;
+    color: var(--plum);
+    letter-spacing: -0.02em;
+  }}
+  .hdr-meta {{
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }}
+  .restro-name {{
+    font-size: 14.5px;
+    font-weight: 800;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 210px;
+  }}
+  .pill-row {{ display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }}
+  .pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }}
+  .pill-zone {{ background: #eff6ff; color: #1e40af; border: 1px solid #dbeafe; }}
+  .pill-table {{ background: var(--plum-soft); color: var(--plum-dark); border: 1px solid var(--plum-border); }}
+
+  /* Search & Quick Actions */
+  .search-row {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+  }}
+  .search-box {{
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }}
+  .search-box svg {{
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 16px;
+    height: 16px;
+    color: #9ca3af;
+    pointer-events: none;
+  }}
+  .search-input {{
+    width: 100%;
+    height: 40px;
+    padding: 0 34px 0 36px;
+    border-radius: 12px;
+    border: 1.5px solid #e5e7eb;
+    background: #faf9fb;
+    font-size: 13.5px;
+    color: var(--ink);
+    outline: none;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }}
+  .search-input:focus {{
+    border-color: var(--plum);
+    background: #fff;
+    box-shadow: 0 0 0 3px rgba(115, 72, 102, 0.12);
+  }}
+  .search-clear {{
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px; height: 22px;
+    border: none;
+    border-radius: 50%;
+    background: #e5e7eb;
+    color: #4b5563;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    display: none;
+    align-items: center; justify-content: center;
+  }}
+  .search-clear.show {{ display: inline-flex; }}
+  .hdr-cart-btn {{
+    position: relative;
+    width: 42px; height: 40px;
+    border-radius: 12px;
+    border: 1.5px solid var(--plum-border);
+    background: #fff;
+    color: var(--plum);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: transform .12s, background .15s;
+  }}
+  .hdr-cart-btn:active {{ transform: scale(0.95); }}
+  .hdr-cart-badge {{
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    min-width: 19px;
+    height: 19px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--plum);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 800;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid #fff;
+  }}
+  .hdr-cart-badge.show {{ display: inline-flex; }}
+
+  /* Filter strip */
+  .filter-strip {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }}
+  .veg-toggle {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1.5px solid #e5e7eb;
+    background: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    color: #374151;
+    cursor: pointer;
+    transition: all .15s;
+  }}
+  .veg-toggle.active {{
+    border-color: var(--green);
+    background: var(--green-soft);
+    color: #166534;
+  }}
+  .veg-sq {{
+    width: 14px; height: 14px;
+    border-radius: 3px;
+    border: 1.5px solid var(--green);
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    background: #fff;
+  }}
+  .veg-sq::after {{
+    content: '';
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+  }}
+  .veg-sq.nonveg {{ border-color: #dc2626; }}
+  .veg-sq.nonveg::after {{
+    border-radius: 0;
+    width: 0; height: 0;
+    background: transparent;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 7px solid #dc2626;
+  }}
+
+  /* Main Container */
+  .wrap {{
+    max-width: 680px;
+    margin: 0 auto;
+    padding: 12px 12px 24px;
+  }}
+
+  /* Category Cards */
+  .cats {{
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+    padding: 2px 2px 12px;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+  }}
+  .cats::-webkit-scrollbar {{ display: none; }}
+  .cat-card {{
+    flex: 0 0 auto;
+    min-width: 82px;
+    scroll-snap-align: start;
+    background: #fff;
+    border: 1.5px solid var(--line);
+    border-radius: 16px;
+    padding: 10px 10px 9px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: all .16s ease;
+  }}
+  .cat-card:active {{ transform: scale(0.96); }}
+  .cat-card.active {{
+    background: var(--green-soft);
+    border-color: var(--green);
+    box-shadow: 0 4px 12px rgba(22, 163, 74, 0.14);
+  }}
+  .cat-ico {{
+    width: 40px; height: 40px;
+    border-radius: 12px;
+    background: #f3f1f5;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 21px;
+  }}
+  .cat-card.active .cat-ico {{ background: #dcfce7; }}
+  .cat-name {{
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--ink);
+    text-align: center;
+    max-width: 84px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .cat-count {{
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }}
+  .cat-card.active .cat-count {{ color: #15803d; }}
+
+  /* Menu Section Title */
+  .section-bar {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 4px 2px 10px;
+  }}
+  .section-bar h2 {{
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 800;
+    color: var(--ink);
+  }}
+  .section-bar span {{
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }}
+
+  /* Menu Item Card */
+  .item-card {{
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 13px 13px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: stretch;
+    gap: 12px;
+    box-shadow: var(--shadow-sm);
+    transition: box-shadow .16s, border-color .16s;
+  }}
+  .item-card:hover {{ border-color: var(--plum-border); box-shadow: 0 4px 14px rgba(115, 72, 102, 0.08); }}
+  .item-info {{
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .item-meta-row {{
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 5px;
+  }}
+  .item-tag {{
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--plum-dark);
+    background: var(--plum-soft);
+    border-radius: 6px;
+    padding: 2px 7px;
+  }}
+  .item-name {{
+    font-size: 15.5px;
+    font-weight: 800;
+    color: var(--ink);
+    line-height: 1.25;
+    margin-bottom: 3px;
+  }}
+  .item-sub {{
+    font-size: 12.2px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }}
+  .item-price {{
+    font-size: 16px;
+    font-weight: 900;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }}
+  .opt-tags {{
+    margin-top: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--plum-dark);
+    background: var(--plum-soft);
+    border: 1px solid var(--plum-border);
+    border-radius: 8px;
+    padding: 4px 8px;
+    line-height: 1.35;
+  }}
+  .item-foot-actions {{
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }}
+  .customize-link {{
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--plum);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }}
+
+  /* Right Visual + ADD Control */
+  .item-right {{
+    width: 104px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }}
+  .dish-art {{
+    width: 104px;
+    height: 86px;
+    border-radius: 14px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    color: #fff;
+    position: relative;
+    overflow: hidden;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 4px 10px rgba(0,0,0,.08);
+  }}
+  .dish-art::before {{
+    content: '';
+    position: absolute;
+    inset: -30% -20% auto auto;
+    width: 72px; height: 72px;
+    border-radius: 50%;
+    background: rgba(255,255,255,0.18);
+  }}
+  .art-cat {{
+    font-size: 9.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    opacity: 0.92;
+    margin-bottom: 3px;
+    position: relative;
+  }}
+  .art-title {{
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.2;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    text-shadow: 0 1px 2px rgba(0,0,0,.18);
+    position: relative;
+  }}
+  .grad-0 {{ background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%); }}
+  .grad-1 {{ background: linear-gradient(135deg, #ec4899 0%, #be185d 100%); }}
+  .grad-2 {{ background: linear-gradient(135deg, #10b981 0%, #047857 100%); }}
+  .grad-3 {{ background: linear-gradient(135deg, #8b5cf6 0%, #5b21b6 100%); }}
+  .grad-4 {{ background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%); }}
+  .grad-5 {{ background: linear-gradient(135deg, #1f2937 0%, #374151 100%); }}
+
+  .add-btn {{
+    margin-top: -12px;
+    position: relative;
+    z-index: 2;
+    width: 88px;
+    height: 32px;
+    border-radius: 10px;
+    border: 1.5px solid var(--green-border);
+    background: #fff;
+    color: #15803d;
+    font-size: 12.5px;
+    font-weight: 900;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    box-shadow: 0 3px 10px rgba(22, 163, 74, 0.16);
+    transition: all .14s;
+  }}
+  .add-btn:active {{ transform: scale(0.94); background: var(--green-soft); }}
+  .qty-pill {{
+    margin-top: -12px;
+    position: relative;
+    z-index: 2;
+    width: 92px;
+    height: 32px;
+    border-radius: 10px;
+    background: var(--plum);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+    font-weight: 800;
+    font-size: 13px;
+    box-shadow: 0 4px 12px rgba(115, 72, 102, 0.3);
+  }}
+  .qty-pill button {{
+    width: 26px; height: 24px;
+    border: none;
+    background: rgba(255,255,255,.16);
+    color: #fff;
+    border-radius: 7px;
+    font-size: 16px;
+    font-weight: 800;
+    cursor: pointer;
+    line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+  }}
+  .cust-hint {{
+    margin-top: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+  }}
+
+  /* Empty Search */
+  .empty-state {{
+    background: #fff;
+    border: 1px dashed #d1d5db;
+    border-radius: 16px;
+    padding: 36px 20px;
+    text-align: center;
+    color: var(--muted);
+  }}
+
+  /* Floating Bottom Cart Bar */
+  .bar-wrap {{
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom));
+    pointer-events: none;
+    z-index: 25;
+  }}
+  .bar {{
+    max-width: 656px;
+    margin: 0 auto;
+    pointer-events: auto;
+    background: linear-gradient(135deg, #693f5d 0%, #835174 100%);
+    color: #fff;
+    border-radius: 16px;
+    padding: 12px 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    box-shadow: 0 10px 26px rgba(91, 54, 80, 0.36);
+    cursor: pointer;
+    transition: transform .15s, opacity .18s;
+  }}
+  .bar:active {{ transform: scale(0.985); }}
+  .bar.hidden {{ opacity: 0; pointer-events: none; transform: translateY(20px); }}
+  .bar-left {{ display: flex; flex-direction: column; gap: 1px; }}
+  .bar-cnt {{ font-size: 12px; font-weight: 600; opacity: 0.9; }}
+  .bar-tot {{ font-size: 16.5px; font-weight: 900; }}
+  .bar-cta {{
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 14px; font-weight: 800;
+    background: rgba(255,255,255,.18);
+    padding: 8px 14px;
+    border-radius: 11px;
+  }}
+
+  /* Bottom Sheet Modals */
+  .backdrop {{
+    position: fixed;
+    inset: 0;
+    background: rgba(17, 24, 39, 0.52);
+    backdrop-filter: blur(2px);
+    display: none;
+    align-items: flex-end;
+    justify-content: center;
+    z-index: 40;
+  }}
+  .backdrop.open {{ display: flex; }}
+  .sheet {{
+    background: #fff;
+    width: 100%;
+    max-width: 600px;
+    max-height: 92vh;
+    border-radius: 24px 24px 0 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 -10px 36px rgba(0,0,0,.22);
+    animation: slideUp .22s ease-out;
+  }}
+  @keyframes slideUp {{
+    from {{ transform: translateY(28px); opacity: 0.7; }}
+    to {{ transform: translateY(0); opacity: 1; }}
+  }}
+  .sheet-hdr {{
+    background: linear-gradient(135deg, #693f5d 0%, #855275 100%);
+    color: #fff;
+    padding: 15px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }}
+  .sheet-hdr h3 {{
+    margin: 0;
+    font-size: 17.5px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }}
+  .icon-close {{
+    width: 32px; height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255,255,255,.18);
+    color: #fff;
+    font-size: 20px;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }}
+  .sheet-body {{
+    padding: 14px 16px 16px;
+    overflow-y: auto;
+    flex: 1;
+  }}
+  .sheet-ftr {{
+    border-top: 1px solid var(--line);
+    padding: 12px 16px calc(14px + env(safe-area-inset-bottom));
+    background: #fff;
+    flex-shrink: 0;
+  }}
+
+  /* 2-Step Stepper */
+  .stepper {{
+    display: flex;
+    align-items: center;
+    padding: 12px 18px 8px;
+    background: #fff;
+    border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
+  }}
+  .step-node {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }}
+  .step-circle {{
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    background: #e5e7eb;
+    color: #6b7280;
+    font-size: 12.5px;
+    font-weight: 800;
+    display: flex; align-items: center; justify-content: center;
+    transition: all .18s;
+  }}
+  .step-node.active .step-circle {{ background: var(--plum); color: #fff; box-shadow: 0 0 0 4px rgba(115, 72, 102, 0.14); }}
+  .step-node.done .step-circle {{ background: var(--green); color: #fff; }}
+  .step-label {{ font-size: 11px; font-weight: 700; color: var(--muted); }}
+  .step-node.active .step-label {{ color: var(--plum-dark); }}
+  .step-node.done .step-label {{ color: #15803d; }}
+  .step-line {{
+    flex: 1;
+    height: 3px;
+    margin: -16px 10px 0;
+    border-radius: 99px;
+    background: #e5e7eb;
+    transition: background .2s;
+  }}
+  .step-line.done {{ background: var(--plum); }}
+
+  /* Cart Item Row */
+  .cart-line {{
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 10px 11px;
+    margin-bottom: 10px;
+    box-shadow: var(--shadow-sm);
+  }}
+  .mini-art {{
+    width: 52px; height: 52px;
+    border-radius: 11px;
+    flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    text-align: center;
+    padding: 4px;
+    line-height: 1.15;
+  }}
+  .cart-line-info {{ flex: 1; min-width: 0; }}
+  .cart-line-name {{ font-size: 14px; font-weight: 800; color: var(--ink); }}
+  .cart-line-cat {{ font-size: 11.5px; color: var(--muted); margin-top: 1px; }}
+  .cart-line-price {{ font-size: 14px; font-weight: 900; color: var(--plum-dark); margin-top: 4px; }}
+  .cart-qty {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: #f5eff3;
+    border: 1px solid var(--plum-border);
+    border-radius: 10px;
+    padding: 3px 5px;
+    font-weight: 800;
+    font-size: 13px;
+  }}
+  .cart-qty button {{
+    width: 24px; height: 24px;
+    border: none;
+    background: #fff;
+    color: var(--plum-dark);
+    border-radius: 7px;
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(0,0,0,.06);
+  }}
+  .trash-btn {{
+    width: 30px; height: 30px;
+    border-radius: 8px;
+    border: 1px solid #fee2e2;
+    background: #fef2f2;
+    color: #dc2626;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }}
+
+  /* Summary Box */
+  .summary-box {{
+    background: #faf9fb;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }}
+  .sum-row {{
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+    color: #4b5563;
+    font-weight: 600;
+    margin-bottom: 5px;
+  }}
+  .sum-row.total {{
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed #d1d5db;
+    font-size: 17px;
+    font-weight: 900;
+    color: var(--ink);
+    margin-bottom: 0;
+  }}
+  .sum-row.total span:last-child {{ color: var(--plum-dark); }}
+
+  /* Buttons */
+  .btn-primary {{
+    width: 100%;
+    height: 48px;
+    border: none;
+    border-radius: 13px;
+    background: linear-gradient(135deg, #693f5d 0%, #835174 100%);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    box-shadow: 0 6px 16px rgba(115, 72, 102, 0.28);
+    transition: transform .12s, opacity .15s;
+  }}
+  .btn-primary:active {{ transform: scale(0.985); }}
+  .btn-primary:disabled {{ opacity: 0.65; cursor: not-allowed; }}
+  .btn-secondary {{
+    height: 48px;
+    padding: 0 20px;
+    border: 1.5px solid #e5e7eb;
+    border-radius: 13px;
+    background: #fff;
+    color: var(--ink);
+    font-size: 14.5px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }}
+
+  /* Checkout Form */
+  .almost-card {{
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 12px 13px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow-sm);
+  }}
+  .almost-ico {{
+    width: 40px; height: 40px;
+    border-radius: 12px;
+    background: #fdf2f8;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+    flex-shrink: 0;
+  }}
+  .form-card {{
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow-sm);
+  }}
+  .form-card-title {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14.5px;
+    font-weight: 800;
+    color: var(--ink);
+    margin-bottom: 12px;
+  }}
+  .field {{ margin-bottom: 12px; }}
+  .field:last-child {{ margin-bottom: 0; }}
+  .field label {{
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #374151;
+    margin-bottom: 5px;
+  }}
+  .req {{ color: #dc2626; }}
+  .opt-label {{ font-weight: 600; color: #9ca3af; font-size: 11.5px; }}
+  input, textarea {{
+    width: 100%;
+    padding: 11px 12px;
+    border: 1.5px solid #e5e7eb;
+    border-radius: 11px;
+    font-size: 14px;
+    font-family: inherit;
+    color: var(--ink);
+    background: #faf9fb;
+    outline: none;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }}
+  input:focus, textarea:focus {{
+    border-color: var(--plum);
+    background: #fff;
+    box-shadow: 0 0 0 3px rgba(115, 72, 102, 0.12);
+  }}
+  .form-err {{
+    display: none;
+    color: #dc2626;
+    font-size: 12px;
+    font-weight: 700;
+    margin-top: 4px;
+  }}
+  .form-err.show {{ display: block; }}
+  .two-btn {{ display: flex; gap: 10px; }}
+  .two-btn .btn-secondary {{ flex: 0 0 34%; }}
+  .two-btn .btn-primary {{ flex: 1; }}
+
+  /* Customization Chips */
+  .sec-title {{ font-size: 13px; font-weight: 800; color: #374151; margin: 14px 0 7px; }}
+  .sec-title:first-child {{ margin-top: 2px; }}
+  .chip-row {{ display: flex; flex-wrap: wrap; gap: 7px; }}
+  .chip {{
+    border: 1.5px solid #e5e7eb;
+    background: #fff;
+    color: #374151;
+    border-radius: 999px;
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all .14s;
+  }}
+  .chip.sel {{
+    background: var(--plum);
+    color: #fff;
+    border-color: var(--plum);
+    box-shadow: 0 3px 10px rgba(115, 72, 102, 0.24);
+  }}
+
+  /* Order Received Screen */
+  .done-wrap {{
+    max-width: 440px;
+    margin: 28px auto;
+    padding: 0 14px;
+  }}
+  .done-card {{
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    padding: 30px 22px 24px;
+    text-align: center;
+    box-shadow: 0 12px 32px rgba(17, 24, 39, 0.08);
+    animation: slideUp .26s ease-out;
+  }}
+  .done-circle {{
+    width: 74px; height: 74px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #693f5d 0%, #835174 100%);
+    margin: 0 auto 14px;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 8px 22px rgba(115, 72, 102, 0.3);
+  }}
+  .done-check {{
+    width: 38px; height: 38px;
+    border-radius: 10px;
+    background: #22c55e;
+    color: #fff;
+    font-size: 24px;
+    font-weight: 900;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .done-card h2 {{
+    margin: 0 0 6px;
+    font-size: 25px;
+    font-weight: 900;
+    color: var(--ink);
+  }}
+  .done-sub {{ font-size: 14px; color: var(--muted); margin: 0 0 14px; }}
+  .order-id-pill {{
+    display: inline-block;
+    font-size: 12.5px;
+    font-weight: 800;
+    color: var(--plum-dark);
+    background: var(--plum-soft);
+    border: 1px solid var(--plum-border);
+    padding: 4px 12px;
+    border-radius: 999px;
+    margin-bottom: 14px;
+  }}
+  .est-box {{
+    background: var(--plum-soft);
+    border: 1px solid var(--plum-border);
+    border-radius: 14px;
+    padding: 13px 14px;
+    margin-bottom: 14px;
+  }}
+  .est-box .est-lbl {{ font-size: 12.5px; color: #4b5563; margin-bottom: 4px; }}
+  .est-box .est-val {{ font-size: 17px; font-weight: 900; color: var(--plum-dark); }}
+  .next-box {{
+    background: #f0f7ff;
+    border: 1px solid #dbeafe;
+    border-left: 4px solid #3b82f6;
+    border-radius: 12px;
+    padding: 13px 14px;
+    text-align: left;
+    margin-bottom: 18px;
+  }}
+  .next-box h4 {{ margin: 0 0 8px; font-size: 13px; color: #1e3a8a; }}
+  .next-box div {{ font-size: 12.5px; color: #1e40af; font-weight: 600; margin-bottom: 5px; display: flex; gap: 7px; }}
+  .next-box div:last-child {{ margin-bottom: 0; }}
+  .done-note {{ margin-top: 12px; font-size: 12px; color: var(--muted); }}
+</style>
+</head>
+<body>
+
+<div class="order-banner" id="orderBanner">
+  <div class="ob-left">
+    <div class="ob-title" id="obTitle">Order #—</div>
+    <div class="ob-sub">⏳ <span id="obStatus">Pending confirmation</span></div>
+  </div>
+  <div class="ob-right">
+    <span class="ob-timer" id="obTimer">15:00</span>
+    <button class="ob-close" title="Dismiss" onclick="document.getElementById('orderBanner').classList.remove('show')">×</button>
+  </div>
+</div>
+
+<header id="topHeader">
+  <div class="hdr-inner">
+    <div class="hdr-top">
+      <div class="brand-wrap">
+        <img class="brand-logo" src="/customer-menu/logo.png" alt="LiveRestro" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" />
+        <div class="brand-fallback">LiveRestro</div>
+      </div>
+      <div class="hdr-meta">
+        <div class="restro-name">{r_name}</div>
+        <div class="pill-row">
+          {zone_pill_html}
+          <span class="pill pill-table">🪑 {t_only_esc}</span>
+        </div>
+      </div>
+    </div>
+    <div class="search-row">
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="searchInput" class="search-input" type="search" placeholder="Search in {r_name}..." oninput="onSearch(this.value)" />
+        <button id="searchClear" class="search-clear" type="button" onclick="clearSearch()">×</button>
+      </div>
+      <button class="hdr-cart-btn" type="button" aria-label="Open Cart" onclick="openCartModal(1)">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
+        <span class="hdr-cart-badge" id="hdrCartBadge">0</span>
+      </button>
+    </div>
+    <div class="filter-strip">
+      <button id="vegToggle" class="veg-toggle" type="button" onclick="toggleVegOnly()">
+        <span class="veg-sq"></span> Veg Only
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap" id="appWrap">
+  <div id="cats" class="cats"></div>
+  <div class="section-bar">
+    <h2 id="catHeading">All Items</h2>
+    <span id="catCountLbl">0 dishes</span>
+  </div>
+  <div id="menu"></div>
+</main>
+
+<div id="doneWrap" class="done-wrap" style="display:none;"></div>
+
+<div class="bar-wrap" id="cartBarWrap">
+  <div class="bar hidden" id="cartBar" onclick="openCartModal(1)">
+    <div class="bar-left">
+      <span class="bar-cnt" id="barCnt">0 items</span>
+      <span class="bar-tot" id="barTot">₹0</span>
+    </div>
+    <div class="bar-cta">View Cart →</div>
+  </div>
+</div>
+
+<!-- 2-Step Cart & Checkout Bottom Sheet -->
+<div class="backdrop" id="cartBackdrop" onclick="if(event.target===this)closeCartModal()">
+  <div class="sheet">
+    <div class="sheet-hdr">
+      <h3 id="cartHdrTitle">🛒 Your Cart</h3>
+      <button class="icon-close" type="button" onclick="closeCartModal()">×</button>
+    </div>
+    <div class="stepper">
+      <div class="step-node active" id="stepNode1">
+        <div class="step-circle" id="stepCir1">1</div>
+        <div class="step-label">Review Cart</div>
+      </div>
+      <div class="step-line" id="stepLine"></div>
+      <div class="step-node" id="stepNode2">
+        <div class="step-circle" id="stepCir2">2</div>
+        <div class="step-label">Checkout</div>
+      </div>
+    </div>
+
+    <!-- Step 1 -->
+    <div class="sheet-body" id="cartStep1Body">
+      <div id="cartItemsList"></div>
+    </div>
+    <div class="sheet-ftr" id="cartStep1Ftr">
+      <div class="summary-box">
+        <div class="sum-row"><span>Subtotal</span><span id="sumSub">₹0</span></div>
+        <div class="sum-row"><span id="sumTaxLbl">Tax (CGST {cgst_pct:g}% + SGST {sgst_pct:g}%)</span><span id="sumTax">₹0</span></div>
+        <div class="sum-row total"><span>Total</span><span id="sumTot">₹0</span></div>
+      </div>
+      <button id="toCheckoutBtn" class="btn-primary" type="button" onclick="goCartStep(2)">Proceed to Checkout →</button>
+    </div>
+
+    <!-- Step 2 -->
+    <div class="sheet-body" id="cartStep2Body" style="display:none;">
+      <div class="almost-card">
+        <div class="almost-ico">📍</div>
+        <div>
+          <div style="font-size:15px;font-weight:900;color:var(--ink);">Almost There!</div>
+          <div style="font-size:12.5px;font-weight:700;color:var(--plum-dark);">{t_only_esc} @ {r_name}</div>
+          <div style="font-size:11.5px;color:var(--muted);">We need your details to confirm the order</div>
+        </div>
+      </div>
+      <div class="form-card">
+        <div class="form-card-title"><span>👤</span> Your Details</div>
+        <div class="field">
+          <label for="guest"><span>Full Name <span class="req">*</span></span></label>
+          <input id="guest" required autocomplete="name" placeholder="Enter your full name" oninput="clearErr('errGuest')" />
+          <div class="form-err" id="errGuest">Please enter your full name.</div>
+        </div>
+        <div class="field">
+          <label for="phone"><span>Phone Number <span class="req">*</span></span></label>
+          <input id="phone" type="tel" required maxlength="10" inputmode="numeric" autocomplete="tel" placeholder="10-digit phone number" oninput="this.value=this.value.replace(/\\D/g,'').slice(0,10);clearErr('errPhone')" />
+          <div class="form-err" id="errPhone">Please enter a valid 10-digit phone number.</div>
+        </div>
+        <div class="field">
+          <label for="guestAddr"><span>📍 Address</span><span class="opt-label">Optional for dine-in</span></label>
+          <textarea id="guestAddr" rows="2" placeholder="Optional: Your address for our records"></textarea>
+        </div>
+      </div>
+      <div class="form-card">
+        <div class="form-card-title"><span>📝</span> Special Instructions <span class="opt-label" style="margin-left:auto;">Optional</span></div>
+        <textarea id="orderNote" rows="2" placeholder="e.g., Serve starters first, less spicy overall..."></textarea>
+      </div>
+    </div>
+    <div class="sheet-ftr" id="cartStep2Ftr" style="display:none;">
+      <div class="two-btn">
+        <button class="btn-secondary" type="button" onclick="goCartStep(1)">← Back</button>
+        <button id="placeBtn" class="btn-primary" type="button" onclick="placeOrder()">✓ Place Order</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Item Customization Sheet -->
+<div class="backdrop" id="optBackdrop" onclick="if(event.target===this)closeOptModal()">
+  <div class="sheet">
+    <div class="sheet-hdr">
+      <h3 id="optTitle">Customize Item</h3>
+      <button class="icon-close" type="button" onclick="closeOptModal()">×</button>
+    </div>
+    <div class="sheet-body" id="optBody"></div>
+    <div class="sheet-ftr">
+      <button id="optAddBtn" class="btn-primary" type="button" onclick="confirmOptModal()">Add to Order</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const QR_TOKEN = {json.dumps(token)};
+const CGST_PCT = {cgst_pct};
+const SGST_PCT = {sgst_pct};
+try {{ if (window.history && window.history.replaceState) window.history.replaceState({{}}, '', '/customer-menu'); }} catch (_) {{}}
+const ITEMS = {items_json};
+const ADDONS = {addons_json};
+const PREP_OPTS = ['Less Spicy', 'Extra Spicy', 'No Onion', 'No Garlic', 'Jain', 'Extra Cheese'];
+const CART_LINES = [];
+let ACTIVE_CAT = 'All';
+let SEARCH_Q = '';
+let VEG_ONLY = false;
+let MODAL_STATE = null;
+let CART_STEP = 1;
+let TIMER_HANDLE = null;
+let REMAIN_SEC = 15 * 60;
+
+const CATS = ['All', ...Array.from(new Set(ITEMS.map(x => x.category || 'Menu')))];
+
+function escHtml(s) {{
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}}
+
+function fmtMoney(n) {{
+  const v = Number(n || 0);
+  return Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/\\.00$/, '');
+}}
+
+function catIcon(name) {{
+  const s = String(name || '').toLowerCase();
+  if (s === 'all') return '✨';
+  if (s.includes('combo') || s.includes('offer') || s.includes('thali')) return '🎁';
+  if (s.includes('pizza')) return '🍕';
+  if (s.includes('burger')) return '🍔';
+  if (s.includes('pasta') || s.includes('italian')) return '🍝';
+  if (s.includes('gujarati') || s.includes('punjabi') || s.includes('indian') || s.includes('sabji') || s.includes('curry')) return '🍛';
+  if (s.includes('chinese') || s.includes('noodle') || s.includes('momos')) return '🥡';
+  if (s.includes('south') || s.includes('dosa') || s.includes('idli')) return '🥞';
+  if (s.includes('drink') || s.includes('bev') || s.includes('juice') || s.includes('shake') || s.includes('mocktail')) return '🥤';
+  if (s.includes('coffee') || s.includes('tea') || s.includes('chai') || s.includes('cafe')) return '☕';
+  if (s.includes('dessert') || s.includes('sweet') || s.includes('cake') || s.includes('ice')) return '🍨';
+  if (s.includes('salad') || s.includes('healthy')) return '🥗';
+  if (s.includes('soup')) return '🍲';
+  if (s.includes('bread') || s.includes('roti') || s.includes('naan')) return '🫓';
+  if (s.includes('rice') || s.includes('biryani')) return '🍚';
+  if (s.includes('starter') || s.includes('snack') || s.includes('fries')) return '🍟';
+  return '🍽️';
+}}
+
+function catGrad(name) {{
+  const s = String(name || '').toLowerCase();
+  if (s.includes('combo') || s.includes('dessert') || s.includes('sweet')) return 'grad-3';
+  if (s.includes('italian') || s.includes('pizza') || s.includes('chinese')) return 'grad-1';
+  if (s.includes('drink') || s.includes('bev') || s.includes('shake') || s.includes('juice') || s.includes('mocktail')) return 'grad-4';
+  if (s.includes('veg') || s.includes('salad') || s.includes('healthy')) return 'grad-2';
+  if (s.includes('coffee') || s.includes('tea') || s.includes('chai')) return 'grad-5';
+  return 'grad-0';
+}}
+
+function renderCats() {{
+  const countMap = {{}};
+  ITEMS.forEach(it => {{
+    if (VEG_ONLY && !it.is_veg) return;
+    const c = it.category || 'Menu';
+    countMap[c] = (countMap[c] || 0) + 1;
+  }});
+  const allCnt = Object.values(countMap).reduce((a, b) => a + b, 0);
+  document.getElementById('cats').innerHTML = CATS.map(c => {{
+    const cnt = c === 'All' ? allCnt : (countMap[c] || 0);
+    return `<button class="cat-card ${{ACTIVE_CAT === c ? 'active' : ''}}" type="button" onclick="setCat('${{c.replace(/'/g, "\\\\'")}}')">
+      <div class="cat-ico">${{catIcon(c)}}</div>
+      <div class="cat-name">${{escHtml(c)}}</div>
+      <div class="cat-count">${{cnt}}</div>
+    </button>`;
+  }}).join('');
+}}
+
+function setCat(c) {{ ACTIVE_CAT = c; renderCats(); render(); }}
+
+function onSearch(val) {{
+  SEARCH_Q = String(val || '').trim().toLowerCase();
+  document.getElementById('searchClear').classList.toggle('show', SEARCH_Q.length > 0);
+  render();
+}}
+
+function clearSearch() {{
+  const inp = document.getElementById('searchInput');
+  inp.value = '';
+  onSearch('');
+  inp.focus();
+}}
+
+function toggleVegOnly() {{
+  VEG_ONLY = !VEG_ONLY;
+  document.getElementById('vegToggle').classList.toggle('active', VEG_ONLY);
+  renderCats();
+  render();
+}}
+
+function itemQty(itemIdx) {{
+  return CART_LINES.filter(l => l.itemIdx === itemIdx).reduce((s, l) => s + l.qty, 0);
+}}
+
+function itemSelectedSummary(itemIdx) {{
+  return CART_LINES
+    .filter(l => l.itemIdx === itemIdx && l.qty > 0)
+    .map(l => {{
+      const bits = [];
+      if (l.variantName) bits.push(l.variantName);
+      if (l.addons.length) bits.push('+ ' + l.addons.map(a => a.name).join(', '));
+      if (l.mods.length) bits.push(l.mods.join(', '));
+      if (l.note) bits.push(l.note);
+      return bits.length ? `${{l.qty}}× (${{bits.join(' • ')}})` : '';
+    }})
+    .filter(Boolean)
+    .join(' | ');
+}}
+
+function render() {{
+  const filtered = ITEMS.map((it, i) => ({{ it, i }})).filter(x => {{
+    if (ACTIVE_CAT !== 'All' && (x.it.category || 'Menu') !== ACTIVE_CAT) return false;
+    if (VEG_ONLY && !x.it.is_veg) return false;
+    if (SEARCH_Q) {{
+      const hay = ((x.it.name || '') + ' ' + (x.it.category || '')).toLowerCase();
+      if (!hay.includes(SEARCH_Q)) return false;
+    }}
+    return true;
+  }});
+
+  document.getElementById('catHeading').textContent = ACTIVE_CAT === 'All' ? 'All Items' : ACTIVE_CAT;
+  document.getElementById('catCountLbl').textContent = filtered.length + (filtered.length === 1 ? ' dish' : ' dishes');
+
+  const m = document.getElementById('menu');
+  if (!filtered.length) {{
+    m.innerHTML = `<div class="empty-state">
+      <div style="font-size:32px;margin-bottom:6px;">🍽️</div>
+      <div style="font-weight:800;color:#374151;margin-bottom:4px;">No dishes found</div>
+      <div style="font-size:12.5px;">Try clearing your search or switching category.</div>
+    </div>`;
+  }} else {{
+    m.innerHTML = filtered.map(({{ it, i }}) => {{
+      const q = itemQty(i);
+      const p = Number(it.price || 0);
+      const isVeg = !!it.is_veg;
+      const cat = it.category || 'Food';
+      const hasVariants = Array.isArray(it.variants) && it.variants.length > 0;
+      const hasAddons = (Array.isArray(it.addon_ids) && it.addon_ids.length > 0) || ADDONS.length > 0;
+      const isCustomisable = hasVariants || hasAddons;
+      const selSummary = itemSelectedSummary(i);
+      const grad = catGrad(cat);
+      const ctrlHtml = q > 0
+        ? `<div class="qty-pill">
+             <button type="button" onclick="quickChg(${{i}},-1)">−</button>
+             <span>${{q}}</span>
+             <button type="button" onclick="quickChg(${{i}},1)">+</button>
+           </div>`
+        : `<button class="add-btn" type="button" onclick="quickChg(${{i}},1)">ADD +</button>`;
+      return `<div class="item-card">
+        <div class="item-info">
+          <div>
+            <div class="item-meta-row">
+              <span class="veg-sq ${{isVeg ? '' : 'nonveg'}}"></span>
+              <span class="item-tag">${{escHtml(cat)}}</span>
+            </div>
+            <div class="item-name">${{escHtml(it.name)}}</div>
+            ${{hasVariants ? `<div class="item-sub">${{it.variants.length}} sizes available</div>` : ''}}
+            <div class="item-price">₹${{fmtMoney(p)}}</div>
+            ${{selSummary ? `<div class="opt-tags">${{escHtml(selSummary)}}</div>` : ''}}
+          </div>
+          ${{isCustomisable ? `<div class="item-foot-actions"><button class="customize-link" type="button" onclick="openOptModal(${{i}})">Customize options</button></div>` : ''}}
+        </div>
+        <div class="item-right">
+          <div class="dish-art ${{grad}}" onclick="${{hasVariants ? `openOptModal(${{i}})` : `quickChg(${{i}},1)`}}">
+            <div class="art-cat">${{escHtml(cat)}}</div>
+            <div class="art-title">${{escHtml(it.name)}}</div>
+          </div>
+          ${{ctrlHtml}}
+          ${{isCustomisable ? `<div class="cust-hint">customisable</div>` : ''}}
+        </div>
+      </div>`;
+    }}).join('');
+  }}
+
+  let cnt = 0, sub = 0;
+  CART_LINES.forEach(l => {{
+    if (l.qty > 0) {{
+      cnt += l.qty;
+      sub += l.qty * l.unitPrice;
+    }}
+  }});
+  const badge = document.getElementById('hdrCartBadge');
+  badge.textContent = String(cnt);
+  badge.classList.toggle('show', cnt > 0);
+  const bar = document.getElementById('cartBar');
+  bar.classList.toggle('hidden', cnt === 0);
+  document.getElementById('barCnt').textContent = cnt + (cnt === 1 ? ' item' : ' items');
+  document.getElementById('barTot').textContent = '₹' + fmtMoney(sub);
+
+  if (document.getElementById('cartBackdrop').classList.contains('open')) renderCartModal();
+}}
+
+function goCartStep(step) {{
+  if (step === 2 && !CART_LINES.some(l => l.qty > 0)) return;
+  CART_STEP = step;
+  const s1 = step === 1;
+  document.getElementById('cartHdrTitle').textContent = s1 ? '🛒 Your Cart' : 'Checkout';
+  document.getElementById('cartStep1Body').style.display = s1 ? '' : 'none';
+  document.getElementById('cartStep1Ftr').style.display = s1 ? '' : 'none';
+  document.getElementById('cartStep2Body').style.display = s1 ? 'none' : '';
+  document.getElementById('cartStep2Ftr').style.display = s1 ? 'none' : '';
+
+  const n1 = document.getElementById('stepNode1');
+  const n2 = document.getElementById('stepNode2');
+  const c1 = document.getElementById('stepCir1');
+  const ln = document.getElementById('stepLine');
+  if (s1) {{
+    n1.className = 'step-node active';
+    n2.className = 'step-node';
+    c1.textContent = '1';
+    ln.className = 'step-line';
+    renderCartModal();
+  }} else {{
+    n1.className = 'step-node done';
+    n2.className = 'step-node active';
+    c1.textContent = '✓';
+    ln.className = 'step-line done';
+  }}
+}}
+
+function openCartModal(step) {{
+  goCartStep(step || 1);
+  renderCartModal();
+  document.getElementById('cartBackdrop').classList.add('open');
+}}
+
+function closeCartModal() {{
+  document.getElementById('cartBackdrop').classList.remove('open');
+}}
+
+function chgCartLine(idx, d) {{
+  if (!CART_LINES[idx]) return;
+  CART_LINES[idx].qty += d;
+  if (CART_LINES[idx].qty <= 0) CART_LINES.splice(idx, 1);
+  render();
+}}
+
+function removeCartLine(idx) {{
+  CART_LINES.splice(idx, 1);
+  render();
+}}
+
+function renderCartModal() {{
+  const body = document.getElementById('cartItemsList');
+  let sub = 0;
+  if (!CART_LINES.length) {{
+    body.innerHTML = `<div class="empty-state" style="margin:12px 0;">
+      <div style="font-size:32px;margin-bottom:6px;">🛒</div>
+      <div style="font-weight:800;color:#374151;">Your cart is empty</div>
+      <div style="font-size:12.5px;margin-top:3px;">Add some delicious dishes from the menu.</div>
+    </div>`;
+    document.getElementById('sumSub').textContent = '₹0';
+    document.getElementById('sumTax').textContent = '₹0';
+    document.getElementById('sumTot').textContent = '₹0';
+    document.getElementById('toCheckoutBtn').disabled = true;
+    return;
+  }}
+  document.getElementById('toCheckoutBtn').disabled = false;
+  body.innerHTML = CART_LINES.map((l, idx) => {{
+    const lineTot = l.qty * l.unitPrice;
+    sub += lineTot;
+    const cat = (ITEMS[l.itemIdx] && ITEMS[l.itemIdx].category) || 'Food';
+    const grad = catGrad(cat);
+    const bits = [];
+    if (l.variantName) bits.push(l.variantName);
+    if (l.addons && l.addons.length) bits.push('+ ' + l.addons.map(a => a.name).join(', '));
+    if (l.mods && l.mods.length) bits.push(l.mods.join(', '));
+    if (l.note) bits.push(l.note);
+    return `<div class="cart-line">
+      <div class="mini-art ${{grad}}">${{escHtml(cat)}}</div>
+      <div class="cart-line-info">
+        <div class="cart-line-name">${{escHtml(l.displayName)}}</div>
+        <div class="cart-line-cat">${{escHtml(cat)}}${{bits.length ? ' • ' + escHtml(bits.join(' • ')) : ''}}</div>
+        <div class="cart-line-price">₹${{fmtMoney(lineTot)}}</div>
+      </div>
+      <div class="cart-qty">
+        <button type="button" onclick="chgCartLine(${{idx}},-1)">−</button>
+        <span>${{l.qty}}</span>
+        <button type="button" onclick="chgCartLine(${{idx}},1)">+</button>
+      </div>
+      <button class="trash-btn" type="button" title="Remove" onclick="removeCartLine(${{idx}})">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+      </button>
+    </div>`;
+  }}).join('');
+  const tax = +(sub * ((CGST_PCT + SGST_PCT) / 100)).toFixed(2);
+  const tot = +(sub + tax).toFixed(2);
+  document.getElementById('sumSub').textContent = '₹' + fmtMoney(sub);
+  document.getElementById('sumTax').textContent = '₹' + fmtMoney(tax);
+  document.getElementById('sumTot').textContent = '₹' + fmtMoney(tot);
+}}
+
+function quickChg(i, d) {{
+  const it = ITEMS[i];
+  const hasVariants = Array.isArray(it.variants) && it.variants.length > 0;
+  if (d > 0 && hasVariants) {{
+    openOptModal(i);
+    return;
+  }}
+  if (d < 0) {{
+    for (let idx = CART_LINES.length - 1; idx >= 0; idx--) {{
+      if (CART_LINES[idx].itemIdx === i && CART_LINES[idx].qty > 0) {{
+        CART_LINES[idx].qty -= 1;
+        if (CART_LINES[idx].qty <= 0) CART_LINES.splice(idx, 1);
+        render();
+        return;
+      }}
+    }}
+    return;
+  }}
+  const existing = CART_LINES.find(l => l.itemIdx === i && !l.variantName && !l.addons.length && !l.mods.length && !l.note);
+  if (existing) {{
+    existing.qty += 1;
+  }} else {{
+    CART_LINES.push({{
+      itemIdx: i,
+      itemId: it.id,
+      displayName: it.name,
+      unitPrice: Number(it.price || 0),
+      variantName: '',
+      addons: [],
+      mods: [],
+      note: '',
+      qty: 1
+    }});
+  }}
+  render();
+}}
+
+function getItemAddons(it) {{
+  if (Array.isArray(it.addon_ids) && it.addon_ids.length > 0) {{
+    const set = new Set(it.addon_ids.map(String));
+    const filtered = ADDONS.filter(a => set.has(String(a.id)));
+    if (filtered.length > 0) return filtered;
+  }}
+  return ADDONS;
+}}
+
+function openOptModal(i) {{
+  const it = ITEMS[i];
+  const variants = Array.isArray(it.variants) ? it.variants : [];
+  MODAL_STATE = {{
+    itemIdx: i,
+    variantIdx: variants.length ? 0 : -1,
+    addonIds: new Set(),
+    mods: new Set(),
+    note: ''
+  }};
+  document.getElementById('optTitle').textContent = it.name;
+  renderOptModal();
+  document.getElementById('optBackdrop').classList.add('open');
+}}
+
+function closeOptModal() {{
+  document.getElementById('optBackdrop').classList.remove('open');
+  MODAL_STATE = null;
+}}
+
+function selectVariant(vIdx) {{ MODAL_STATE.variantIdx = vIdx; renderOptModal(); }}
+function toggleAddon(aid) {{
+  if (MODAL_STATE.addonIds.has(aid)) MODAL_STATE.addonIds.delete(aid);
+  else MODAL_STATE.addonIds.add(aid);
+  renderOptModal();
+}}
+function togglePrep(p) {{
+  if (MODAL_STATE.mods.has(p)) MODAL_STATE.mods.delete(p);
+  else MODAL_STATE.mods.add(p);
+  renderOptModal();
+}}
+
+function renderOptModal() {{
+  const st = MODAL_STATE;
+  const it = ITEMS[st.itemIdx];
+  const variants = Array.isArray(it.variants) ? it.variants : [];
+  const itemAddons = getItemAddons(it);
+  let basePrice = Number(it.price || 0);
+  if (st.variantIdx >= 0 && variants[st.variantIdx]) {{
+    basePrice = Number(variants[st.variantIdx].price || basePrice);
+  }}
+  let addonTotal = 0;
+  itemAddons.forEach(a => {{
+    if (st.addonIds.has(String(a.id))) addonTotal += Number(a.price || 0);
+  }});
+  const totalUnit = basePrice + addonTotal;
+
+  let htmlStr = '';
+  if (variants.length > 0) {{
+    htmlStr += '<div class="sec-title">Select Variant</div><div class="chip-row">';
+    variants.forEach((v, idx) => {{
+      const vName = escHtml(v.name || v.label || ('Option ' + (idx + 1)));
+      const vPrice = fmtMoney(v.price || it.price || 0);
+      htmlStr += `<button class="chip ${{st.variantIdx === idx ? 'sel' : ''}}" type="button" onclick="selectVariant(${{idx}})">${{vName}} • ₹${{vPrice}}</button>`;
+    }});
+    htmlStr += '</div>';
+  }}
+  if (itemAddons.length > 0) {{
+    htmlStr += '<div class="sec-title">Add-ons</div><div class="chip-row">';
+    itemAddons.forEach(a => {{
+      const aid = String(a.id);
+      htmlStr += `<button class="chip ${{st.addonIds.has(aid) ? 'sel' : ''}}" type="button" onclick="toggleAddon('${{aid.replace(/'/g, "\\\\'")}}')">+ ${{escHtml(a.name)}} (₹${{fmtMoney(a.price || 0)}})</button>`;
+    }});
+    htmlStr += '</div>';
+  }}
+  htmlStr += '<div class="sec-title">Preparation Options</div><div class="chip-row">';
+  PREP_OPTS.forEach(p => {{
+    htmlStr += `<button class="chip ${{st.mods.has(p) ? 'sel' : ''}}" type="button" onclick="togglePrep('${{p}}')">${{p}}</button>`;
+  }});
+  htmlStr += '</div>';
+  htmlStr += `<div class="sec-title">Cooking Note</div><textarea id="optNoteInput" rows="2" placeholder="e.g., Less oil, serve hot..." oninput="MODAL_STATE.note=this.value">${{escHtml(st.note)}}</textarea>`;
+  document.getElementById('optBody').innerHTML = htmlStr;
+  document.getElementById('optAddBtn').textContent = 'Add to Order • ₹' + fmtMoney(totalUnit);
+}}
+
+function confirmOptModal() {{
+  const st = MODAL_STATE;
+  if (!st) return;
+  const it = ITEMS[st.itemIdx];
+  const variants = Array.isArray(it.variants) ? it.variants : [];
+  const itemAddons = getItemAddons(it);
+  let basePrice = Number(it.price || 0);
+  let variantName = '';
+  if (st.variantIdx >= 0 && variants[st.variantIdx]) {{
+    variantName = String(variants[st.variantIdx].name || variants[st.variantIdx].label || '');
+    basePrice = Number(variants[st.variantIdx].price || basePrice);
+  }}
+  const selAddons = itemAddons.filter(a => st.addonIds.has(String(a.id)));
+  const addonSum = selAddons.reduce((s, a) => s + Number(a.price || 0), 0);
+  const unitPrice = basePrice + addonSum;
+  const modsList = [
+    ...selAddons.map(a => `+ ${{a.name}} (₹${{fmtMoney(a.price || 0)}})`),
+    ...Array.from(st.mods)
+  ];
+  const noteText = (st.note || '').trim();
+  const displayName = variantName ? `${{it.name}} (${{variantName}})` : it.name;
+  const sig = [st.itemIdx, variantName, selAddons.map(a => a.id).sort().join(','), Array.from(st.mods).sort().join(','), noteText].join('|');
+  const existing = CART_LINES.find(l => l.sig === sig);
+  if (existing) {{
+    existing.qty += 1;
+  }} else {{
+    CART_LINES.push({{
+      sig,
+      itemIdx: st.itemIdx,
+      itemId: it.id,
+      displayName,
+      unitPrice,
+      variantName,
+      addons: selAddons,
+      mods: Array.from(st.mods),
+      modsPayload: modsList,
+      note: noteText,
+      qty: 1
+    }});
+  }}
+  closeOptModal();
+  render();
+}}
+
+function clearErr(id) {{
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('show');
+}}
+
+function startBannerTimer(orderId, isRepeat) {{
+  document.getElementById('obTitle').textContent = orderId ? `Order #${{orderId}}` : 'Active Order';
+  document.getElementById('obStatus').textContent = isRepeat ? 'Added to kitchen order' : 'Pending confirmation';
+  document.getElementById('orderBanner').classList.add('show');
+  if (TIMER_HANDLE) clearInterval(TIMER_HANDLE);
+  REMAIN_SEC = 15 * 60;
+  const tick = () => {{
+    const m = String(Math.floor(REMAIN_SEC / 60)).padStart(2, '0');
+    const s = String(REMAIN_SEC % 60).padStart(2, '0');
+    document.getElementById('obTimer').textContent = `${{m}}:${{s}}`;
+    if (REMAIN_SEC > 0) REMAIN_SEC -= 1;
+  }};
+  tick();
+  TIMER_HANDLE = setInterval(tick, 1000);
+}}
+
+function orderMoreItems() {{
+  document.getElementById('doneWrap').style.display = 'none';
+  document.getElementById('topHeader').style.display = '';
+  document.getElementById('appWrap').style.display = '';
+  document.getElementById('cartBarWrap').style.display = '';
+  CART_LINES.length = 0;
+  render();
+  window.scrollTo({{ top: 0, behavior: 'smooth' }});
+}}
+
+async function placeOrder() {{
+  const orderItems = CART_LINES.filter(l => l.qty > 0).map(l => {{
+    const orderNote = (document.getElementById('orderNote').value || '').trim();
+    const combinedNote = [l.note || '', orderNote].filter(Boolean).join(' • ');
+    return {{
+      item_id: l.itemId,
+      name: l.displayName,
+      quantity: l.qty,
+      unit_price: Number(l.unitPrice || 0),
+      modifications: l.modsPayload || l.mods || [],
+      special_instructions: combinedNote
+    }};
+  }});
+  if (!orderItems.length) {{ alert('Please add at least one item.'); return; }}
+  const gEl = document.getElementById('guest');
+  const phEl = document.getElementById('phone');
+  const g = gEl.value.trim();
+  const ph = phEl.value.replace(/\\D/g, '').trim();
+  let hasErr = false;
+  if (g.length < 2) {{
+    document.getElementById('errGuest').classList.add('show');
+    if (!hasErr) gEl.focus();
+    hasErr = true;
+  }}
+  if (!/^\\d{{10}}$/.test(ph)) {{
+    document.getElementById('errPhone').classList.add('show');
+    if (!hasErr) phEl.focus();
+    hasErr = true;
+  }}
+  if (hasErr) return;
+
+  const btn = document.getElementById('placeBtn');
+  btn.disabled = true; btn.textContent = 'Placing Order...';
+  try {{
+    const label = `${{g}} (${{ph}})`;
+    const res = await fetch('/api/v1/orders/public/create', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{
+        token: QR_TOKEN,
+        customer_name: label,
+        items: orderItems
+      }})
+    }});
+    if (res.ok) {{
+      const payload = await res.json();
+      const oid = payload.order_id || '';
+      const isRepeat = !!payload.is_repeat_order;
+      closeCartModal();
+      CART_LINES.length = 0;
+      render();
+      startBannerTimer(oid, isRepeat);
+      document.getElementById('topHeader').style.display = 'none';
+      document.getElementById('appWrap').style.display = 'none';
+      document.getElementById('cartBarWrap').style.display = 'none';
+      const subText = isRepeat
+        ? 'Your new items have been added to your active table order'
+        : 'Your order has been sent to the kitchen';
+      const done = document.getElementById('doneWrap');
+      done.innerHTML = `
+        <div class="done-card">
+          <div class="done-circle"><div class="done-check">✓</div></div>
+          <h2>Order Received!</h2>
+          <p class="done-sub">${{subText}}</p>
+          ${{oid ? `<div class="order-id-pill">Order #${{escHtml(oid)}} • {t_only_esc}</div>` : ''}}
+          <div class="est-box">
+            <div class="est-lbl">Kitchen will prepare your food shortly</div>
+            <div class="est-val">⏱ Est. 15–20 mins</div>
+          </div>
+          <div class="next-box">
+            <h4>💡 What's Next:</h4>
+            <div><span>✓</span><span>Your order is being reviewed &amp; prepared</span></div>
+            <div><span>✓</span><span>Staff will serve directly to {t_esc}</span></div>
+            <div><span>✓</span><span>You can order more items anytime</span></div>
+          </div>
+          <button class="btn-primary" type="button" onclick="orderMoreItems()">🍽 Order More Items</button>
+          <div class="done-note">🔔 Staff will confirm when your food is ready</div>
+        </div>`;
+      done.style.display = '';
+      window.scrollTo({{ top: 0, behavior: 'smooth' }});
+    }} else {{
+      alert('Could not place order. Please try again.');
+    }}
+  }} catch (e) {{
+    alert('Network error. Please try again.');
+  }} finally {{
+    btn.disabled = false; btn.textContent = '✓ Place Order';
+  }}
+}}
+
+renderCats();
+render();
+</script>
+</body>
+</html>"""
+        raw = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def _handle_create_table(self, conn: sqlite3.Connection, body: dict) -> None:
         outlet_id = int(body.get("outlet_id") or 79)
@@ -2507,12 +4863,13 @@ class LiveRestroHandler(BaseHTTPRequestHandler):
         phone = str(body.get("phone") or "").strip()
         email = str(body.get("email") or f"{first.lower()}@liverestro.com").strip()
         uname = str(body.get("username") or first.lower()).strip()
+        pin = str(body.get("pin") or "").strip()
         cur = conn.execute(
             """
             INSERT INTO users (role, RestroID, UserName, Email, pin, FirstName, LastName, Status, phone_number)
-            VALUES (?, ?, ?, ?, '1234', ?, ?, 'active', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
             """,
-            (role.lower(), oid, uname, email, first, last, phone),
+            (role.lower(), oid, uname, email, pin, first, last, phone),
         )
         conn.commit()
         self._send_json({"ok": True, "id": cur.lastrowid}, status=201)

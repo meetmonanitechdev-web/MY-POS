@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
@@ -25,7 +26,8 @@ class MenuPricingScreen extends StatelessWidget {
 
 /// 2. Available Reports Hub (matches POS Web Reports Grid + Quick Access + Tips + Live Report Detail)
 class ReportsScreen extends StatelessWidget {
-  const ReportsScreen({super.key});
+  const ReportsScreen({super.key, this.embedded = false});
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
@@ -186,9 +188,7 @@ class ReportsScreen extends StatelessWidget {
       );
     }
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('Available Reports')),
-      body: ListView(
+    final body = ListView(
         padding: const EdgeInsets.all(16),
         children: [
           Row(
@@ -432,7 +432,11 @@ class ReportsScreen extends StatelessWidget {
             },
           ),
         ],
-      ),
+      );
+    if (embedded) return body;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Available Reports')),
+      body: body,
     );
   }
 }
@@ -610,8 +614,14 @@ class _StaffRolesScreenState extends State<StaffRolesScreen> {
               TextField(
                 controller: phoneCtrl,
                 keyboardType: TextInputType.phone,
+                maxLength: 10,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(10),
+                ],
                 decoration: const InputDecoration(
                   labelText: 'Phone Number',
+                  counterText: '',
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
@@ -814,7 +824,7 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
       (
         'Total Collected',
         '₹${totalCollected.toStringAsFixed(2)}',
-        '✓ $confirmedCount confirmed',
+        '$confirmedCount confirmed',
         const Color(0xFFF0FDF4),
         const Color(0xFFBBF7D0),
         const Color(0xFF15803D),

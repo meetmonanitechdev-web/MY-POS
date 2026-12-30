@@ -151,7 +151,56 @@ class TableViewSection extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          LayoutBuilder(
+          if (tables.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 44),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: const Color(0xFFE5E7EB)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.table_restaurant_outlined,
+                    size: 48,
+                    color: Color(0xFF9CA3AF),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'No Tables Yet',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF111827),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    state.isAdminUser
+                        ? 'Create your first zone and tables in Admin → Zone & Tables, or tap Add Table below.'
+                        : 'No tables have been created for this outlet yet. Ask your Admin to add zones & tables.',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: Color(0xFF6B7280),
+                    ),
+                  ),
+                  if (state.isAdminUser) ...[
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: onAddTable,
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add Table'),
+                    ),
+                  ],
+                ],
+              ),
+            )
+          else
+            LayoutBuilder(
             builder: (context, constraints) {
               const spacing = 12.0;
               final maxW = constraints.maxWidth;

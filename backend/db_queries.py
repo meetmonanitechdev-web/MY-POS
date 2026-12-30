@@ -117,6 +117,37 @@ def ensure_schema(db_path: Path | None = None) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS qr_tokens (
+              token TEXT PRIMARY KEY,
+              outlet_id INTEGER NOT NULL DEFAULT 79,
+              table_id INTEGER NOT NULL,
+              table_number TEXT NOT NULL,
+              zone_name TEXT NOT NULL DEFAULT 'DINING HALL',
+              created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+        ts_init = now_str()
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('opening_time', '09:00', ?)",
+            (ts_init,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('closing_time', '23:00', ?)",
+            (ts_init,),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -211,6 +242,114 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+DEFAULT_OPENING_TIME = "09:00"
+DEFAULT_CLOSING_TIME = "23:00"
+
+
+def _parse_hhmm_minutes(val: str | None, fallback: int) -> int:
+    if not val:
+        return fallback
+    parts = str(val).strip().split(":")
+    if len(parts) != 2:
+        return fallback
+    try:
+        h = max(0, min(23, int(parts[0])))
+        m = max(0, min(59, int(parts[1])))
+        return h * 60 + m
+    except Exception:
+        return fallback
+
+
+def get_operating_hours(conn: sqlite3.Connection) -> tuple[str, str]:
+    """Returns global default (opening_time, closing_time) in HH:MM format."""
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM app_settings WHERE key IN ('opening_time', 'closing_time')"
+        ).fetchall()
+        m = {str(r["key"]): str(r["value"]).strip() for r in rows}
+        o = m.get("opening_time") or DEFAULT_OPENING_TIME
+        c = m.get("closing_time") or DEFAULT_CLOSING_TIME
+        return o, c
+    except Exception:
+        return DEFAULT_OPENING_TIME, DEFAULT_CLOSING_TIME
+
+
+def set_operating_hours(
+    conn: sqlite3.Connection,
+    opening_time: str | None = None,
+    closing_time: str | None = None,
+) -> tuple[str, str]:
+    cur_o, cur_c = get_operating_hours(conn)
+    ts = now_str()
+    if opening_time is not None and str(opening_time).strip():
+        om = _parse_hhmm_minutes(opening_time, 9 * 60)
+        cur_o = f"{om // 60:02d}:{om % 60:02d}"
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('opening_time', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (cur_o, ts),
+        )
+    if closing_time is not None and str(closing_time).strip():
+        cm = _parse_hhmm_minutes(closing_time, 23 * 60)
+        cur_c = f"{cm // 60:02d}:{cm % 60:02d}"
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('closing_time', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (cur_c, ts),
+        )
+    conn.commit()
+    return cur_o, cur_c
+
+
+def business_date_for(dt: datetime, open_hhmm: str, close_hhmm: str) -> datetime.date:
+    """Maps any timestamp to its logical business day based on operating hours."""
+    om = _parse_hhmm_minutes(open_hhmm, 9 * 60)
+    cm = _parse_hhmm_minutes(close_hhmm, 23 * 60)
+    overnight = cm <= om
+    if not overnight:
+        return dt.date()
+    mins = dt.hour * 60 + dt.minute
+    if mins < cm or (mins == cm and dt.second == 0):
+        return (dt - timedelta(days=1)).date()
+    return dt.date()
+
+
+def business_window_for(
+    filter_name: str,
+    open_hhmm: str = DEFAULT_OPENING_TIME,
+    close_hhmm: str = DEFAULT_CLOSING_TIME,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Returns (from_date, to_date, from_time, to_time) for a full operating-hours day cycle."""
+    om = _parse_hhmm_minutes(open_hhmm, 9 * 60)
+    cm = _parse_hhmm_minutes(close_hhmm, 23 * 60)
+    overnight = cm <= om
+    o_str = f"{om // 60:02d}:{om % 60:02d}"
+    c_str = f"{cm // 60:02d}:{cm % 60:02d}"
+    biz_today = business_date_for(datetime.now(), o_str, c_str)
+    f = (filter_name or "today").lower().strip()
+
+    if f in ("today", "today's overview"):
+        end_d = biz_today + timedelta(days=1) if overnight else biz_today
+        return biz_today.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d"), o_str, c_str
+    if f == "yesterday":
+        y = biz_today - timedelta(days=1)
+        end_d = y + timedelta(days=1) if overnight else y
+        return y.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d"), o_str, c_str
+    if f in ("7days", "last 7 days"):
+        start_d = biz_today - timedelta(days=6)
+        end_d = biz_today + timedelta(days=1) if overnight else biz_today
+        return start_d.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d"), o_str, c_str
+    if f in ("month", "this month"):
+        start_d = biz_today.replace(day=1)
+        end_d = biz_today + timedelta(days=1) if overnight else biz_today
+        return start_d.strftime("%Y-%m-%d"), end_d.strftime("%Y-%m-%d"), o_str, c_str
+    return None, None, None, None
+
+
 def date_bounds(filter_name: str) -> tuple[str | None, str | None]:
     today = datetime.now().date()
     f = (filter_name or "today").lower().strip()
@@ -295,6 +434,7 @@ def refresh_table_state(
         FROM orders o
         LEFT JOIN bills b ON b.order_id = o.order_id
         WHERE o.table_id = ?
+          AND NOT (COALESCE(o.qr_order, 0) = 1 AND LOWER(COALESCE(o.status, '')) = 'pending')
           AND (
             (b.bill_id IS NOT NULL AND b.bill_status IN ('open', 'due'))
             OR (b.bill_id IS NULL AND COALESCE(o.status, 'open') NOT IN ('cancelled', 'settled', 'served', 'completed', 'declined'))
@@ -351,6 +491,7 @@ def query_tables(conn: sqlite3.Connection, outlet_id: int | None) -> list[dict]:
         LEFT JOIN bills b ON b.order_id = o.order_id
         WHERE {o_sql_act}
           AND o.table_id IS NOT NULL
+          AND NOT (COALESCE(o.qr_order, 0) = 1 AND LOWER(COALESCE(o.status, '')) = 'pending')
           AND (
             (b.bill_id IS NOT NULL AND b.bill_status IN ('open', 'due'))
             OR (b.bill_id IS NULL AND COALESCE(o.status, 'open') NOT IN ('cancelled', 'settled', 'served', 'completed', 'declined'))
@@ -500,10 +641,17 @@ def query_dashboard(
     order_type: str | None = None,
     payment_method: str | None = None,
 ) -> dict:
+    open_hhmm, close_hhmm = get_operating_hours(conn)
     if start_date and end_date:
         from_d, to_d = start_date, end_date
     else:
-        from_d, to_d = date_bounds(filter_name)
+        from_d, to_d, w_from_t, w_to_t = business_window_for(
+            filter_name, open_hhmm, close_hhmm
+        )
+        if not from_time and w_from_t:
+            from_time = w_from_t
+        if not to_time and w_to_t:
+            to_time = w_to_t
     o_sql_b, o_params_b = outlet_clause("b.outlet_id", outlet_id)
     o_sql_o, o_params_o = outlet_clause("o.outlet_id", outlet_id)
 
@@ -592,7 +740,9 @@ def query_dashboard(
         SELECT o.order_id, o.order_type, o.status, o.subtotal, o.discount_amount, o.tax_amount, o.total, o.created_at
         FROM orders o
         LEFT JOIN bills b ON b.order_id = o.order_id
-        WHERE {o_sql_o} AND o.is_duplicate = 0 AND b.bill_id IS NULL{date_cond_o}
+        WHERE {o_sql_o} AND o.is_duplicate = 0 AND b.bill_id IS NULL
+          AND NOT (COALESCE(o.qr_order, 0) = 1 AND LOWER(COALESCE(o.status, '')) = 'pending')
+          AND LOWER(COALESCE(o.status, '')) != 'declined'{date_cond_o}
         """,
         o_params_o + date_params_o,
     ).fetchall()
@@ -825,6 +975,8 @@ def query_dashboard(
     return {
         "outlet_id": outlet_id or 0,
         "restaurant_name": rest_name,
+        "opening_time": open_hhmm,
+        "closing_time": close_hhmm,
         "is_online": is_online,
         "filter": filter_name,
         "server_time": now_str(),
@@ -1173,6 +1325,8 @@ def query_orders(
         LEFT JOIN bills b ON b.order_id = o.order_id
         LEFT JOIN admin_tables t ON t.id = o.table_id
         WHERE {o_sql_o} AND o.is_duplicate = 0 AND b.bill_id IS NULL
+          AND NOT (COALESCE(o.qr_order, 0) = 1 AND LOWER(COALESCE(o.status, '')) = 'pending')
+          AND LOWER(COALESCE(o.status, '')) != 'declined'
         ORDER BY o.created_at DESC, o.order_id DESC
         LIMIT 50
         """,

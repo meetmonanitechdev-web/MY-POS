@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 
@@ -207,9 +208,15 @@ class _CustomerDetailsDialogState extends State<_CustomerDetailsDialog> {
               TextField(
                 controller: _phoneCtrl,
                 keyboardType: TextInputType.phone,
+                maxLength: 10,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(10),
+                ],
                 decoration: InputDecoration(
                   labelText: 'Mobile Number *',
                   hintText: 'Enter first 3 digits to search...',
+                  counterText: '',
                   prefixIcon: const Icon(Icons.phone_outlined, size: 19),
                   suffixIcon: ValueListenableBuilder<bool>(
                     valueListenable: _loadingVN,

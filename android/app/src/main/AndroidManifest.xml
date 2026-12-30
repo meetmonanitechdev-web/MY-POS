@@ -9,8 +9,13 @@
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
     <application
-        android:label="LiveRestro"
+        android:label="LiveRestro POS"
         android:name="${applicationName}"
         android:resizeableActivity="true"
         android:usesCleartextTraffic="true"

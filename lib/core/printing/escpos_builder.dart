@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import '../data/mock_data.dart';
+import '../qr/qr_encoder.dart';
 
 /// Encodes clean ESC/POS binary receipt and KOT commands for 58mm, 76mm, and 80mm thermal printers.
 class EscPosBuilder {
@@ -167,6 +168,7 @@ class EscPosBuilder {
     String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
     String paymentQrEscPosBase64 = '',
+    String merchantUpiId = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -184,6 +186,7 @@ class EscPosBuilder {
         restaurantTagline: restaurantTagline,
         restaurantFooter: restaurantFooter,
         paymentQrEscPosBase64: paymentQrEscPosBase64,
+        merchantUpiId: merchantUpiId,
         taxPercent: taxPercent,
         cgstPercent: cgstPercent,
         sgstPercent: sgstPercent,
@@ -208,6 +211,7 @@ class EscPosBuilder {
           restaurantTagline: restaurantTagline,
           restaurantFooter: restaurantFooter,
           paymentQrEscPosBase64: paymentQrEscPosBase64,
+          merchantUpiId: merchantUpiId,
           taxPercent: taxPercent,
           cgstPercent: cgstPercent,
           sgstPercent: sgstPercent,
@@ -233,6 +237,7 @@ class EscPosBuilder {
     String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
     String paymentQrEscPosBase64 = '',
+    String merchantUpiId = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -333,12 +338,12 @@ class EscPosBuilder {
         '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
 
     _addLine(out, sep);
-    _addLine(out, _padLR('Bill No.   :', order.billNumber, cols));
-    _addLine(out, _padLR('Date       :', dateOnly, cols));
-    _addLine(out, _padLR('Time       :', timeOnly, cols));
-    _addLine(out, _padLR('Order Type :', order.orderType.label, cols));
-    _addLine(out, _padLR('Table No.  :', order.tableName, cols));
-    _addLine(out, _padLR('Token No.  :', '#${order.displayToken}', cols));
+    _addLine(out, 'Bill No.: ${order.billNumber}');
+    _addLine(out, 'Date: $dateOnly');
+    _addLine(out, 'Time: $timeOnly');
+    _addLine(out, 'Order Type: ${order.orderType.label}');
+    _addLine(out, 'Table No.: ${order.tableName}');
+    _addLine(out, 'Token No.: #${order.displayToken}');
 
     _addLine(out, sep);
     final colHeader =
@@ -363,12 +368,6 @@ class EscPosBuilder {
         }
         _addLine(out, '${' ' * itemW} $qtyStr $rateStr $amtStr');
       }
-
-      if (it.hasNotes) {
-        for (final nLn in _wrapText('* ${it.notesSummary}', cols, indent: '  ')) {
-          _addLine(out, nLn);
-        }
-      }
     }
 
     _addLine(out, sep);
@@ -387,11 +386,18 @@ class EscPosBuilder {
       _addLine(out, _padLR('SGST ($sgstPctStr%)', 'Rs.${sgst.toStringAsFixed(2)}', cols));
     }
 
+    final ro = BillMath.roundOffPaise(order.total);
+    final roSign = ro.roundOff >= 0 ? '+' : '-';
+    _addLine(
+      out,
+      _padLR('ROUND OFF', '${roSign}Rs.${ro.roundOff.abs().toStringAsFixed(2)}', cols),
+    );
+
     _addLine(out, '=' * cols);
     _setStyle(out, bold: true, doubleHeight: true);
     _addLine(
       out,
-      _padLR('GRAND TOTAL', 'Rs.${order.total.toStringAsFixed(2)}', cols),
+      _padLR('GRAND TOTAL', 'Rs.${ro.grandTotal.toStringAsFixed(2)}', cols),
     );
     _setStyle(out);
     if (splitIndex != null && splitTotal != null && splitAmount != null) {
@@ -409,15 +415,15 @@ class EscPosBuilder {
     _addLine(out, '=' * cols);
 
     if (order.customerName.trim().isNotEmpty) {
-      _addLine(out, _padLR('Customer Name :', order.customerName, cols));
+      _addLine(out, 'Customer Name: ${order.customerName}');
       _addLine(out, sep);
     }
 
     _setStyle(out, bold: true);
-    _addLine(out, _padLR('Payment Status', order.statusLabel.toUpperCase(), cols));
+    _addLine(out, 'Payment Status: ${order.statusLabel.toUpperCase()}');
     _addLine(
       out,
-      _padLR('Payment Mode', (splitMethod ?? order.paymentMethod.label).toUpperCase(), cols),
+      'Payment Mode: ${(splitMethod ?? order.paymentMethod.label).toUpperCase()}',
     );
     _setStyle(out);
     _addLine(out, sep);
@@ -433,7 +439,26 @@ class EscPosBuilder {
     _addCenteredWrapped(out, 'THANK YOU', cols, bold: true);
     _addCenteredWrapped(out, 'Visit Again!', cols);
 
-    if (paymentQrEscPosBase64.trim().isNotEmpty) {
+    if (merchantUpiId.trim().isNotEmpty) {
+      final payAmt = splitAmount ?? ro.grandTotal;
+      final upiUri = BillMath.buildUpiUri(
+        upiId: merchantUpiId,
+        merchantName: restaurantName,
+        amount: payAmt,
+        billNumber: order.billNumber,
+      );
+      final dynQr = _buildDynamicQrRaster(upiUri, paperWidthMm >= 76 ? 256 : 200);
+      if (dynQr.isNotEmpty) {
+        _addLine(out, sep);
+        _addCenteredWrapped(
+          out,
+          'SCAN TO PAY Rs.${payAmt.toStringAsFixed(2)}',
+          cols,
+          bold: true,
+        );
+        out.addAll(dynQr);
+      }
+    } else if (paymentQrEscPosBase64.trim().isNotEmpty) {
       try {
         final qrBytes = base64Decode(paymentQrEscPosBase64.trim());
         if (qrBytes.isNotEmpty) {
@@ -446,6 +471,47 @@ class EscPosBuilder {
 
     _finishAndCut(out, autoCut: autoCut);
     return Uint8List.fromList(out);
+  }
+
+  static List<int> _buildDynamicQrRaster(String data, int targetWidthPx) {
+    final matrix = QrMatrixEncoder.encode(data);
+    final n = matrix.length;
+    if (n == 0) return const [];
+    const pad = 2;
+    final total = n + pad * 2;
+    final scale = (targetWidthPx ~/ total).clamp(3, 6);
+    final rawPx = total * scale;
+    final rowBytes = (rawPx + 7) ~/ 8;
+    final imgPx = rowBytes * 8;
+    final margin = (imgPx - rawPx) ~/ 2;
+    final bytes = <int>[
+      0x0A, // flush buffered print line before raster image
+      0x1B, 0x61, 0x01, // ESC a 1 (center)
+      0x1D, 0x76, 0x30, 0x00, // GS v 0
+      rowBytes & 0xFF, (rowBytes >> 8) & 0xFF,
+      imgPx & 0xFF, (imgPx >> 8) & 0xFF,
+    ];
+    for (var y = 0; y < imgPx; y++) {
+      final qy = y - margin;
+      final mr = qy >= 0 && qy < rawPx ? (qy ~/ scale) - pad : -1;
+      for (var xb = 0; xb < rowBytes; xb++) {
+        var b = 0;
+        for (var bit = 0; bit < 8; bit++) {
+          final x = xb * 8 + bit;
+          final qx = x - margin;
+          if (qx >= 0 && qx < rawPx) {
+            final mc = (qx ~/ scale) - pad;
+            final dark = mr >= 0 && mr < n && mc >= 0 && mc < n && matrix[mr][mc];
+            if (dark) {
+              b |= (1 << (7 - bit));
+            }
+          }
+        }
+        bytes.add(b);
+      }
+    }
+    bytes.addAll(const [0x0A, 0x1B, 0x61, 0x00]); // LF + ESC a 0 (Left)
+    return bytes;
   }
 
   static Uint8List buildKotBytes({

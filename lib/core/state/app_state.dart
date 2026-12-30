@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import '../api/live_restro_api.dart';
 import '../api/server_discovery.dart';
 import '../data/mock_data.dart';
+import '../data/rbac_models.dart';
 import '../storage/prefs_storage.dart';
 import '../voice/voice_announcer.dart';
 
@@ -31,9 +32,17 @@ class AppState extends ChangeNotifier {
   })  : _api = api ?? LiveRestroApi(),
         _hasCustomApi = api != null,
         _enableAutoDiscovery = enableAutoDiscovery ?? (api == null),
-        _orders = List<OrderRecord>.from(MockData.initialOrders()),
-        _pendingQrOrders = List<QrOrder>.from(MockData.initialQrOrders()),
+        isAuthenticated = !enableLiveSync,
+        _orders = enableLiveSync
+            ? <OrderRecord>[]
+            : List<OrderRecord>.from(MockData.initialOrders()),
+        _pendingQrOrders = enableLiveSync
+            ? <QrOrder>[]
+            : List<QrOrder>.from(MockData.initialQrOrders()),
+        _menuItems = enableLiveSync ? const [] : _fallbackMenu,
+        _tables = enableLiveSync ? const [] : fallbackTables,
         _lastUpdated = DateTime.now() {
+    _assignDailyTokens();
     if (!_hasCustomApi) {
       _api.onTokensUpdated = (token, refresh) {
         unawaited(PrefsStorage.setString('auth_token', token));
@@ -187,6 +196,175 @@ class AppState extends ChangeNotifier {
   bool isKitchenSectionActive = false;
   bool hideRevenue = false;
   bool customerDetailsPickup = true;
+  String currentUserPhone = '';
+  String currentUserEmail = '';
+  String currentUserRoleId = 'role_admin';
+  String currentUserPhotoBase64 = '';
+  final Map<String, String> _userPhotosByPhone = {};
+  final Map<int, Map<String, dynamic>> _outletProfiles = {};
+
+  String userPhotoForPhone(String phone) {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.isNotEmpty) {
+      final cached = _userPhotosByPhone[digits];
+      if (cached != null && cached.isNotEmpty) return cached;
+      final u = findUserByPhone(digits);
+      if (u != null && u.photoBase64.isNotEmpty) return u.photoBase64;
+    }
+    return '';
+  }
+
+  void _saveUserPhotos() {
+    unawaited(
+        PrefsStorage.setString('user_photos_json', jsonEncode(_userPhotosByPhone)));
+  }
+
+  void _saveOutletProfiles() {
+    final enc = <String, dynamic>{
+      for (final e in _outletProfiles.entries) '${e.key}': e.value,
+    };
+    unawaited(PrefsStorage.setString('outlet_profiles_json', jsonEncode(enc)));
+  }
+
+  void _saveCurrentOutletProfileToMap() {
+    _outletProfiles[selectedOutletId] = {
+      'name': customRestaurantName,
+      'address': restaurantAddress,
+      'phone': restaurantPhone,
+      'gstin': restaurantGstin,
+      'fssai': restaurantFssai,
+      'tagline': restaurantTagline,
+      'footer': restaurantFooter,
+      'qrBase64': paymentQrBase64,
+      'qrEscPosBase64': paymentQrEscPosBase64,
+      'upiId': merchantUpiId,
+    };
+    _saveOutletProfiles();
+  }
+
+  void _applyOutletProfile(
+    int outletId, {
+    String? fallbackName,
+    String? fallbackPhone,
+  }) {
+    final prof = _outletProfiles[outletId];
+    if (prof != null) {
+      customRestaurantName = (prof['name'] ?? '').toString().trim();
+      if (customRestaurantName.isEmpty &&
+          fallbackName != null &&
+          fallbackName.trim().isNotEmpty) {
+        customRestaurantName = fallbackName.trim();
+      }
+      restaurantAddress = (prof['address'] ?? '').toString();
+      restaurantPhone = (prof['phone'] ?? '').toString();
+      if (restaurantPhone.isEmpty &&
+          fallbackPhone != null &&
+          fallbackPhone.trim().isNotEmpty) {
+        restaurantPhone = fallbackPhone.trim();
+      }
+      restaurantGstin = (prof['gstin'] ?? '').toString();
+      restaurantFssai = (prof['fssai'] ?? '').toString();
+      restaurantTagline = (prof['tagline'] ?? '').toString();
+      final ftr = (prof['footer'] ?? '').toString().trim();
+      restaurantFooter = ftr.isEmpty ? 'Thank You! Visit Again!' : ftr;
+      paymentQrBase64 = (prof['qrBase64'] ?? '').toString();
+      paymentQrEscPosBase64 = (prof['qrEscPosBase64'] ?? '').toString();
+      merchantUpiId = (prof['upiId'] ?? '').toString();
+    } else {
+      customRestaurantName = (fallbackName ?? '').trim();
+      restaurantAddress = '';
+      restaurantPhone = (fallbackPhone ?? '').trim();
+      restaurantGstin = '';
+      restaurantFssai = '';
+      restaurantTagline = '';
+      restaurantFooter = 'Thank You! Visit Again!';
+      paymentQrBase64 = '';
+      paymentQrEscPosBase64 = '';
+      merchantUpiId = '';
+      if (customRestaurantName.isNotEmpty || restaurantPhone.isNotEmpty) {
+        _saveCurrentOutletProfileToMap();
+      }
+    }
+    unawaited(PrefsStorage.setString('selected_outlet_id', '$outletId'));
+    unawaited(PrefsStorage.setString('restaurant_name', customRestaurantName));
+  }
+
+  String get activeUserEmail {
+    if (currentUserEmail.trim().isNotEmpty) return currentUserEmail.trim();
+    final digits = currentUserPhone.replaceAll(RegExp(r'\D'), '');
+    if (digits.isNotEmpty) return '+91$digits@liverestro.local';
+    return 'admin@liverestro.local';
+  }
+
+  void updateUserProfile({
+    required String name,
+    required String email,
+    String? photoBase64,
+  }) {
+    if (name.trim().isNotEmpty) {
+      currentUserName = name.trim();
+    }
+    currentUserEmail = email.trim();
+    if (photoBase64 != null) {
+      currentUserPhotoBase64 = photoBase64.trim();
+    }
+    final digits = currentUserPhone.replaceAll(RegExp(r'\D'), '');
+    if (digits.isNotEmpty) {
+      if (photoBase64 != null) {
+        if (currentUserPhotoBase64.isEmpty) {
+          _userPhotosByPhone.remove(digits);
+        } else {
+          _userPhotosByPhone[digits] = currentUserPhotoBase64;
+        }
+        _saveUserPhotos();
+      }
+      final idx = _staffUsers.indexWhere((u) => u.phone == digits);
+      if (idx >= 0) {
+        _staffUsers[idx] = _staffUsers[idx].copyWith(
+          name: currentUserName,
+          email: currentUserEmail,
+          photoBase64: photoBase64 != null
+              ? currentUserPhotoBase64
+              : _staffUsers[idx].photoBase64,
+        );
+        unawaited(PrefsStorage.setString(
+            'rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+      }
+    }
+    notifyListeners();
+  }
+  final List<PosRole> _roles = PosRole.defaultRoles();
+  final List<PosStaffUser> _staffUsers = PosStaffUser.defaultUsers().toList();
+
+  List<PosRole> get roles => List.unmodifiable(_roles);
+  List<PosStaffUser> get staffUsers => List.unmodifiable(
+        _staffUsers.where((u) => u.outletId == selectedOutletId),
+      );
+  List<PosStaffUser> get allStaffUsers => List.unmodifiable(_staffUsers);
+
+  PosRole get activeRole => _roles.firstWhere(
+        (r) => r.id == currentUserRoleId,
+        orElse: () => _roles.first,
+      );
+
+  bool hasPermission(AppPermission perm) {
+    final roleLow = currentUserRole.toLowerCase();
+    if (currentUserRoleId == 'role_admin' ||
+        roleLow.contains('admin') ||
+        roleLow == 'owner' ||
+        roleLow == 'offline staff') {
+      return true;
+    }
+    return activeRole.has(perm);
+  }
+
+  bool get hasAnyAdminPermission =>
+      hasPermission(AppPermission.manageMenu) ||
+      hasPermission(AppPermission.manageCombos) ||
+      hasPermission(AppPermission.manageStaffRoles) ||
+      hasPermission(AppPermission.manageAdminSettings) ||
+      hasPermission(AppPermission.viewReports) ||
+      hasPermission(AppPermission.manageBanquet);
   double fontScale = 1.0;
   double cgstRate = 0.025;
   double sgstRate = 0.025;
@@ -216,8 +394,15 @@ class AppState extends ChangeNotifier {
   PaymentMethodType? dashboardPaymentMethod;
   int selectedOutletId = 79;
   bool isAuthenticated = true;
+  bool initialAdminDashboard = false;
+  String rememberedPhone = '';
   String currentUserName = 'Meet Monani';
-  String currentUserRole = 'Owner';
+  String currentUserRole = 'Admin';
+
+  bool get isAdminUser =>
+      currentUserRoleId == 'role_admin' ||
+      currentUserRole.toLowerCase() == 'admin' ||
+      currentUserRole.toLowerCase() == 'owner';
   DateTime _lastUpdated;
 
   final Set<String> _knownOrderIds = {};
@@ -235,17 +420,36 @@ class AppState extends ChangeNotifier {
   final List<_PendingMutation> _pendingMutations = [];
   final Map<String, String> _localToServerId = {};
   final List<OrderAuditEvent> _localAuditEvents = [];
+  List<OrderAuditEvent> get localAuditEvents =>
+      List.unmodifiable(_localAuditEvents);
 
   DashboardSnapshot? _liveDashboard;
   List<OutletOption> _outlets = const [];
-  List<MenuItemOption> _menuItems = _fallbackMenu;
+  List<MenuItemOption> _menuItems = const [];
   List<MenuAddonOption> _menuAddons = const [];
   List<MenuAddonOption> get menuAddons => _menuAddons;
-  List<TableOption> _tables = fallbackTables;
+  List<TableOption> _tables = const [];
   List<OrderRecord> _orders;
   List<QrOrder> _pendingQrOrders;
   List<HeldCartOrder> _heldCartOrders = const [];
   List<BogoOfferRule> _bogoOffers = const [];
+  Map<int, int> _liveKotIdByOrderId = const {};
+
+  void _resetOutletScopedCache() {
+    _liveDashboard = null;
+    _orders = <OrderRecord>[];
+    _pendingQrOrders = <QrOrder>[];
+    _heldCartOrders = const [];
+    _tables = const [];
+    _menuItems = const [];
+    _menuAddons = const [];
+    _bogoOffers = const [];
+    _liveKotIdByOrderId = const {};
+    _knownOrderIds.clear();
+    _pendingKitchenAnnouncements.clear();
+    _seededKnownOrders = false;
+    _lastSeenRevision = 0;
+  }
 
   int get pendingSyncCount => _pendingMutations.length;
 
@@ -253,16 +457,599 @@ class AppState extends ChangeNotifier {
   DateTime get lastUpdated => _lastUpdated;
   DashboardSnapshot? get liveDashboard => _liveDashboard;
   List<OutletOption> get outlets => _outlets;
-  List<MenuItemOption> get menuItems =>
-      _menuItems.isEmpty ? _fallbackMenu : _menuItems;
+  List<MenuItemOption> get menuItems => enableLiveSync
+      ? _menuItems
+      : (_menuItems.isEmpty ? _fallbackMenu : _menuItems);
   List<TableOption> get tables => _tables;
+  String get authToken => _api.authToken;
+  Future<bool> checkApiHealth() async {
+    await syncFromApi(silent: true);
+    return isApiConnected;
+  }
+  OrderRecord resolveOrderWithToken(OrderRecord order) {
+    _assignDailyTokens();
+    return _orders.firstWhere((e) => e.id == order.id, orElse: () => order);
+  }
+
+  void _assignDailyTokens() {
+    final byDay = <DateTime, List<int>>{};
+    for (var i = 0; i < _orders.length; i++) {
+      final o = _orders[i];
+      if (o.isCancelled || o.bucket == BillBucket.hold) continue;
+      final d = businessDateFor(o.createdAt);
+      byDay.putIfAbsent(d, () => <int>[]).add(i);
+    }
+    for (final indices in byDay.values) {
+      indices.sort((a, b) {
+        final cmp = _orders[a].createdAt.compareTo(_orders[b].createdAt);
+        if (cmp != 0) return cmp;
+        return _orders[a].id.compareTo(_orders[b].id);
+      });
+      for (var seq = 0; seq < indices.length; seq++) {
+        final idx = indices[seq];
+        final wanted = seq + 1;
+        if (_orders[idx].dailyTokenNumber != wanted) {
+          _orders[idx] = _orders[idx].copyWith(dailyTokenNumber: wanted);
+        }
+      }
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    _assignDailyTokens();
+    super.notifyListeners();
+  }
+
   List<OrderRecord> get allOrders => List.unmodifiable(_orders);
   List<QrOrder> get pendingQrOrders => List.unmodifiable(_pendingQrOrders);
   List<BogoOfferRule> get bogoOffers => List.unmodifiable(_bogoOffers);
   List<HeldCartOrder> get heldCartOrders => List.unmodifiable(_heldCartOrders);
 
   FloorStats get floorStats =>
-      _liveDashboard?.floorStats ?? MockData.floorStats;
+      _liveDashboard?.floorStats ??
+      (enableLiveSync
+          ? const FloorStats(
+              totalTables: 0,
+              availableTables: 0,
+              billRequested: 0,
+              expectingVacant: 0,
+              occupiedTables: 0,
+              holdTables: 0,
+              reservedTables: 0,
+            )
+          : MockData.floorStats);
+
+  /// Public/LAN web base URL used inside table QR codes (never localhost).
+  String get publicQrBaseUrl {
+    final trimmed = apiBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
+    if (trimmed.isEmpty ||
+        trimmed.contains('127.0.0.1') ||
+        trimmed.contains('localhost') ||
+        trimmed.contains('liverestro.com')) {
+      return 'https://pos.liverestro.com';
+    }
+    return trimmed;
+  }
+
+  final Map<int, String> _tableQrTokens = {};
+  final Map<String, String> _tableQrTokensByOutlet = {};
+
+  void _syncActiveOutletQrMap() {
+    _tableQrTokens.clear();
+    final prefix = '$selectedOutletId:';
+    _tableQrTokensByOutlet.forEach((k, v) {
+      if (k.startsWith(prefix)) {
+        final tid = int.tryParse(k.substring(prefix.length));
+        if (tid != null && v.isNotEmpty) _tableQrTokens[tid] = v;
+      }
+    });
+  }
+
+  void cacheTableQrTokens(Map<int, String> tokens) {
+    if (tokens.isEmpty) return;
+    tokens.forEach((tid, tok) {
+      if (tok.trim().isEmpty) return;
+      _tableQrTokens[tid] = tok.trim();
+      _tableQrTokensByOutlet['$selectedOutletId:$tid'] = tok.trim();
+    });
+    unawaited(PrefsStorage.setString(
+        'table_qr_tokens_json', jsonEncode(_tableQrTokensByOutlet)));
+    notifyListeners();
+  }
+
+  Future<void> syncTableQrTokens() async {
+    if (!enableLiveSync || !isApiConnected) return;
+    final cleanApi = apiBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
+    if (cleanApi.isEmpty) return;
+    final base = cleanApi.endsWith('/api/v1') ? cleanApi : '$cleanApi/api/v1';
+    try {
+      final uri = Uri.parse('$base/qr-codes/customer-menu/all').replace(
+        queryParameters: {
+          'baseUrl': publicQrBaseUrl,
+          if (selectedOutletId > 0) 'outlet_id': '$selectedOutletId',
+        },
+      );
+      final res = await http.get(uri, headers: {
+        if (authToken.isNotEmpty) 'Authorization': 'Bearer $authToken',
+      }).timeout(const Duration(seconds: 5));
+      if (res.statusCode != 200) return;
+      final body = jsonDecode(res.body);
+      final zones = (body is Map && body['data'] is Map)
+          ? (body['data'] as Map)['zones']
+          : null;
+      if (zones is Map) {
+        final next = <int, String>{};
+        for (final z in zones.values) {
+          if (z is Map && z['tables'] is List) {
+            for (final t in z['tables'] as List) {
+              if (t is Map) {
+                final tid = (t['table_id'] as num?)?.toInt();
+                final tok = (t['token'] ?? '').toString().trim();
+                if (tid != null && tok.isNotEmpty) {
+                  next[tid] = tok;
+                }
+              }
+            }
+          }
+        }
+        cacheTableQrTokens(next);
+      }
+    } catch (_) {}
+  }
+
+  /// Generates an opaque token-only QR ordering URL so users cannot tamper with table IDs.
+  String tableQrUrl(TableOption t) {
+    final tok = _tableQrTokens[t.id];
+    if (tok != null && tok.isNotEmpty) {
+      return '$publicQrBaseUrl/customer-menu?token=$tok';
+    }
+    return '$publicQrBaseUrl/customer-menu?token=pending-${t.id}';
+  }
+
+  // Loyalty Program Configuration (SS 1)
+  bool loyaltyProgramActive = false;
+  String loyaltyProgramName = 'Loyalty Rewards';
+  String loyaltyProgramDesc = 'Earn points on every order';
+  double loyaltyPointsPerRupee = 0.10;
+  double loyaltyMinOrderAmount = 0.0;
+  double loyaltyRedeemPoints = 100.0;
+  double loyaltyRedeemValue = 100.0;
+  int loyaltyMinRedeemPoints = 10;
+  bool loyaltyAllowPartial = true;
+  int? loyaltyExpiryDays;
+
+  void updateLoyaltyConfig({
+    required bool active,
+    required String name,
+    required String desc,
+    required double pointsPerRupee,
+    required double minOrderAmount,
+    required double redeemPoints,
+    required double redeemValue,
+    required int minRedeemPoints,
+    required bool allowPartial,
+    int? expiryDays,
+  }) {
+    loyaltyProgramActive = active;
+    loyaltyProgramName = name.trim().isEmpty ? 'Loyalty Rewards' : name.trim();
+    loyaltyProgramDesc = desc.trim();
+    loyaltyPointsPerRupee = pointsPerRupee;
+    loyaltyMinOrderAmount = minOrderAmount;
+    loyaltyRedeemPoints = redeemPoints;
+    loyaltyRedeemValue = redeemValue;
+    loyaltyMinRedeemPoints = minRedeemPoints;
+    loyaltyAllowPartial = allowPartial;
+    loyaltyExpiryDays = expiryDays;
+    recordAuditAction(
+      action: 'loyalty.update',
+      resource: 'loyalty',
+      status: 'Success',
+      value: active ? 'Active' : 'Inactive',
+    );
+    if (enableLiveSync && isApiConnected) {
+      unawaited(_api
+          .updateLoyaltyProgram(
+            outletId: selectedOutletId,
+            body: {
+              'is_active': active ? 1 : 0,
+              'program_name': loyaltyProgramName,
+              'description': loyaltyProgramDesc,
+              'points_per_rupee': pointsPerRupee,
+              'min_order_amount': minOrderAmount,
+              'points_redemption_value': redeemPoints,
+              'redemption_rupee_value': redeemValue,
+              'min_points_to_redeem': minRedeemPoints,
+              'allow_partial_redemption': allowPartial ? 1 : 0,
+              if (expiryDays != null) 'points_expiry_days': expiryDays,
+            },
+          )
+          .catchError((_) => <String, dynamic>{}));
+    }
+    notifyListeners();
+  }
+
+  // Expense Management State (SS 2-3)
+  final List<String> expenseCategories = <String>[
+    'Ingredients & Groceries',
+    'Rent & Lease',
+    'Utilities (Electricity / Gas / Water)',
+    'Staff Welfare',
+    'Packaging & Supplies',
+    'Maintenance & Repairs',
+  ];
+  final List<ExpenseRecord> expenses = <ExpenseRecord>[];
+
+  void addExpenseCategory(String name) {
+    final clean = name.trim();
+    if (clean.isEmpty || expenseCategories.contains(clean)) return;
+    expenseCategories.add(clean);
+    notifyListeners();
+  }
+
+  void removeExpenseCategory(String name) {
+    expenseCategories.remove(name);
+    notifyListeners();
+  }
+
+  void addExpense(ExpenseRecord exp) {
+    expenses.insert(0, exp);
+    recordAuditAction(
+      action: 'expense.create',
+      resource: 'expense',
+      status: 'Success',
+      value: '₹${exp.amount.toStringAsFixed(0)}',
+    );
+    if (enableLiveSync && isApiConnected) {
+      unawaited(_api
+          .createExpense(
+            outletId: selectedOutletId,
+            body: {
+              'category': exp.category,
+              'amount': exp.amount,
+              'vendor_name': exp.vendor,
+              'expense_date': exp.dateLabel,
+              'notes': exp.notes,
+              'status': exp.status,
+            },
+          )
+          .catchError((_) => <String, dynamic>{}));
+    }
+    notifyListeners();
+  }
+
+  void updateExpenseStatus(String id, String nextStatus) {
+    final idx = expenses.indexWhere((e) => e.id == id);
+    if (idx >= 0) {
+      expenses[idx] = expenses[idx].copyWith(status: nextStatus);
+      recordAuditAction(
+        action: 'expense.status',
+        resource: 'expense#$id',
+        status: 'Success',
+        value: nextStatus,
+      );
+      if (enableLiveSync && isApiConnected && !id.startsWith('exp_')) {
+        unawaited(_api
+            .updateExpense(id, {'status': nextStatus})
+            .catchError((_) => <String, dynamic>{}));
+      }
+      notifyListeners();
+    }
+  }
+
+  void deleteExpense(String id) {
+    expenses.removeWhere((e) => e.id == id);
+    if (enableLiveSync && isApiConnected && !id.startsWith('exp_')) {
+      unawaited(_api.deleteExpense(id).catchError((_) {}));
+    }
+    notifyListeners();
+  }
+
+  // ---- Priority 2 Live API Sync Helpers (API_LIST.md exact routes) ----
+  List<Map<String, dynamic>> liveCombos = const [];
+  List<Map<String, dynamic>> livePrinters = const [];
+  Map<String, dynamic> liveReportsSummary = const {};
+
+  Future<void> syncPriority2LiveModules() async {
+    if (!enableLiveSync || !isApiConnected) return;
+    await Future.wait([
+      _api
+          .fetchCombos(outletId: selectedOutletId)
+          .then((l) => liveCombos = l)
+          .catchError((_) => liveCombos),
+      _api
+          .fetchPrinters(outletId: selectedOutletId)
+          .then((l) => livePrinters = l)
+          .catchError((_) => livePrinters),
+      _api
+          .fetchLoyaltyProgram(outletId: selectedOutletId)
+          .then((res) {
+            final p = (res['data'] is Map && (res['data'] as Map)['program'] is Map)
+                ? Map<String, dynamic>.from((res['data'] as Map)['program'] as Map)
+                : (res['program'] is Map
+                    ? Map<String, dynamic>.from(res['program'] as Map)
+                    : const <String, dynamic>{});
+            if (p.isNotEmpty) {
+              loyaltyProgramActive =
+                  p['is_active'] == true || p['is_active'] == 1;
+              if (p['program_name'] != null) {
+                loyaltyProgramName = p['program_name'].toString();
+              }
+              if (p['description'] != null) {
+                loyaltyProgramDesc = p['description'].toString();
+              }
+            }
+          })
+          .catchError((_) {}),
+      _api
+          .fetchAuditLogs(outletId: selectedOutletId)
+          .then((rows) {
+            if (rows.isNotEmpty) {
+              auditActionLogs
+                ..clear()
+                ..addAll(rows.take(100).map((r) => AuditActionRecord(
+                      id: '${r['id'] ?? r['log_id'] ?? ''}',
+                      userName: '${r['user_name'] ?? r['actor_name'] ?? 'User'}',
+                      userId: '${r['user_id'] ?? r['actor_id'] ?? ''}',
+                      action: '${r['action'] ?? 'action'}',
+                      resource: '${r['resource'] ?? r['entity_type'] ?? ''}',
+                      status: '${r['status'] ?? 'Success'}',
+                      value: '${r['value'] ?? '—'}',
+                      timestamp: DateTime.tryParse(
+                              '${r['created_at'] ?? ''}'.replaceFirst(' ', 'T')) ??
+                          DateTime.now(),
+                    )));
+            }
+          })
+          .catchError((_) {}),
+      _api
+          .fetchExpenses(outletId: selectedOutletId)
+          .then((rows) {
+            if (rows.isNotEmpty) {
+              expenses
+                ..clear()
+                ..addAll(rows.map((r) => ExpenseRecord(
+                      id: '${r['id'] ?? r['expense_id'] ?? ''}',
+                      category: '${r['category'] ?? r['category_name'] ?? 'General'}',
+                      amount: double.tryParse('${r['amount'] ?? 0}') ?? 0.0,
+                      vendor: '${r['vendor_name'] ?? r['vendor'] ?? ''}',
+                      dateLabel: '${r['expense_date'] ?? r['created_at'] ?? ''}'
+                          .split('T')
+                          .first
+                          .split(' ')
+                          .first,
+                      notes: '${r['notes'] ?? ''}',
+                      status: '${r['status'] ?? 'Draft'}',
+                    )));
+            }
+          })
+          .catchError((_) {}),
+      _api
+          .fetchDashboardKpis(outletId: selectedOutletId)
+          .then((m) => liveReportsSummary = m)
+          .catchError((_) => liveReportsSummary),
+      _api
+          .fetchRoles(outletId: selectedOutletId)
+          .then((rows) {
+            if (rows.isEmpty) return;
+            var changed = false;
+            for (final r in rows) {
+              final rName = (r['name'] ?? '').toString().trim();
+              if (rName.isEmpty) continue;
+              final isOwner = r['is_owner'] == true ||
+                  r['is_owner'] == 1 ||
+                  rName.toLowerCase() == 'owner' ||
+                  rName.toLowerCase() == 'admin';
+              final rId = isOwner ? 'role_admin' : 'srv_role_${r['id'] ?? rName}';
+              if (!_roles.any((x) =>
+                  x.id == rId || x.name.toLowerCase() == rName.toLowerCase())) {
+                _roles.add(PosRole(
+                  id: rId,
+                  name: rName,
+                  description: (r['description'] ?? '').toString(),
+                  isSystem: r['is_default'] == 1 || r['is_default'] == true,
+                  permissions: isOwner
+                      ? AppPermission.values.toSet()
+                      : PosRole.defaultRoles().last.permissions,
+                ));
+                changed = true;
+              }
+            }
+            if (changed) {
+              unawaited(PrefsStorage.setString(
+                'rbac_roles_json',
+                jsonEncode(_roles.map((e) => e.toJson()).toList()),
+              ));
+            }
+          })
+          .catchError((_) {}),
+      _api
+          .fetchStaff(outletId: selectedOutletId)
+          .then((rows) {
+            if (rows.isEmpty) return;
+            var changed = false;
+            for (final r in rows) {
+              final rawContact =
+                  (r['Contact'] ?? r['phone_number'] ?? r['phone'] ?? '').toString();
+              var digits = rawContact.replaceAll(RegExp(r'\D'), '');
+              if (digits.length > 10) digits = digits.substring(digits.length - 10);
+              if (digits.length != 10) continue;
+              final fullName =
+                  '${r['FirstName'] ?? r['name'] ?? ''} ${r['LastName'] ?? ''}'
+                      .trim();
+              final roleStr = (r['role'] ?? r['role_name'] ?? 'staff')
+                  .toString()
+                  .toLowerCase();
+              final isAdmin =
+                  roleStr.contains('owner') || roleStr.contains('admin');
+              final roleId = isAdmin ? 'role_admin' : 'role_user';
+              final salaryVal = double.tryParse('${r['salary'] ?? 0}') ?? 0.0;
+              final isActive =
+                  (r['status'] ?? r['Status'] ?? 'active').toString().toLowerCase() ==
+                      'active';
+              final srvId = 'srv_${r['UserID'] ?? r['id'] ?? digits}';
+              final existingIdx = _staffUsers.indexWhere(
+                (u) => u.id == srvId || u.phone == digits,
+              );
+              if (existingIdx >= 0) {
+                final ex = _staffUsers[existingIdx];
+                _staffUsers[existingIdx] = ex.copyWith(
+                  name: fullName.isNotEmpty ? fullName : ex.name,
+                  roleId: isAdmin ? 'role_admin' : ex.roleId,
+                  outletId: selectedOutletId,
+                  salary: salaryVal > 0 ? salaryVal : ex.salary,
+                  assignedSection:
+                      (r['assigned_section'] ?? ex.assignedSection).toString(),
+                  joiningDate: (r['joining_date'] ?? ex.joiningDate).toString(),
+                  setupCode: (r['setup_code'] ?? ex.setupCode).toString(),
+                  isActive: isActive,
+                );
+              } else {
+                _staffUsers.add(PosStaffUser(
+                  id: srvId,
+                  name: fullName.isNotEmpty ? fullName : digits,
+                  phone: digits,
+                  roleId: roleId,
+                  pin: '',
+                  outletId: selectedOutletId,
+                  businessName: activeRestaurantName,
+                  salary: salaryVal,
+                  assignedSection: (r['assigned_section'] ?? '').toString(),
+                  joiningDate: (r['joining_date'] ?? '').toString(),
+                  setupCode: (r['setup_code'] ?? '').toString(),
+                  isActive: isActive,
+                ));
+              }
+              changed = true;
+            }
+            if (changed) {
+              unawaited(PrefsStorage.setString(
+                'rbac_users_json',
+                PosStaffUser.encodeList(_staffUsers),
+              ));
+            }
+          })
+          .catchError((_) {}),
+    ]);
+    notifyListeners();
+  }
+
+  Future<void> createLiveCombo({
+    required String name,
+    required double price,
+    required String description,
+    required List<int> itemIds,
+    bool isVeg = true,
+  }) async {
+    if (enableLiveSync && isApiConnected) {
+      await _api.createCombo(
+        outletId: selectedOutletId,
+        body: {
+          'combo_name': name,
+          'name': name,
+          'combo_price': price,
+          'price': price,
+          'description': description,
+          'is_veg': isVeg ? 1 : 0,
+          'item_ids': itemIds,
+        },
+      );
+      liveCombos = await _api
+          .fetchCombos(outletId: selectedOutletId)
+          .catchError((_) => liveCombos);
+      notifyListeners();
+      return;
+    }
+    await createMenuItemAdmin(
+      name: name,
+      price: price,
+      category: 'Combos',
+      isVeg: isVeg,
+      itemCode: 'CMB${DateTime.now().millisecondsSinceEpoch % 10000}',
+      description: description,
+    );
+  }
+
+  // Audit Logs State (SS 4)
+  final List<AuditActionRecord> auditActionLogs = <AuditActionRecord>[
+    AuditActionRecord(
+      id: 'aud_1',
+      userName: 'Meet Monani',
+      userId: '238',
+      action: 'attendance.mark',
+      resource: 'attendance #238',
+      status: 'Success',
+      value: '-',
+      timestamp: DateTime.now().subtract(const Duration(hours: 2)),
+    ),
+    AuditActionRecord(
+      id: 'aud_2',
+      userName: 'Meet Monani',
+      userId: '238',
+      action: 'staff.update',
+      resource: 'staff #238',
+      status: 'Success',
+      value: '-',
+      timestamp: DateTime.now().subtract(const Duration(hours: 4)),
+    ),
+  ];
+  final List<String> systemErrorLogs = <String>[];
+
+  void recordAuditAction({
+    required String action,
+    required String resource,
+    String status = 'Success',
+    String value = '-',
+  }) {
+    auditActionLogs.insert(
+      0,
+      AuditActionRecord(
+        id: 'aud_${DateTime.now().millisecondsSinceEpoch}',
+        userName: currentUserName,
+        userId: '238',
+        action: action,
+        resource: resource,
+        status: status,
+        value: value,
+        timestamp: DateTime.now(),
+      ),
+    );
+  }
+
+  // Extended Admin Settings (SS 6)
+  String restaurantEmail = '+918128010202@liverestro.local';
+  String openingTime = '09:00';
+  String closingTime = '23:00';
+  bool gstInclusivePricing = false;
+  bool serviceChargeEnabled = false;
+  double serviceChargePercent = 5.0;
+  String timezone = 'Asia/Kolkata (IST)';
+  String restaurantLatitude = '';
+  String restaurantLongitude = '';
+  double geofenceRadiusMeters = 1000;
+  bool restrictStaffOnSite = false;
+  bool notifyEmailOrders = true;
+  bool notifyLowInventory = true;
+  bool notifyDailySales = true;
+  final List<String> backupRecords = <String>[];
+
+  void createBackupSnapshot() {
+    final now = DateTime.now();
+    final label =
+        'Backup ${now.day.toString().padLeft(2, '0')}-${now.month.toString().padLeft(2, '0')}-${now.year} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')} (${_orders.length} orders)';
+    backupRecords.insert(0, label);
+    recordAuditAction(
+      action: 'backup.create',
+      resource: 'database',
+      status: 'Success',
+      value: '${_orders.length} orders',
+    );
+    notifyListeners();
+  }
+
+  void notifyAdminSettingsChanged() {
+    notifyListeners();
+  }
 
   String customRestaurantName = '';
   String restaurantAddress = '';
@@ -273,11 +1060,16 @@ class AppState extends ChangeNotifier {
   String restaurantFooter = 'Thank You! Visit Again!';
   String paymentQrBase64 = '';
   String paymentQrEscPosBase64 = '';
+  String merchantUpiId = '';
 
-  String get activeRestaurantName =>
-      customRestaurantName.trim().isNotEmpty
-          ? customRestaurantName.trim()
-          : (_liveDashboard?.restaurantName ?? 'LiveRestro');
+  String get activeRestaurantName {
+    final profName = (_outletProfiles[selectedOutletId]?['name'] ?? '').toString().trim();
+    if (profName.isNotEmpty) return profName;
+    if (customRestaurantName.trim().isNotEmpty) {
+      return customRestaurantName.trim();
+    }
+    return _liveDashboard?.restaurantName ?? 'LiveRestro';
+  }
 
   bool get hasDashboardSubFilters =>
       dashboardPreset == 'Custom' ||
@@ -285,21 +1077,110 @@ class AppState extends ChangeNotifier {
       dashboardOrderType != null ||
       dashboardPaymentMethod != null;
 
+  int _parseHhMmMinutes(String hhmm, int fallback) {
+    final parts = hhmm.split(':');
+    if (parts.length != 2) return fallback;
+    final h = int.tryParse(parts[0].trim());
+    final m = int.tryParse(parts[1].trim());
+    if (h == null || m == null) return fallback;
+    return h.clamp(0, 23) * 60 + m.clamp(0, 59);
+  }
+
+  static const String defaultOpeningTime = '09:00';
+  static const String defaultClosingTime = '23:00';
+
+  int get openingMinutes => _parseHhMmMinutes(openingTime, 9 * 60);
+  int get closingMinutes => _parseHhMmMinutes(closingTime, 23 * 60);
+
+  /// True when closing time is on the next calendar day (e.g., 09:00 to 04:00).
+  bool get isOvernightOperatingHours => closingMinutes <= openingMinutes;
+
+  bool get isDefaultOperatingHours =>
+      openingTime == defaultOpeningTime && closingTime == defaultClosingTime;
+
+  /// Total duration in minutes for 1 full operating day cycle.
+  int get operatingDayDurationMinutes => isOvernightOperatingHours
+      ? (24 * 60 - openingMinutes) + closingMinutes
+      : (closingMinutes - openingMinutes);
+
+  String get operatingDayDurationLabel {
+    final total = operatingDayDurationMinutes;
+    final h = total ~/ 60;
+    final m = total % 60;
+    return m == 0 ? '${h}h' : '${h}h ${m}m';
+  }
+
+  /// Maps any timestamp to its logical business day (1 full day = opening -> closing).
+  DateTime businessDateFor(DateTime dt) {
+    final cal = DateTime(dt.year, dt.month, dt.day);
+    if (!isOvernightOperatingHours) return cal;
+    final mins = dt.hour * 60 + dt.minute;
+    if (mins < closingMinutes ||
+        (mins == closingMinutes && dt.second == 0)) {
+      return cal.subtract(const Duration(days: 1));
+    }
+    return cal;
+  }
+
+  DateTime get currentBusinessDayStart {
+    final bizToday = businessDateFor(DateTime.now());
+    final openM = openingMinutes;
+    return DateTime(
+        bizToday.year, bizToday.month, bizToday.day, openM ~/ 60, openM % 60);
+  }
+
+  DateTime get currentBusinessDayEnd {
+    final bizToday = businessDateFor(DateTime.now());
+    final closeM = closingMinutes;
+    final base = DateTime(bizToday.year, bizToday.month, bizToday.day,
+        closeM ~/ 60, closeM % 60, 59);
+    return isOvernightOperatingHours ? base.add(const Duration(days: 1)) : base;
+  }
+
+  /// True once the current operating-hours cycle has completed (counts as 1 full day).
+  bool get isCurrentBusinessDayCompleted =>
+      DateTime.now().isAfter(currentBusinessDayEnd);
+
+  void setOperatingHours({String? open, String? close, bool syncServer = true}) {
+    if (open != null && open.trim().isNotEmpty) {
+      openingTime = open.trim();
+      unawaited(PrefsStorage.setString('opening_time', openingTime));
+    }
+    if (close != null && close.trim().isNotEmpty) {
+      closingTime = close.trim();
+      unawaited(PrefsStorage.setString('closing_time', closingTime));
+    }
+    if (syncServer && enableLiveSync) {
+      unawaited(_api
+          .updateOperatingHours(
+            outletId: selectedOutletId,
+            openingTime: openingTime,
+            closingTime: closingTime,
+          )
+          .catchError((_) {}));
+    }
+    notifyListeners();
+  }
+
+  void resetOperatingHoursToDefault() {
+    setOperatingHours(open: defaultOpeningTime, close: defaultClosingTime);
+  }
+
   (DateTime, DateTime) get effectiveDashboardRange {
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
-    final todayEnd = DateTime(now.year, now.month, now.day, 23, 59, 59);
+    final bizToday = businessDateFor(DateTime.now());
+    final todayStart = currentBusinessDayStart;
+    final todayEnd = currentBusinessDayEnd;
     switch (dashboardPreset) {
       case 'This Week':
         final weekStart = todayStart.subtract(const Duration(days: 6));
         return (weekStart, todayEnd);
       case 'This Month':
-        return (DateTime(now.year, now.month, 1), todayEnd);
+        return (DateTime(bizToday.year, bizToday.month, 1), todayEnd);
       case 'Last 30 Days':
         return (todayStart.subtract(const Duration(days: 29)), todayEnd);
       case 'Custom':
-        final f = dashboardFromDate ?? todayStart;
-        final t = dashboardToDate ?? todayStart;
+        final f = dashboardFromDate ?? bizToday;
+        final t = dashboardToDate ?? bizToday;
         final fromDt = DateTime(
           f.year,
           f.month,
@@ -329,20 +1210,19 @@ class AppState extends ChangeNotifier {
       final (fromDt, toDt) = effectiveDashboardRange;
       return !dt.isBefore(fromDt) && !dt.isAfter(toDt);
     }
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final d = DateTime(dt.year, dt.month, dt.day);
+    final bizToday = businessDateFor(DateTime.now());
+    final bizOrder = businessDateFor(dt);
     switch (selectedDateFilter) {
       case 'Yesterday':
-        return d == today.subtract(const Duration(days: 1));
+        return bizOrder == bizToday.subtract(const Duration(days: 1));
       case 'Last 7 Days':
-        return !d.isBefore(today.subtract(const Duration(days: 6)));
+        return !bizOrder.isBefore(bizToday.subtract(const Duration(days: 6)));
       case 'This Month':
-        return d.year == today.year && d.month == today.month;
+        return bizOrder.year == bizToday.year && bizOrder.month == bizToday.month;
       case 'All Time':
         return true;
       default:
-        return d == today;
+        return bizOrder == bizToday;
     }
   }
 
@@ -425,30 +1305,95 @@ class AppState extends ChangeNotifier {
           '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
       String fmtHm(int mins) =>
           '${(mins ~/ 60).toString().padLeft(2, '0')}:${(mins % 60).toString().padLeft(2, '0')}';
+      var okCount = 0;
+      String? firstErr;
+      void noteErr(Object e) {
+        firstErr ??= e.toString().replaceFirst('Exception: ', '');
+      }
+
       final results = await Future.wait([
-        _api.fetchDashboard(
-          outletId: selectedOutletId,
-          filter: selectedDateFilter,
-          startDate: fmtIsoDate(rangeFrom),
-          endDate: fmtIsoDate(rangeTo),
-          fromTime:
-              dashboardPreset == 'Custom' ? fmtHm(dashboardFromMinutes) : null,
-          toTime:
-              dashboardPreset == 'Custom' ? fmtHm(dashboardToMinutes) : null,
-          orderType: dashboardOrderType?.name,
-          paymentMethod: dashboardPaymentMethod?.name,
-        ),
-        _api.fetchOrders(outletId: selectedOutletId),
-        _api.fetchMenu(outletId: selectedOutletId),
-        _api.fetchTables(outletId: selectedOutletId),
-        _api.fetchQrOrders(outletId: selectedOutletId),
-        _api.fetchOutlets(),
+        _api
+            .fetchDashboard(
+              outletId: selectedOutletId,
+              filter: selectedDateFilter,
+              startDate: fmtIsoDate(rangeFrom),
+              endDate: fmtIsoDate(rangeTo),
+              fromTime: dashboardPreset == 'Custom'
+                  ? fmtHm(dashboardFromMinutes)
+                  : null,
+              toTime: dashboardPreset == 'Custom'
+                  ? fmtHm(dashboardToMinutes)
+                  : null,
+              orderType: dashboardOrderType?.name,
+              paymentMethod: dashboardPaymentMethod?.name,
+            )
+            .then<DashboardSnapshot?>((d) {
+              okCount++;
+              return d;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _liveDashboard;
+            }),
+        _api
+            .fetchOrders(outletId: selectedOutletId)
+            .then<List<OrderRecord>>((l) {
+              okCount++;
+              return l;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _orders;
+            }),
+        _api
+            .fetchMenu(outletId: selectedOutletId)
+            .then<List<MenuItemOption>>((l) {
+              okCount++;
+              return l;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _menuItems;
+            }),
+        _api
+            .fetchTables(outletId: selectedOutletId)
+            .then<List<TableOption>>((l) {
+              okCount++;
+              return l;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _tables;
+            }),
+        _api
+            .fetchQrOrders(outletId: selectedOutletId)
+            .then<List<QrOrder>>((l) {
+              okCount++;
+              return l;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _pendingQrOrders;
+            }),
+        _api
+            .fetchOutlets()
+            .then<List<OutletOption>>((l) {
+              okCount++;
+              return l;
+            })
+            .catchError((Object e) {
+              noteErr(e);
+              return _outlets;
+            }),
         _api
             .fetchHeldOrders(outletId: selectedOutletId)
             .catchError((_) => _heldCartOrders),
         _api
             .fetchBogoOffers(outletId: selectedOutletId)
             .catchError((_) => _bogoOffers),
+        _api
+            .fetchKitchenKotIds(outletId: selectedOutletId)
+            .catchError((_) => _liveKotIdByOrderId),
       ]);
       if (_disposed) return;
       if (_stateEpoch != startEpoch) {
@@ -457,9 +1402,23 @@ class AppState extends ChangeNotifier {
         return;
       }
 
-      final dash = results[0] as DashboardSnapshot;
-      _liveDashboard = dash;
-      isOnline = dash.isOnline;
+      if (okCount == 0 && firstErr != null) {
+        throw Exception(firstErr);
+      }
+
+      final dash = results[0] as DashboardSnapshot?;
+      if (dash != null) {
+        _liveDashboard = dash;
+        isOnline = dash.isOnline;
+        if (dash.openingTime.trim().isNotEmpty) {
+          openingTime = dash.openingTime.trim();
+          unawaited(PrefsStorage.setString('opening_time', openingTime));
+        }
+        if (dash.closingTime.trim().isNotEmpty) {
+          closingTime = dash.closingTime.trim();
+          unawaited(PrefsStorage.setString('closing_time', closingTime));
+        }
+      }
       final fetchedOrders = results[1] as List<OrderRecord>;
       if (!_seededKnownOrders) {
         for (final o in _orders) {
@@ -480,10 +1439,73 @@ class AppState extends ChangeNotifier {
           }
         }
       }
-      _orders = fetchedOrders;
+      final rawTables = results[3] as List<TableOption>;
+      final tableById = <int, TableOption>{
+        for (final t in rawTables)
+          if (t.id > 0) t.id: t,
+      };
+      // Backfill missing tableName from tableId when live pos.liverestro.com
+      // returns `table_name: null` on GET /api/v1/orders.
+      _orders = fetchedOrders.map((o) {
+        if (o.tableId != null &&
+            tableById.containsKey(o.tableId) &&
+            (o.tableName.isEmpty ||
+                o.tableName == 'Counter' ||
+                o.tableName == 'Table')) {
+          return o.copyWith(tableName: tableById[o.tableId]!.name);
+        }
+        return o;
+      }).toList();
       final fetchedMenu = results[2] as List<MenuItemOption>;
-      _menuItems = fetchedMenu.isNotEmpty ? fetchedMenu : _fallbackMenu;
-      _tables = results[3] as List<TableOption>;
+      _menuItems = enableLiveSync
+          ? fetchedMenu
+          : (fetchedMenu.isNotEmpty ? fetchedMenu : _fallbackMenu);
+      // Overlay live active unsettled dine-in orders onto tables so orders/KOTs
+      // placed from the app OR pos.liverestro.com reflect immediately in Table Select view.
+      String normTbl(String s) =>
+          s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+      final nowDt = DateTime.now();
+      _tables = rawTables.map((t) {
+        final tFull = normTbl(t.name);
+        final tShort = normTbl(t.shortName);
+        final tCombo = normTbl('${t.zone} ${t.shortName}');
+        OrderRecord? match;
+        for (final o in _orders) {
+          if (o.bucket == BillBucket.settled ||
+              o.isCancelled ||
+              o.orderType != OrderType.dineIn) {
+            continue;
+          }
+          if (o.tableId != null && o.tableId == t.id) {
+            match = o;
+            break;
+          }
+          final ok = normTbl(o.tableName);
+          if (ok.isEmpty) continue;
+          if (ok == tFull || ok == tShort || ok == tCombo) {
+            match = o;
+            break;
+          }
+        }
+        if (match == null) return t;
+        final elapsed = nowDt.difference(match.createdAt).inMinutes.clamp(0, 1440);
+        return TableOption(
+          id: t.id,
+          name: t.name,
+          shortName: t.shortName,
+          zone: t.zone,
+          capacity: t.capacity,
+          status: match.bucket == BillBucket.hold
+              ? 'bill_requested'
+              : 'running_kot',
+          runningBill: match.total > 0 ? match.total : t.runningBill,
+          activeOrderId: match.id,
+          elapsedMinutes: elapsed,
+        );
+      }).toList();
+      if (_api.baseUrl.toLowerCase().contains('liverestro.com')) {
+        _resetPollTimer(seconds: 5);
+      }
       _pendingQrOrders = results[4] as List<QrOrder>;
       _outlets = results[5] as List<OutletOption>;
       _heldCartOrders = results[6] as List<HeldCartOrder>;
@@ -491,6 +1513,9 @@ class AppState extends ChangeNotifier {
       if (fetchedBogo.isNotEmpty || _bogoOffers.isEmpty) {
         _bogoOffers = fetchedBogo;
         unawaited(_saveBogoOffers());
+      }
+      if (results.length > 8 && results[8] is Map<int, int>) {
+        _liveKotIdByOrderId = results[8] as Map<int, int>;
       }
 
       isApiConnected = true;
@@ -734,12 +1759,36 @@ class AppState extends ChangeNotifier {
         PrefsStorage.getString('restaurant_tagline'),
         PrefsStorage.getString('payment_qr_base64'),
         PrefsStorage.getString('payment_qr_escpos'),
+        PrefsStorage.getString('rbac_roles_json'),
+        PrefsStorage.getString('rbac_users_json'),
+        PrefsStorage.getString('opening_time'),
+        PrefsStorage.getString('closing_time'),
+        PrefsStorage.getString('merchant_upi_id'),
+        PrefsStorage.getString('remembered_phone'),
+        PrefsStorage.getString('outlet_profiles_json'),
+        PrefsStorage.getString('user_photos_json'),
+        PrefsStorage.getString('table_qr_tokens_json'),
       ]);
       if (_disposed) return;
 
       final savedUrl = prefs[0];
-      if (savedUrl != null && savedUrl.trim().isNotEmpty) {
+      final migratedLive = await PrefsStorage.getString('live_server_migrated_v1');
+      final authResetV2 = await PrefsStorage.getString('live_auth_reset_v2');
+      if (migratedLive != 'true' || authResetV2 != 'true') {
+        _api.baseUrl = 'https://pos.liverestro.com';
+        _api.authToken = '';
+        _api.refreshToken = '';
+        rememberedPhone = '';
+        unawaited(PrefsStorage.setString('api_base_url', _api.baseUrl));
+        unawaited(PrefsStorage.setString('auth_token', ''));
+        unawaited(PrefsStorage.setString('refresh_token', ''));
+        unawaited(PrefsStorage.setString('remembered_phone', ''));
+        unawaited(PrefsStorage.setString('live_server_migrated_v1', 'true'));
+        unawaited(PrefsStorage.setString('live_auth_reset_v2', 'true'));
+      } else if (savedUrl != null && savedUrl.trim().isNotEmpty) {
         _api.baseUrl = ServerDiscovery.normalizeBaseUrl(savedUrl);
+      } else {
+        _api.baseUrl = 'https://pos.liverestro.com';
       }
       final savedToken = prefs[1];
       final savedRefresh = prefs[2];
@@ -790,6 +1839,178 @@ class AppState extends ChangeNotifier {
       if (prefs[30] != null) restaurantTagline = prefs[30]!;
       if (prefs[31] != null) paymentQrBase64 = prefs[31]!;
       if (prefs[32] != null) paymentQrEscPosBase64 = prefs[32]!;
+      if (prefs[33] != null && prefs[33]!.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(prefs[33]!) as List<dynamic>;
+          final parsed = decoded
+              .whereType<Map<String, dynamic>>()
+              .map(PosRole.fromJson)
+              .where((r) =>
+                  r.id.isNotEmpty &&
+                  r.id != 'role_manager' &&
+                  r.id != 'role_cashier' &&
+                  r.id != 'role_captain' &&
+                  r.id != 'role_kitchen')
+              .toList();
+          if (parsed.isNotEmpty) {
+            _roles
+              ..clear()
+              ..addAll(parsed);
+            if (!_roles.any((r) => r.id == 'role_user')) {
+              _roles.add(PosRole.defaultRoles().last);
+            }
+          }
+        } catch (_) {}
+      }
+      if (prefs[34] != null && prefs[34]!.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(prefs[34]!) as List<dynamic>;
+          final parsed = decoded
+              .whereType<Map<String, dynamic>>()
+              .map(PosStaffUser.fromJson)
+              .where((u) =>
+                  u.id.isNotEmpty &&
+                  u.id != 'user_manager' &&
+                  u.id != 'user_cashier' &&
+                  u.id != 'user_captain' &&
+                  u.id != 'user_kitchen')
+              .toList();
+          if (parsed.isNotEmpty) {
+            _staffUsers
+              ..clear()
+              ..addAll(parsed);
+            for (final def in PosStaffUser.defaultUsers()) {
+              if (!_staffUsers.any((u) => u.id == def.id)) {
+                _staffUsers.add(def);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      if (prefs[35] != null && prefs[35]!.trim().isNotEmpty) {
+        openingTime = prefs[35]!.trim();
+      }
+      if (prefs[36] != null && prefs[36]!.trim().isNotEmpty) {
+        closingTime = prefs[36]!.trim();
+      }
+      if (prefs[37] != null) {
+        merchantUpiId = prefs[37]!.trim();
+      }
+      if (prefs[38] != null && prefs[38]!.trim().isNotEmpty) {
+        rememberedPhone = prefs[38]!.trim();
+      }
+      if (prefs[39] != null && prefs[39]!.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(prefs[39]!) as Map<String, dynamic>;
+          decoded.forEach((k, v) {
+            final oid = int.tryParse(k);
+            if (oid != null && v is Map) {
+              _outletProfiles[oid] = Map<String, dynamic>.from(v);
+            }
+          });
+        } catch (_) {}
+      }
+      if (prefs[40] != null && prefs[40]!.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(prefs[40]!) as Map<String, dynamic>;
+          decoded.forEach((k, v) {
+            if (v != null && v.toString().isNotEmpty) {
+              _userPhotosByPhone[k] = v.toString();
+            }
+          });
+        } catch (_) {}
+      }
+      if (prefs[41] != null && prefs[41]!.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(prefs[41]!) as Map<String, dynamic>;
+          decoded.forEach((k, v) {
+            if (v != null && v.toString().isNotEmpty) {
+              _tableQrTokensByOutlet[k] = v.toString();
+            }
+          });
+        } catch (_) {}
+      }
+      // Untangle legacy multi-outlet users that were all saved under outletId 79.
+      var nextAutoOutlet = _staffUsers.fold<int>(
+        79,
+        (mx, u) => u.outletId > mx ? u.outletId : mx,
+      );
+      _outletProfiles.keys.forEach((oid) {
+        if (oid > nextAutoOutlet) nextAutoOutlet = oid;
+      });
+      var fixedUsers = false;
+      for (var i = 0; i < _staffUsers.length; i++) {
+        final u = _staffUsers[i];
+        if (u.id != 'user_admin' &&
+            u.id != 'user_staff' &&
+            u.roleId == 'role_admin' &&
+            u.outletId == 79 &&
+            u.businessName.trim().isNotEmpty &&
+            u.businessName.trim().toLowerCase() != 'liverestro' &&
+            u.businessName.trim().toLowerCase() != 'meet ki coffee') {
+          nextAutoOutlet += 1;
+          _staffUsers[i] = u.copyWith(outletId: nextAutoOutlet);
+          _outletProfiles.putIfAbsent(
+            nextAutoOutlet,
+            () => {
+              'name': u.businessName.trim(),
+              'phone': u.phone,
+            },
+          );
+          fixedUsers = true;
+        }
+      }
+      if (fixedUsers) {
+        unawaited(PrefsStorage.setString(
+            'rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+        _saveOutletProfiles();
+      }
+      // Seed outlet 79 profile from legacy keys only if not already stored.
+      if (!_outletProfiles.containsKey(79) &&
+          (customRestaurantName.isNotEmpty ||
+              restaurantAddress.isNotEmpty ||
+              restaurantPhone.isNotEmpty ||
+              paymentQrBase64.isNotEmpty)) {
+        final adminMatchesLegacy =
+            _staffUsers.any((u) => u.id == 'user_admin');
+        if (adminMatchesLegacy) {
+          final othersWithSameName = _staffUsers.any(
+            (u) =>
+                u.id != 'user_admin' &&
+                u.outletId != 79 &&
+                u.businessName.trim().toLowerCase() ==
+                    customRestaurantName.trim().toLowerCase(),
+          );
+          _outletProfiles[79] = {
+            'name': othersWithSameName ? 'Meet Ki Coffee' : customRestaurantName,
+            'address': restaurantAddress,
+            'phone': restaurantPhone,
+            'gstin': restaurantGstin,
+            'fssai': restaurantFssai,
+            'tagline': restaurantTagline,
+            'footer': restaurantFooter,
+            'qrBase64': paymentQrBase64,
+            'qrEscPosBase64': paymentQrEscPosBase64,
+            'upiId': merchantUpiId,
+          };
+          _saveOutletProfiles();
+        }
+      }
+      if (rememberedPhone.isNotEmpty) {
+        final remUser = findUserByPhone(rememberedPhone);
+        if (remUser != null) {
+          selectedOutletId = remUser.outletId;
+          _applyOutletProfile(
+            remUser.outletId,
+            fallbackName: remUser.businessName,
+            fallbackPhone: remUser.phone,
+          );
+          currentUserPhotoBase64 = userPhotoForPhone(rememberedPhone);
+        }
+      } else {
+        _applyOutletProfile(selectedOutletId);
+      }
+      _syncActiveOutletQrMap();
       if (prefs[8] != null) {
         printerDriverMode = PrinterDriverMode.values.firstWhere(
           (m) => m.name == prefs[8],
@@ -851,7 +2072,9 @@ class AppState extends ChangeNotifier {
     await syncFromApi();
     if (_disposed) return;
 
-    if (!isApiConnected && _enableAutoDiscovery) {
+    if (!isApiConnected &&
+        _enableAutoDiscovery &&
+        !_api.baseUrl.toLowerCase().contains('liverestro.com')) {
       await discoverServer(save: true);
       if (_disposed) return;
     }
@@ -943,6 +2166,8 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  int get pendingKitchenAnnouncementCount => _pendingKitchenAnnouncements.length;
+
   bool get hasActiveKitchenNewOrders => _orders.any(
         (o) =>
             !o.isCancelled &&
@@ -953,13 +2178,12 @@ class AppState extends ChangeNotifier {
   void _enqueueOrSpeakKitchenAlert(String message) {
     if (!soundEnabled || !hasActiveKitchenNewOrders) return;
     if (isKitchenSectionActive) {
-      _pendingKitchenAnnouncements.clear();
       unawaited(VoiceAnnouncer.speak(message));
-    } else {
-      if (_pendingKitchenAnnouncements.length > 5) {
-        _pendingKitchenAnnouncements.removeAt(0);
-      }
-      _pendingKitchenAnnouncements.add(message);
+      return;
+    }
+    _pendingKitchenAnnouncements.add(message);
+    if (_pendingKitchenAnnouncements.length > 10) {
+      _pendingKitchenAnnouncements.removeAt(0);
     }
   }
 
@@ -975,9 +2199,14 @@ class AppState extends ChangeNotifier {
       return;
     }
     if (soundEnabled && _pendingKitchenAnnouncements.isNotEmpty) {
-      final latest = _pendingKitchenAnnouncements.last;
+      final toSpeak = _pendingKitchenAnnouncements.length > 3
+          ? _pendingKitchenAnnouncements
+              .sublist(_pendingKitchenAnnouncements.length - 3)
+          : List<String>.from(_pendingKitchenAnnouncements);
       _pendingKitchenAnnouncements.clear();
-      unawaited(VoiceAnnouncer.speak(latest));
+      for (final msg in toSpeak) {
+        unawaited(VoiceAnnouncer.speak(msg));
+      }
     }
   }
 
@@ -1014,6 +2243,7 @@ class AppState extends ChangeNotifier {
     String? footer,
     String? qrBase64,
     String? qrEscPosBase64,
+    String? upiId,
   }) {
     if (name != null) {
       customRestaurantName = name.trim();
@@ -1056,6 +2286,22 @@ class AppState extends ChangeNotifier {
       unawaited(
           PrefsStorage.setString('payment_qr_escpos', paymentQrEscPosBase64));
     }
+    if (upiId != null) {
+      merchantUpiId = upiId.trim();
+      unawaited(PrefsStorage.setString('merchant_upi_id', merchantUpiId));
+    }
+    _saveCurrentOutletProfileToMap();
+    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
+      unawaited(_api
+          .updateCompanyDetails(selectedOutletId, {
+            if (name != null) 'RestroName': customRestaurantName,
+            if (address != null) 'RestroAddress': restaurantAddress,
+            if (phone != null) 'RestroPhone': restaurantPhone,
+            if (gstin != null) 'gstin': restaurantGstin,
+            if (fssai != null) 'fssai_number': restaurantFssai,
+          })
+          .catchError((_) => <String, dynamic>{}));
+    }
     notifyListeners();
   }
 
@@ -1072,6 +2318,15 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('cgst_rate', cgstRate.toString()));
     unawaited(PrefsStorage.setString('sgst_rate', sgstRate.toString()));
     unawaited(PrefsStorage.setString('tax_rate', clamped.toString()));
+    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
+      unawaited(_api
+          .updateTaxSettings(
+            restaurantId: selectedOutletId,
+            cgstPercent: cgstRate * 100.0,
+            sgstPercent: sgstRate * 100.0,
+          )
+          .catchError((_) {}));
+    }
     notifyListeners();
   }
 
@@ -1088,6 +2343,15 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('cgst_rate', cgstRate.toString()));
     unawaited(PrefsStorage.setString('sgst_rate', sgstRate.toString()));
     unawaited(PrefsStorage.setString('tax_rate', taxRate.toString()));
+    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
+      unawaited(_api
+          .updateTaxSettings(
+            restaurantId: selectedOutletId,
+            cgstPercent: cgstRate * 100.0,
+            sgstPercent: sgstRate * 100.0,
+          )
+          .catchError((_) {}));
+    }
     notifyListeners();
   }
 
@@ -1188,6 +2452,7 @@ class AppState extends ChangeNotifier {
           'tax': order.tax,
           'total': order.total,
           'payment_method': order.paymentMethod.label,
+          'merchant_upi_id': merchantUpiId,
           'auto_cut': printerAutoCut,
         },
         items: items,
@@ -1288,6 +2553,9 @@ class AppState extends ChangeNotifier {
 
   void logout() {
     isAuthenticated = false;
+    initialAdminDashboard = false;
+    rememberedPhone = '';
+    unawaited(PrefsStorage.setString('remembered_phone', ''));
     isKitchenSectionActive = false;
     _pendingKitchenAnnouncements.clear();
     unawaited(VoiceAnnouncer.stop());
@@ -1313,11 +2581,17 @@ class AppState extends ChangeNotifier {
         final res = await _api.login(identifier: cleanId, pin: cleanPin);
         final user = (res['user'] as Map<String, dynamic>?) ?? const {};
         currentUserName = (user['name'] ?? cleanId).toString();
-        currentUserRole = (user['role'] ?? 'Owner').toString();
+        currentUserRole = (user['role'] ?? 'User').toString();
+        currentUserRoleId =
+            (currentUserRole.toLowerCase().contains('admin') ||
+                    currentUserRole.toLowerCase() == 'owner')
+                ? 'role_admin'
+                : 'role_user';
         final outletId = (user['outlet_id'] as num?)?.toInt();
         if (outletId != null && outletId > 0) {
           selectedOutletId = outletId;
         }
+        initialAdminDashboard = isAdminUser;
         isAuthenticated = true;
         _lastSeenRevision = 0;
         _seededKnownOrders = false;
@@ -1326,55 +2600,364 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         await _api.syncServerManifest();
         await syncFromApi();
+        unawaited(syncPriority2LiveModules());
         startLiveStream();
         return null;
       } catch (e) {
         final msg = e.toString().replaceFirst('Exception: ', '');
-        final low = msg.toLowerCase();
-        // Only fall back offline if server itself is unreachable
-        final isAuthReject = low.contains('invalid') ||
-            low.contains('incorrect') ||
-            low.contains('unauthorized') ||
-            low.contains('http 401') ||
-            low.contains('http 403');
-        if (!isAuthReject) {
-          if (cleanPin == '1234' || cleanPin == '1111') {
-            currentUserName = cleanId;
-            currentUserRole = 'Offline Staff';
-            isAuthenticated = true;
-            notifyListeners();
-            return null;
-          }
-        }
         return msg;
       }
     }
 
-    // Offline / unit-test mode
-    if (cleanPin == '1234' || cleanPin == '1111') {
-      currentUserName = cleanId;
-      currentUserRole = 'Owner';
+    // Offline / unit-test mode: verify strictly against configured accounts.
+    final matched = findUserByPhone(cleanId);
+    if (matched != null && matched.pin.trim() == cleanPin) {
+      final role = _roles.firstWhere(
+        (r) => r.id == matched.roleId,
+        orElse: () => _roles.first,
+      );
+      currentUserName = matched.name;
+      currentUserPhone = matched.phone;
+      currentUserRoleId = role.id;
+      currentUserRole = role.name;
+      initialAdminDashboard = isAdminUser;
       isAuthenticated = true;
       notifyListeners();
       return null;
     }
-    return 'Incorrect PIN';
+    return 'Incorrect phone number or PIN';
   }
 
-  void demoLogin({
-    String name = 'bhavya dubal',
-    String role = 'Owner',
-    int outletId = 79,
-  }) {
-    currentUserName = name;
-    currentUserRole = role;
-    selectedOutletId = outletId;
+  PosStaffUser? findUserByPhone(String phone) {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length != 10) return null;
+    for (final u in _staffUsers) {
+      if (u.isActive && !u.isRemoved && u.phone == digits) return u;
+    }
+    return null;
+  }
+
+  Future<PosStaffUser?> identifyUserRemoteOrLocal(String phone) async {
+    final local = findUserByPhone(phone);
+    if (local != null) return local;
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length != 10 || !enableLiveSync) return null;
+    try {
+      final res = await _api.identifyPhone(digits);
+      if (res['ok'] == true && res['user'] is Map) {
+        final u = Map<String, dynamic>.from(res['user'] as Map);
+        final roleName = (u['role'] ?? 'User').toString().toLowerCase();
+        final isAdmin = roleName.contains('admin') || roleName == 'owner';
+        final role = _roles.firstWhere(
+          (r) =>
+              r.name.toLowerCase() == roleName ||
+              r.id == (isAdmin ? 'role_admin' : 'role_user'),
+          orElse: () => _roles.last,
+        );
+        return PosStaffUser(
+          id: 'srv_${u['id'] ?? digits}',
+          name: (u['name'] ?? digits).toString(),
+          phone: digits,
+          roleId: role.id,
+          pin: '',
+          outletId: (u['outlet_id'] as num?)?.toInt() ?? 79,
+          businessName: (u['business_name'] ?? '').toString(),
+          photoBase64: userPhotoForPhone(digits),
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String?> loginWithPhoneAndPin({
+    required String phone,
+    required String pin,
+  }) async {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
+    final cleanPin = pin.trim();
+    if (cleanPin.length != 4) return 'Enter your 4-digit security PIN';
+    final user = await identifyUserRemoteOrLocal(digits);
+    if (user == null) return 'No active account found for $digits';
+
+    if (user.id.startsWith('srv_') ||
+        (enableLiveSync &&
+            _api.baseUrl.toLowerCase().contains('liverestro.com'))) {
+      try {
+        final res = await _api.login(identifier: digits, pin: cleanPin);
+        final uObj = (res['user'] as Map<String, dynamic>?) ?? const {};
+        currentUserName = (uObj['name'] ?? user.name).toString();
+        currentUserPhone = digits;
+        currentUserPhotoBase64 = userPhotoForPhone(digits);
+        final roleName = (uObj['role'] ?? 'User').toString().toLowerCase();
+        final isAdmin = roleName.contains('admin') || roleName == 'owner';
+        currentUserRoleId = isAdmin ? 'role_admin' : 'role_user';
+        currentUserRole = isAdmin ? 'Admin' : 'User';
+        final oid = (uObj['outlet_id'] as num?)?.toInt() ?? user.outletId;
+        final bizName = (uObj['business_name'] ?? user.businessName).toString();
+        selectedOutletId = oid > 0 ? oid : 79;
+        _resetOutletScopedCache();
+        _applyOutletProfile(
+          selectedOutletId,
+          fallbackName: bizName,
+          fallbackPhone: digits,
+        );
+        _syncActiveOutletQrMap();
+        initialAdminDashboard = isAdminUser;
+        rememberedPhone = digits;
+        unawaited(PrefsStorage.setString('remembered_phone', digits));
+        isAuthenticated = true;
+        notifyListeners();
+        await syncFromApi();
+        unawaited(syncPriority2LiveModules());
+        startLiveStream();
+        return null;
+      } catch (e) {
+        return e.toString().replaceFirst('Exception: ', '');
+      }
+    }
+
+    if (user.pin.trim().isEmpty || cleanPin != user.pin.trim()) {
+      return 'Incorrect PIN';
+    }
+    final role = _roles.firstWhere(
+      (r) => r.id == user.roleId,
+      orElse: () => _roles.last,
+    );
+    currentUserName = user.name;
+    currentUserPhone = user.phone;
+    currentUserEmail = user.email;
+    currentUserPhotoBase64 =
+        user.photoBase64.isNotEmpty ? user.photoBase64 : userPhotoForPhone(digits);
+    currentUserRoleId = role.id;
+    currentUserRole = role.name;
+    selectedOutletId = user.outletId > 0 ? user.outletId : 79;
+    _resetOutletScopedCache();
+    _applyOutletProfile(
+      selectedOutletId,
+      fallbackName: user.businessName,
+      fallbackPhone: user.phone,
+    );
+    _syncActiveOutletQrMap();
+    initialAdminDashboard = isAdminUser;
+    rememberedPhone = digits;
+    unawaited(PrefsStorage.setString('remembered_phone', digits));
     isAuthenticated = true;
     notifyListeners();
     if (enableLiveSync) {
-      syncFromApi();
+      unawaited(syncFromApi());
       startLiveStream();
     }
+    return null;
+  }
+
+  Future<String?> registerNewUser({
+    required String businessName,
+    required String name,
+    required String phone,
+    required String pin,
+  }) async {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
+    if (findUserByPhone(digits) != null) {
+      return 'An account already exists for $digits';
+    }
+    final cleanBiz = businessName.trim();
+    final cleanName = name.trim();
+    final cleanPin = pin.trim();
+
+    int newOutletId = _staffUsers.fold<int>(
+          79,
+          (mx, u) => u.outletId > mx ? u.outletId : mx,
+        ) +
+        1;
+    _outletProfiles.keys.forEach((oid) {
+      if (oid >= newOutletId) newOutletId = oid + 1;
+    });
+    String newUserId = 'user_${DateTime.now().millisecondsSinceEpoch}';
+
+    if (enableLiveSync && isApiConnected) {
+      try {
+        final res = await _api.registerAccount(
+          businessName: cleanBiz,
+          name: cleanName,
+          phone: digits,
+          pin: cleanPin,
+        );
+        final uObj = (res['user'] as Map<String, dynamic>?) ?? const {};
+        final srvOid = (uObj['outlet_id'] as num?)?.toInt();
+        if (srvOid != null && srvOid > 0) newOutletId = srvOid;
+        if (uObj['id'] != null) newUserId = 'srv_${uObj['id']}';
+      } catch (e) {
+        final msg = e.toString().replaceFirst('Exception: ', '');
+        if (msg.toLowerCase().contains('already registered')) {
+          return msg;
+        }
+      }
+    }
+
+    // Preserve the previously active outlet's profile before switching!
+    _saveCurrentOutletProfileToMap();
+
+    final newUser = PosStaffUser(
+      id: newUserId,
+      name: cleanName,
+      phone: digits,
+      roleId: 'role_admin',
+      pin: cleanPin,
+      businessName: cleanBiz,
+      outletId: newOutletId,
+    );
+    _staffUsers.add(newUser);
+    unawaited(
+        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+
+    // Store the new outlet's profile strictly under its OWN outletId (never touching outlet 79!).
+    _outletProfiles[newOutletId] = {
+      'name': cleanBiz,
+      'phone': digits,
+      'address': '',
+      'gstin': '',
+      'fssai': '',
+      'tagline': '',
+      'footer': 'Thank You! Visit Again!',
+      'qrBase64': '',
+      'qrEscPosBase64': '',
+      'upiId': '',
+    };
+    _saveOutletProfiles();
+
+    selectedOutletId = newOutletId;
+    _resetOutletScopedCache();
+    _applyOutletProfile(newOutletId, fallbackName: cleanBiz, fallbackPhone: digits);
+    _syncActiveOutletQrMap();
+
+    currentUserName = newUser.name;
+    currentUserPhone = newUser.phone;
+    currentUserEmail = '';
+    currentUserPhotoBase64 = '';
+    currentUserRoleId = 'role_admin';
+    currentUserRole = 'Admin';
+    initialAdminDashboard = true;
+    rememberedPhone = digits;
+    unawaited(PrefsStorage.setString('remembered_phone', digits));
+    isAuthenticated = true;
+    notifyListeners();
+    if (enableLiveSync) {
+      unawaited(syncFromApi());
+      startLiveStream();
+    }
+    return null;
+  }
+
+  Future<String?> setupStaffWithCode({
+    required String phone,
+    required String setupCode,
+    required String newPin,
+  }) async {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    final idx = _staffUsers.indexWhere((u) => u.isActive && !u.isRemoved && u.phone == digits);
+    if (idx < 0) return 'No staff invite found for $digits';
+    final u = _staffUsers[idx];
+    if (u.setupCode.trim().isEmpty || u.setupCode != setupCode.trim()) {
+      return 'Invalid staff setup code';
+    }
+    _staffUsers[idx] = u.copyWith(pin: newPin.trim());
+    unawaited(
+        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+    notifyListeners();
+    return null;
+  }
+
+  void upsertRole(PosRole role) {
+    final idx = _roles.indexWhere((r) => r.id == role.id);
+    final isNew = idx < 0;
+    if (idx >= 0) {
+      _roles[idx] = role;
+    } else {
+      _roles.add(role);
+    }
+    unawaited(PrefsStorage.setString(
+      'rbac_roles_json',
+      jsonEncode(_roles.map((r) => r.toJson()).toList()),
+    ));
+    if (enableLiveSync) {
+      final permNames = role.permissions.map((p) => p.name).toList();
+      if (isNew) {
+        unawaited(_api
+            .createRole(
+              outletId: selectedOutletId,
+              name: role.name,
+              description: role.description,
+              permissions: permNames,
+            )
+            .catchError((_) => <String, dynamic>{}));
+      } else {
+        unawaited(_api
+            .updateRole(
+              role.id,
+              name: role.name,
+              description: role.description,
+              permissions: permNames,
+            )
+            .catchError((_) => <String, dynamic>{}));
+      }
+    }
+    notifyListeners();
+  }
+
+  void deleteRole(String roleId) {
+    _roles.removeWhere((r) => r.id == roleId && !r.isSystem);
+    unawaited(PrefsStorage.setString(
+      'rbac_roles_json',
+      jsonEncode(_roles.map((r) => r.toJson()).toList()),
+    ));
+    if (enableLiveSync) {
+      unawaited(_api.deleteRoleApi(roleId).catchError((_) {}));
+    }
+    notifyListeners();
+  }
+
+  void upsertStaffUser(PosStaffUser user) {
+    final scoped = user.outletId <= 0 || user.outletId == 79 && selectedOutletId != 79
+        ? user.copyWith(
+            outletId: selectedOutletId,
+            businessName: user.businessName.isEmpty
+                ? activeRestaurantName
+                : user.businessName,
+          )
+        : user;
+    final idx = _staffUsers.indexWhere((u) => u.id == scoped.id);
+    final isNew = idx < 0;
+    if (idx >= 0) {
+      _staffUsers[idx] = scoped;
+    } else {
+      _staffUsers.add(scoped);
+    }
+    unawaited(
+        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+    if (enableLiveSync && isNew) {
+      final roleName = _roles
+          .firstWhere((r) => r.id == scoped.roleId, orElse: () => _roles.first)
+          .name;
+      unawaited(_api
+          .createStaff(
+            outletId: selectedOutletId,
+            name: scoped.name,
+            role: roleName,
+            phone: scoped.phone,
+          )
+          .catchError((_) {}));
+    }
+    notifyListeners();
+  }
+
+  void deleteStaffUser(String userId) {
+    if (userId == 'user_admin') return;
+    _staffUsers.removeWhere((u) => u.id == userId);
+    unawaited(
+        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+    notifyListeners();
   }
 
   void refreshData() {
@@ -1418,6 +3001,12 @@ class AppState extends ChangeNotifier {
     );
     _lastUpdated = DateTime.now();
     _knownOrderIds.add(qr.id);
+    _syncTableLocal(
+      tableName: qr.tableName,
+      status: 'running_kot',
+      runningBill: qr.amount,
+      activeOrderId: qr.id,
+    );
     _enqueueOrSpeakKitchenAlert('New Q R order for ${qr.tableName}');
     notifyListeners();
 
@@ -1926,14 +3515,20 @@ class AppState extends ChangeNotifier {
       if (isApiConnected &&
           !_localToServerId.containsKey(id) &&
           !id.startsWith('LOCAL-')) {
+        // Resolve the real live `kot_id` from GET /api/v1/kitchen/display when available.
+        final matchedOrder = index >= 0 ? _orders[index] : null;
+        final liveKotId = matchedOrder?.orderId != null
+            ? _liveKotIdByOrderId[matchedOrder!.orderId!]
+            : null;
+        final apiTargetId = liveKotId != null ? '$liveKotId' : id;
         _api
-            .updateKitchenStatus(id: id, status: nextStatus)
+            .updateKitchenStatus(id: apiTargetId, status: nextStatus)
             .then((_) => syncFromApi(silent: true))
             .catchError((_) {
           _enqueueMutation(
             _PendingMutation(
               type: _MutationType.kitchenStatus,
-              targetId: id,
+              targetId: apiTargetId,
               kitchenStatus: nextStatus,
             ),
           );
@@ -1966,6 +3561,7 @@ class AppState extends ChangeNotifier {
           capacity: capacity,
         );
         await syncFromApi(silent: true);
+        unawaited(syncTableQrTokens());
         return created;
       } catch (_) {
         // Fallback to local insert + sync queue below
@@ -1994,6 +3590,91 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
     return local;
+  }
+
+  void removeTableById(int tableId) {
+    _tables = _tables.where((t) => t.id != tableId).toList();
+    notifyListeners();
+  }
+
+  void updateTable({
+    required int tableId,
+    required String tableName,
+    required int capacity,
+    String? zone,
+    String? status,
+  }) {
+    final cleanName = tableName.trim();
+    if (cleanName.isEmpty) return;
+    _tables = _tables.map((t) {
+      if (t.id != tableId) return t;
+      final z = (zone != null && zone.trim().isNotEmpty)
+          ? zone.trim()
+          : (t.zone.isEmpty ? 'Main Hall' : t.zone);
+      return TableOption(
+        id: t.id,
+        name: '$z - $cleanName',
+        shortName: cleanName,
+        zone: z,
+        capacity: capacity.clamp(1, 50),
+        status: status ?? t.status,
+        runningBill: t.runningBill,
+        activeOrderId: t.activeOrderId,
+        elapsedMinutes: t.elapsedMinutes,
+      );
+    }).toList();
+    notifyListeners();
+    if (enableLiveSync && isApiConnected && tableId > 0) {
+      unawaited(_api
+          .updateTableApi(
+            tableId: tableId,
+            tableName: cleanName,
+            capacity: capacity.clamp(1, 50),
+            zone: zone?.trim(),
+            status: status,
+          )
+          .then((_) => syncFromApi(silent: true))
+          .catchError((_) {}));
+    }
+  }
+
+  Future<void> splitTableOrder({
+    required int tableId,
+    required List<Map<String, dynamic>> items,
+  }) async {
+    if (enableLiveSync && isApiConnected && tableId > 0) {
+      await _api.splitTable(tableId: tableId, items: items);
+      await syncFromApi(silent: true);
+    }
+  }
+
+  void renameZone(String oldZone, String newZone) {
+    final cleanNew = newZone.trim();
+    if (cleanNew.isEmpty) return;
+    _tables = _tables.map((t) {
+      final z = t.zone.isEmpty ? 'Main Hall' : t.zone;
+      if (z.toLowerCase() == oldZone.toLowerCase()) {
+        return TableOption(
+          id: t.id,
+          name: '$cleanNew - ${t.shortName}',
+          shortName: t.shortName,
+          zone: cleanNew,
+          capacity: t.capacity,
+          status: t.status,
+        );
+      }
+      return t;
+    }).toList();
+    notifyListeners();
+  }
+
+  void deleteZone(String zoneName) {
+    _tables = _tables
+        .where((t) =>
+            (t.zone.isEmpty ? 'Main Hall' : t.zone).toLowerCase() !=
+            zoneName.toLowerCase())
+        .toList();
+    notifyListeners();
   }
 
   Future<void> setGoogleReviewUrl(String url) async {
@@ -2535,7 +4216,7 @@ class AppState extends ChangeNotifier {
           await _api.settleBill(id: created.id, paymentMethod: paymentMethod);
         }
         await syncFromApi(silent: true);
-        return created;
+        return resolveOrderWithToken(created);
       } catch (_) {
         // Fall through to offline insert + sync queue
       }
@@ -2620,7 +4301,7 @@ class AppState extends ChangeNotifier {
       );
     }
 
-    return localOrder;
+    return resolveOrderWithToken(localOrder);
   }
 
   OrderRecord addMockOrder({
@@ -2849,4 +4530,59 @@ class _PendingMutation {
           .toList(),
     );
   }
+}
+
+class ExpenseRecord {
+  const ExpenseRecord({
+    required this.id,
+    required this.category,
+    required this.amount,
+    required this.vendor,
+    required this.dateLabel,
+    required this.notes,
+    this.attachmentName = '',
+    this.status = 'Draft',
+  });
+
+  final String id;
+  final String category;
+  final double amount;
+  final String vendor;
+  final String dateLabel;
+  final String notes;
+  final String attachmentName;
+  final String status;
+
+  ExpenseRecord copyWith({String? status}) => ExpenseRecord(
+        id: id,
+        category: category,
+        amount: amount,
+        vendor: vendor,
+        dateLabel: dateLabel,
+        notes: notes,
+        attachmentName: attachmentName,
+        status: status ?? this.status,
+      );
+}
+
+class AuditActionRecord {
+  const AuditActionRecord({
+    required this.id,
+    required this.userName,
+    required this.userId,
+    required this.action,
+    required this.resource,
+    required this.status,
+    required this.value,
+    required this.timestamp,
+  });
+
+  final String id;
+  final String userName;
+  final String userId;
+  final String action;
+  final String resource;
+  final String status;
+  final String value;
+  final DateTime timestamp;
 }

@@ -102,6 +102,9 @@ def generate_bill_pdf_bytes(
     cgst = round(tax / 2, 2)
     sgst = round(tax - cgst, 2)
     total = float(order.get("total") or max(0.0, subtotal - discount + tax))
+    rounded_total = float(round(total))
+    round_off = round(rounded_total - total, 2)
+    ro_sign = "+" if round_off >= 0 else "-"
 
     draw_text(230, y, "Subtotal:", font="F1", size=9)
     draw_text(336, y, f"Rs.{subtotal:.2f}", font="F1", size=9)
@@ -115,11 +118,14 @@ def generate_bill_pdf_bytes(
     y -= 14
     draw_text(230, y, "SGST:", font="F1", size=9)
     draw_text(336, y, f"Rs.{sgst:.2f}", font="F1", size=9)
+    y -= 14
+    draw_text(230, y, "Round Off:", font="F1", size=9)
+    draw_text(336, y, f"{ro_sign}Rs.{abs(round_off):.2f}", font="F1", size=9)
     y -= 8
     draw_rule(y)
     y -= 16
     draw_text(220, y, "GRAND TOTAL:", font="F2", size=11)
-    draw_text(328, y, f"Rs.{total:.2f}", font="F2", size=11)
+    draw_text(328, y, f"Rs.{rounded_total:.2f}", font="F2", size=11)
     y -= 26
 
     draw_center(y, f"Thank you for dining with {restaurant_name}!", font="F2", size=10)

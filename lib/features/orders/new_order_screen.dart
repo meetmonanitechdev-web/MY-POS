@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/api/live_restro_api.dart';
 import '../../core/data/mock_data.dart';
 import '../../core/printing/receipt_printer.dart';
@@ -95,8 +96,14 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     return false;
   }
 
-  List<TableOption> _effectiveTables(AppState state) =>
-      state.tables.isNotEmpty ? state.tables : AppState.fallbackTables;
+  List<TableOption> _effectiveTables(AppState state) => state.enableLiveSync
+      ? state.tables
+      : (state.tables.isNotEmpty ? state.tables : AppState.fallbackTables);
+
+  String _normTableKey(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
 
   List<OrderLineItem> get _allCartItems => [
         for (final batch in _kotBatches) ...batch.items,
@@ -106,23 +113,35 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   OrderRecord? _resolveActiveOrderForTable(AppState state, TableOption table) {
     if (table.activeOrderId != null) {
       for (final o in state.allOrders) {
-        if (o.id == table.activeOrderId) {
+        if (o.id == table.activeOrderId &&
+            o.bucket != BillBucket.settled &&
+            !o.isCancelled) {
           return o;
         }
       }
-    }
-    if (table.isOccupied) {
-      final candidates = state.allOrders
-          .where((o) =>
-              o.bucket != BillBucket.settled &&
-              !o.isCancelled &&
-              o.orderType == OrderType.dineIn &&
-              o.tableName.toLowerCase() == table.name.toLowerCase())
-          .toList()
-        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      if (candidates.isNotEmpty) {
-        return candidates.first;
+      for (final o in state.allOrders) {
+        if (o.id == table.activeOrderId) return o;
       }
+    }
+    final tFull = _normTableKey(table.name);
+    final tShort = _normTableKey(table.shortName);
+    final tCombined = _normTableKey('${table.zone} ${table.shortName}');
+    final candidates = state.allOrders.where((o) {
+      if (o.bucket == BillBucket.settled ||
+          o.isCancelled ||
+          o.orderType != OrderType.dineIn) {
+        return false;
+      }
+      final oKey = _normTableKey(o.tableName);
+      if (oKey.isEmpty) return false;
+      return oKey == tFull ||
+          oKey == tShort ||
+          oKey == tCombined ||
+          (tShort.isNotEmpty && oKey.endsWith(' $tShort') && table.zone.isNotEmpty && oKey.contains(_normTableKey(table.zone)));
+    }).toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    if (candidates.isNotEmpty) {
+      return candidates.first;
     }
     return null;
   }
@@ -139,6 +158,10 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
   Future<void> _resumeHeldCartOrder(AppState state, HeldCartOrder held) async {
     final tables = _effectiveTables(state);
+    if (tables.isEmpty) {
+      if (mounted) showAppToast(context, 'Add a table first to resume held order');
+      return;
+    }
     final matchedTable = tables.firstWhere(
       (t) =>
           (held.tableId > 0 && t.id == held.tableId) ||
@@ -202,25 +225,31 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   }
 
   Future<void> _printTableBill(AppState state, TableOption table) async {
-    final existing = _resolveActiveOrderForTable(state, table);
+    var existing = _resolveActiveOrderForTable(state, table);
+    if (existing == null && state.enableLiveSync) {
+      await state.syncFromApi(silent: true);
+      if (!mounted) return;
+      existing = _resolveActiveOrderForTable(state, table);
+    }
     if (existing == null) {
       showAppToast(context, 'No active order found on ${table.shortName}');
       return;
     }
+    final resolvedOrder = existing;
     if (table.status != 'bill_requested') {
       await state.updateBillItems(
-        existing.id,
-        existing.items,
-        discountAmount: existing.discount,
-        isComplimentary: existing.isComplimentary,
-        isLoyalty: existing.isLoyalty,
+        resolvedOrder.id,
+        resolvedOrder.items,
+        discountAmount: resolvedOrder.discount,
+        isComplimentary: resolvedOrder.isComplimentary,
+        isLoyalty: resolvedOrder.isLoyalty,
         action: 'save_print',
       );
     }
     if (!mounted) return;
     final freshest = state.allOrders.firstWhere(
-      (o) => o.id == existing.id,
-      orElse: () => existing,
+      (o) => o.id == resolvedOrder.id,
+      orElse: () => resolvedOrder,
     );
     final printed = await ReceiptPrinter.printBill(context, state, freshest);
     if (!mounted) return;
@@ -269,45 +298,6 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
             }
             return;
           }
-        }
-      }
-
-      if (table.status == 'bill_requested' && existing != null) {
-        final billIdToSettle = existing.id;
-        final choice = await showDialog<String>(
-          context: context,
-          builder: (dCtx) => AlertDialog(
-            title: Text('${table.shortName} • Bill Printed'),
-            content: Text(
-              'Bill ${existing.billNumber} (${state.formatCurrency(existing.total, respectHide: false)}) is printed and awaiting payment.\n\nChoose Settle Payment or Add More Items (previously billed items stay locked).',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dCtx).pop(),
-                child: const Text('Cancel'),
-              ),
-              OutlinedButton(
-                onPressed: () => Navigator.of(dCtx).pop('add'),
-                child: const Text('Add More Items'),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF16A34A),
-                ),
-                onPressed: () => Navigator.of(dCtx).pop('settle'),
-                child: const Text('Settle Payment'),
-              ),
-            ],
-          ),
-        );
-        if (!mounted || choice == null) return;
-        if (choice == 'settle') {
-          final freshest = state.allOrders.firstWhere(
-            (o) => o.id == billIdToSettle,
-            orElse: () => existing,
-          );
-          await showSettlePaymentDialog(context, freshest);
-          return;
         }
       }
 
@@ -798,7 +788,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         capacity: res.capacity,
       );
       if (mounted) {
-        showAppToast(context, 'Added ${t.name}');
+        showAppToast(context, 'Added ${t.name} (QR generated)');
       }
     }
   }
@@ -836,8 +826,10 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     final state = AppStateScope.of(context);
     final newKotSnapshot = List<OrderLineItem>.from(_newItems);
     final nextKotLabel = 'KOT #${_kotBatches.length + 1}';
+    final effTables = _effectiveTables(state);
     final tableName = _orderType == OrderType.dineIn
-        ? (_selectedTable?.name ?? _effectiveTables(state).first.name)
+        ? (_selectedTable?.name ??
+            (effTables.isNotEmpty ? effTables.first.name : 'Table 1'))
         : _orderType.label;
     final tableId = _orderType == OrderType.dineIn ? _selectedTable?.id : null;
     final enteredName = _customerNameCtrl.text.trim();
@@ -1039,6 +1031,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
           restaurantFssai: state.restaurantFssai,
           restaurantFooter: state.restaurantFooter,
           paymentQrBase64: state.paymentQrBase64,
+          merchantUpiId: state.merchantUpiId,
           taxPercent: state.taxPercent,
           cgstPercent: state.cgstPercent,
           sgstPercent: state.sgstPercent,
@@ -1255,7 +1248,10 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     setState(() {
       _orderType = type;
       if (type == OrderType.dineIn) {
-        _selectedTable ??= _effectiveTables(state).first;
+        final effTables = _effectiveTables(state);
+        if (effTables.isNotEmpty) {
+          _selectedTable ??= effTables.first;
+        }
       } else {
         _selectedTable = null;
         _editingOrderId = null;
@@ -1392,8 +1388,14 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
                   child: TextField(
                     controller: _customerPhoneCtrl,
                     keyboardType: TextInputType.phone,
+                    maxLength: 10,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(10),
+                    ],
                     decoration: const InputDecoration(
                       labelText: 'Phone Number',
+                      counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
@@ -1628,7 +1630,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
               if (splits != null && mounted) {
                 setState(() => _splitEntries = splits);
                 await _submitOrder(
-                  'kot_print',
+                  'save_print',
                   onCloseSheet: onCloseSheet,
                   onLocalStateChanged: onLocalStateChanged,
                 );

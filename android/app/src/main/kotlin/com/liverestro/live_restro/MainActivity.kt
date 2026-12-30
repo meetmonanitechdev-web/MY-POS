@@ -63,7 +63,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var pendingText: String? = null
+    private val pendingTexts = mutableListOf<String>()
     private var activePrintWebView: WebView? = null
     private var pendingBtPermissionAction: ((Boolean) -> Unit)? = null
     private var pendingUsbReceiver: BroadcastReceiver? = null
@@ -117,11 +117,35 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale.US
+            val engine = tts ?: return
+            val indianEn = Locale("en", "IN")
+            val langRes = engine.setLanguage(indianEn)
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val usRes = engine.setLanguage(Locale.US)
+                if (usRes == TextToSpeech.LANG_MISSING_DATA || usRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.getDefault())
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                engine.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            }
+            engine.setSpeechRate(0.95f)
+            engine.setPitch(1.0f)
             ttsReady = true
-            pendingText?.let {
-                tts?.speak(it, TextToSpeech.QUEUE_ADD, null, "liverestro_kds")
-                pendingText = null
+            val queued = pendingTexts.toList()
+            pendingTexts.clear()
+            for (msg in queued) {
+                engine.speak(
+                    msg,
+                    TextToSpeech.QUEUE_ADD,
+                    null,
+                    "liverestro_kds_${System.currentTimeMillis()}"
+                )
             }
         }
     }
@@ -413,19 +437,34 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "speak" -> {
-                        val text = call.argument<String>("text") ?: ""
+                        val text = (call.argument<String>("text") ?: "").trim()
                         if (text.isNotEmpty()) {
-                            if (ttsReady) {
-                                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "liverestro_kds")
-                            } else {
-                                pendingText = text
+                            runOnUiThread {
+                                if (ttsReady && tts != null) {
+                                    tts?.speak(
+                                        text,
+                                        TextToSpeech.QUEUE_ADD,
+                                        null,
+                                        "liverestro_kds_${System.currentTimeMillis()}"
+                                    )
+                                } else {
+                                    if (pendingTexts.size >= 5) {
+                                        pendingTexts.removeAt(0)
+                                    }
+                                    pendingTexts.add(text)
+                                    if (tts == null) {
+                                        tts = TextToSpeech(this, this)
+                                    }
+                                }
                             }
                         }
                         result.success(true)
                     }
                     "stop" -> {
-                        pendingText = null
-                        tts?.stop()
+                        runOnUiThread {
+                            pendingTexts.clear()
+                            tts?.stop()
+                        }
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -474,6 +513,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         val restaurantFssai = call.argument<String>("restaurantFssai") ?: ""
                         val restaurantFooter = call.argument<String>("restaurantFooter") ?: "THANK YOU, VISIT AGAIN!"
                         val paymentQrBase64 = call.argument<String>("paymentQrBase64") ?: ""
+                        val qrLabel = call.argument<String>("qrLabel") ?: "SCAN TO PAY"
+                        val upiId = call.argument<String>("upiId") ?: ""
                         val tableName = call.argument<String>("tableName") ?: ""
                         val orderType = call.argument<String>("orderType") ?: ""
                         val customerName = call.argument<String>("customerName") ?: ""
@@ -482,6 +523,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         val tax = call.argument<Double>("tax") ?: 0.0
                         val cgstPercent = call.argument<Double>("cgstPercent") ?: 2.5
                         val sgstPercent = call.argument<Double>("sgstPercent") ?: 2.5
+                        val roundOff = call.argument<Double>("roundOff") ?: 0.0
                         val total = call.argument<Double>("total") ?: 0.0
                         val paymentStatus = call.argument<String>("paymentStatus") ?: ""
                         val paymentMode = call.argument<String>("paymentMode") ?: ""
@@ -502,6 +544,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                                 restaurantFssai = restaurantFssai,
                                 restaurantFooter = restaurantFooter,
                                 paymentQrBase64 = paymentQrBase64,
+                                qrLabel = qrLabel,
+                                upiId = upiId,
                                 tableName = tableName,
                                 orderType = orderType,
                                 customerName = customerName,
@@ -511,6 +555,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                                 tax = tax,
                                 cgstPercent = cgstPercent,
                                 sgstPercent = sgstPercent,
+                                roundOff = roundOff,
                                 total = total,
                                 paymentStatus = paymentStatus,
                                 paymentMode = paymentMode,
@@ -816,11 +861,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     "printHtml" -> {
                         val html = call.argument<String>("html") ?: ""
                         val jobName = call.argument<String>("jobName") ?: "LiveRestro Receipt"
+                        val paperSize = call.argument<String>("paperSize") ?: "A5"
                         if (html.isEmpty()) {
                             result.success(false)
                             return@setMethodCallHandler
                         }
-                        printHtmlReceipt(html, jobName)
+                        printHtmlReceipt(html, jobName, paperSize)
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -1005,7 +1051,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             offset += len
             if (offset < bytes.size) Thread.sleep(35)
         }
-        Thread.sleep(300)
+        Thread.sleep(450)
     }
 
     @SuppressLint("MissingPermission")
@@ -1037,6 +1083,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         var connectedGatt: BluetoothGatt? = null
         var errMsg: String? = null
         val ok = AtomicBoolean(false)
+        val negotiatedChunk = java.util.concurrent.atomic.AtomicInteger(20)
 
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -1048,6 +1095,12 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         errMsg = "BLE printer disconnected (status $status)"
                     }
                     latch.countDown()
+                }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
+                    negotiatedChunk.set((mtu - 3).coerceIn(20, 180))
                 }
             }
 
@@ -1072,9 +1125,9 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                         } else {
                             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                         }
-                        val chunkSize = 20
                         var offset = 0
                         while (offset < bytes.size) {
+                            val chunkSize = negotiatedChunk.get()
                             val len = minOf(chunkSize, bytes.size - offset)
                             val slice = bytes.copyOfRange(offset, offset + len)
                             val sent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1092,9 +1145,9 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                                 continue
                             }
                             offset += len
-                            Thread.sleep(16)
+                            Thread.sleep(if (useNoResp) 10 else 16)
                         }
-                        Thread.sleep(250)
+                        Thread.sleep(450)
                         ok.set(true)
                     } catch (e: Exception) {
                         errMsg = "BLE write failed: ${e.message ?: "unknown"}"
@@ -1111,7 +1164,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             } else {
                 device.connectGatt(this, false, callback)
             }
-            latch.await(12, TimeUnit.SECONDS)
+            latch.await(35, TimeUnit.SECONDS)
         } catch (e: Exception) {
             errMsg = e.message ?: "BLE connection error"
         } finally {
@@ -1299,26 +1352,45 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun printHtmlReceipt(html: String, jobName: String) {
+    private fun printHtmlReceipt(html: String, jobName: String, paperSize: String = "A5") {
         runOnUiThread {
+            val isA4 = paperSize.equals("A4", ignoreCase = true)
+            val webWidth = if (isA4) 960 else 580
             val webView = WebView(this)
+            webView.settings.loadsImagesAutomatically = true
+            webView.settings.allowContentAccess = true
+            val widthSpec = android.view.View.MeasureSpec.makeMeasureSpec(webWidth, android.view.View.MeasureSpec.EXACTLY)
+            val heightSpec = android.view.View.MeasureSpec.makeMeasureSpec(1800, android.view.View.MeasureSpec.AT_MOST)
+            webView.measure(widthSpec, heightSpec)
+            webView.layout(0, 0, webWidth, 1400)
+            var printed = false
             webView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {
-                    val printManager =
-                        getSystemService(Context.PRINT_SERVICE) as? PrintManager
-                    if (printManager != null) {
-                        val adapter = view.createPrintDocumentAdapter(jobName)
-                        val attrs = PrintAttributes.Builder()
-                            .setMediaSize(PrintAttributes.MediaSize.ISO_A5)
-                            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
-                            .build()
-                        printManager.print(jobName, adapter, attrs)
-                    }
-                    activePrintWebView = null
+                    if (printed) return
+                    printed = true
+                    view.measure(widthSpec, heightSpec)
+                    view.layout(0, 0, webWidth, view.measuredHeight.coerceAtLeast(1000))
+                    view.postDelayed({
+                        val printManager =
+                            getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                        if (printManager != null) {
+                            val adapter = view.createPrintDocumentAdapter(jobName)
+                            val mediaSize = if (isA4) {
+                                PrintAttributes.MediaSize.ISO_A4
+                            } else {
+                                PrintAttributes.MediaSize.ISO_A5
+                            }
+                            val attrs = PrintAttributes.Builder()
+                                .setMediaSize(mediaSize)
+                                .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+                                .build()
+                            printManager.print(jobName, adapter, attrs)
+                        }
+                    }, 350L)
                 }
             }
             activePrintWebView = webView
-            webView.loadDataWithBaseURL(null, html, "text/HTML", "UTF-8", null)
+            webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
         }
     }
 
@@ -1368,6 +1440,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         restaurantFssai: String,
         restaurantFooter: String,
         paymentQrBase64: String,
+        qrLabel: String = "SCAN TO PAY",
+        upiId: String = "",
         tableName: String,
         orderType: String,
         customerName: String,
@@ -1377,6 +1451,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         tax: Double,
         cgstPercent: Double,
         sgstPercent: Double,
+        roundOff: Double = 0.0,
         total: Double,
         paymentStatus: String,
         paymentMode: String,
@@ -1398,9 +1473,9 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
 
         val pageWidth = 420
-        val lineHeight = 22
-        val qrExtra = if (qrBitmap != null) 185 else 0
-        val pageHeight = (540 + items.size * lineHeight + qrExtra).coerceAtLeast(620)
+        val lineHeight = 17
+        val qrExtra = if (qrBitmap != null) 180 else 0
+        val pageHeight = (410 + items.size * lineHeight + qrExtra).coerceAtLeast(480)
         val doc = PdfDocument()
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
         val page = doc.startPage(pageInfo)
@@ -1409,23 +1484,23 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         val mono = Typeface.MONOSPACE
         val titlePaint = Paint().apply {
             color = Color.BLACK
-            textSize = 19f
+            textSize = 18f
             typeface = Typeface.create(mono, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
         val boldPaint = Paint().apply {
             color = Color.BLACK
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.create(mono, Typeface.BOLD)
         }
         val bodyPaint = Paint().apply {
             color = Color.DKGRAY
-            textSize = 11.5f
+            textSize = 11f
             typeface = mono
         }
         val rightPaint = Paint().apply {
             color = Color.BLACK
-            textSize = 11.5f
+            textSize = 11f
             typeface = mono
             textAlign = Paint.Align.RIGHT
         }
@@ -1436,51 +1511,51 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
         val solidLinePaint = Paint().apply {
             color = Color.BLACK
-            strokeWidth = 2f
+            strokeWidth = 1.8f
         }
 
-        var y = 36f
+        var y = 26f
         canvas.drawText(restaurantName.uppercase(), pageWidth / 2f, y, titlePaint)
-        y += 17f
+        y += 14f
         bodyPaint.textAlign = Paint.Align.CENTER
         if (restaurantTagline.isNotBlank()) {
             boldPaint.textAlign = Paint.Align.CENTER
-            boldPaint.textSize = 10.5f
+            boldPaint.textSize = 10f
             canvas.drawText(restaurantTagline.uppercase(), pageWidth / 2f, y, boldPaint)
             boldPaint.textAlign = Paint.Align.LEFT
-            boldPaint.textSize = 11.5f
-            y += 16f
+            boldPaint.textSize = 11f
+            y += 13f
         }
         if (restaurantAddress.isNotBlank()) {
             canvas.drawText(restaurantAddress, pageWidth / 2f, y, bodyPaint)
-            y += 15f
+            y += 13f
         }
         if (restaurantPhone.isNotBlank()) {
             canvas.drawText("Ph: $restaurantPhone", pageWidth / 2f, y, bodyPaint)
-            y += 15f
+            y += 13f
         }
         if (restaurantGstin.isNotBlank()) {
             boldPaint.textAlign = Paint.Align.CENTER
             canvas.drawText("GSTIN: $restaurantGstin", pageWidth / 2f, y, boldPaint)
             boldPaint.textAlign = Paint.Align.LEFT
-            y += 15f
+            y += 13f
         }
         if (restaurantFssai.isNotBlank()) {
             boldPaint.textAlign = Paint.Align.CENTER
             canvas.drawText("FSSAI: $restaurantFssai", pageWidth / 2f, y, boldPaint)
             boldPaint.textAlign = Paint.Align.LEFT
-            y += 15f
+            y += 13f
         }
         bodyPaint.textAlign = Paint.Align.LEFT
-        y += 4f
+        y += 2f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-        y += 18f
+        y += 13f
 
         fun drawMetaRow(label: String, value: String) {
             canvas.drawText(label, 20f, y, boldPaint)
             canvas.drawText(":", 145f, y, boldPaint)
             canvas.drawText(value, pageWidth - 20f, y, rightPaint)
-            y += 17f
+            y += 14f
         }
 
         drawMetaRow("Bill No.", billNumber)
@@ -1490,9 +1565,8 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         drawMetaRow("Table No.", tableName)
         if (tokenNumber.isNotBlank()) drawMetaRow("Token No.", "#$tokenNumber")
 
-        y += 2f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-        y += 18f
+        y += 13f
 
         canvas.drawText("ITEM", 20f, y, boldPaint)
         canvas.drawText("QTY", 215f, y, boldPaint)
@@ -1500,9 +1574,9 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         canvas.drawText("UNIT", 310f, y, rightPaint)
         canvas.drawText("TOTAL", pageWidth - 20f, y, rightPaint)
         rightPaint.typeface = mono
-        y += 10f
+        y += 7f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-        y += 18f
+        y += 14f
 
         items.forEachIndexed { idx, it ->
             val name = "${idx + 1}. ${(it["name"] ?: "").toString()}"
@@ -1519,45 +1593,48 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             y += lineHeight.toFloat()
         }
 
-        y += 4f
         canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-        y += 18f
+        y += 13f
         canvas.drawText("SUBTOTAL", 20f, y, bodyPaint)
         canvas.drawText("₹${String.format(Locale.US, "%.2f", subtotal)}", pageWidth - 20f, y, rightPaint)
-        y += 17f
+        y += 14f
         if (discount > 0) {
             canvas.drawText("DISCOUNT", 20f, y, bodyPaint)
             canvas.drawText("-₹${String.format(Locale.US, "%.2f", discount)}", pageWidth - 20f, y, rightPaint)
-            y += 17f
+            y += 14f
         }
         val totalPct = cgstPercent + sgstPercent
         val cgstAmt = if (totalPct > 0) tax * (cgstPercent / totalPct) else tax / 2.0
         val sgstAmt = tax - cgstAmt
         canvas.drawText("CGST (${String.format(Locale.US, "%.1f", cgstPercent)}%)", 20f, y, bodyPaint)
         canvas.drawText("₹${String.format(Locale.US, "%.2f", cgstAmt)}", pageWidth - 20f, y, rightPaint)
-        y += 17f
+        y += 14f
         canvas.drawText("SGST (${String.format(Locale.US, "%.1f", sgstPercent)}%)", 20f, y, bodyPaint)
         canvas.drawText("₹${String.format(Locale.US, "%.2f", sgstAmt)}", pageWidth - 20f, y, rightPaint)
         y += 14f
+        val roSign = if (roundOff >= 0) "+" else "-"
+        canvas.drawText("ROUND OFF", 20f, y, bodyPaint)
+        canvas.drawText("$roSign₹${String.format(Locale.US, "%.2f", kotlin.math.abs(roundOff))}", pageWidth - 20f, y, rightPaint)
+        y += 10f
 
         canvas.drawLine(20f, y, pageWidth - 20f, y, solidLinePaint)
-        y += 22f
+        y += 17f
         titlePaint.textAlign = Paint.Align.LEFT
-        titlePaint.textSize = 15f
+        titlePaint.textSize = 14f
         canvas.drawText("GRAND TOTAL", 20f, y, titlePaint)
         rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
-        rightPaint.textSize = 16f
+        rightPaint.textSize = 15f
         canvas.drawText("₹${String.format(Locale.US, "%.2f", total)}", pageWidth - 20f, y, rightPaint)
         rightPaint.typeface = mono
-        rightPaint.textSize = 11.5f
-        y += 10f
+        rightPaint.textSize = 11f
+        y += 8f
         canvas.drawLine(20f, y, pageWidth - 20f, y, solidLinePaint)
-        y += 18f
+        y += 13f
 
         if (customerName.isNotBlank()) {
             drawMetaRow("Customer Name", customerName)
             canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-            y += 18f
+            y += 13f
         }
 
         val pStatus = if (paymentStatus.isNotBlank()) paymentStatus else payment
@@ -1565,11 +1642,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         canvas.drawText("Payment Status", 20f, y, bodyPaint)
         rightPaint.typeface = Typeface.create(mono, Typeface.BOLD)
         canvas.drawText(pStatus.uppercase(), pageWidth - 20f, y, rightPaint)
-        y += 18f
+        y += 14f
         canvas.drawText("Payment Mode", 20f, y, bodyPaint)
         canvas.drawText(pMode.uppercase(), pageWidth - 20f, y, rightPaint)
         rightPaint.typeface = mono
-        y += 24f
+        y += 16f
 
         boldPaint.textAlign = Paint.Align.CENTER
         canvas.drawText(
@@ -1578,25 +1655,28 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             y,
             boldPaint
         )
-        y += 16f
+        y += 13f
         bodyPaint.textAlign = Paint.Align.CENTER
         canvas.drawText("─── ★ ───", pageWidth / 2f, y, bodyPaint)
-        y += 16f
-        canvas.drawText("THANK YOU", pageWidth / 2f, y, boldPaint)
-        y += 15f
-        canvas.drawText("Visit Again!", pageWidth / 2f, y, bodyPaint)
+        y += 13f
+        canvas.drawText("THANK YOU • Visit Again!", pageWidth / 2f, y, boldPaint)
 
         if (qrBitmap != null) {
-            y += 14f
-            canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
-            y += 18f
-            canvas.drawText("SCAN TO PAY", pageWidth / 2f, y, boldPaint)
             y += 8f
-            val qrSize = 130f
+            canvas.drawLine(20f, y, pageWidth - 20f, y, dividerPaint)
+            y += 13f
+            canvas.drawText(qrLabel, pageWidth / 2f, y, boldPaint)
+            y += 6f
+            val qrSize = 126f
             val left = (pageWidth - qrSize) / 2f
             val destRect = android.graphics.RectF(left, y, left + qrSize, y + qrSize)
             canvas.drawBitmap(qrBitmap, null, destRect, null)
             qrBitmap.recycle()
+            if (upiId.isNotBlank()) {
+                y += qrSize + 12f
+                bodyPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText("UPI: $upiId", pageWidth / 2f, y, bodyPaint)
+            }
         }
 
         boldPaint.textAlign = Paint.Align.LEFT

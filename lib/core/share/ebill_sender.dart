@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../data/mock_data.dart';
+import '../qr/qr_encoder.dart';
 
 /// Formats and dispatches restaurant E-Bills with a Google Review link via WhatsApp or SMS.
 class EBillSender {
@@ -54,6 +55,7 @@ class EBillSender {
     String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
     String paymentQrBase64 = '',
+    String merchantUpiId = '',
     int taxPercent = 5,
     double? cgstPercent,
     double? sgstPercent,
@@ -73,6 +75,24 @@ class EBillSender {
             '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
         final cgstPctNum = cgstPercent ?? (taxPercent / 2.0);
         final sgstPctNum = sgstPercent ?? (taxPercent / 2.0);
+        final ro = BillMath.roundOffPaise(order.total);
+        var resolvedQrBase64 = paymentQrBase64.trim();
+        var qrLabel = 'SCAN TO PAY';
+        final cleanUpi = merchantUpiId.trim();
+        if (cleanUpi.isNotEmpty) {
+          final upiUri = BillMath.buildUpiUri(
+            upiId: cleanUpi,
+            merchantName: restaurantName ?? 'LiveRestro',
+            amount: ro.grandTotal,
+            billNumber: order.billNumber,
+          );
+          final dataUri = QrMatrixEncoder.toPngDataUri(upiUri, targetPx: 220);
+          final comma = dataUri.indexOf(',');
+          if (comma >= 0 && comma + 1 < dataUri.length) {
+            resolvedQrBase64 = dataUri.substring(comma + 1);
+            qrLabel = 'SCAN TO PAY Rs.${ro.grandTotal.toStringAsFixed(2)}';
+          }
+        }
         final pdfOk = await _channel.invokeMethod<bool>('sendPdfEBill', {
           'phone': phone,
           'message': message,
@@ -87,7 +107,9 @@ class EBillSender {
           'restaurantGstin': restaurantGstin,
           'restaurantFssai': restaurantFssai,
           'restaurantFooter': restaurantFooter,
-          'paymentQrBase64': paymentQrBase64,
+          'paymentQrBase64': resolvedQrBase64,
+          'qrLabel': qrLabel,
+          'upiId': cleanUpi,
           'tableName': order.tableName,
           'orderType': order.orderType.label,
           'customerName': order.customerName,
@@ -96,7 +118,8 @@ class EBillSender {
           'tax': order.tax,
           'cgstPercent': cgstPctNum,
           'sgstPercent': sgstPctNum,
-          'total': order.total,
+          'roundOff': ro.roundOff,
+          'total': ro.grandTotal,
           'paymentStatus': order.statusLabel.toUpperCase(),
           'paymentMode': order.paymentMethod.label.toUpperCase(),
           'payment': '${order.paymentMethod.label} (${order.statusLabel})',

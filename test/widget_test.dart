@@ -9,8 +9,11 @@ import 'package:live_restro/core/api/server_discovery.dart';
 import 'package:live_restro/core/data/mock_data.dart';
 import 'package:live_restro/core/printing/escpos_builder.dart';
 import 'package:live_restro/core/printing/receipt_printer.dart';
+import 'package:live_restro/core/qr/qr_encoder.dart';
 import 'package:live_restro/core/state/app_state.dart';
 import 'package:live_restro/core/widgets/edit_bill_sheet.dart';
+import 'package:live_restro/features/admin/access_management_dialog.dart';
+import 'package:live_restro/features/admin/admin_operations_pages.dart';
 import 'package:live_restro/features/admin/admin_screens.dart';
 import 'package:live_restro/main.dart';
 
@@ -31,15 +34,11 @@ void main() {
     await tester.pumpWidget(LiveRestroApp(appState: state));
     await tester.pumpAndSettle();
 
-    // 1. Dashboard Header, non-clickable Online pill, Privacy Eye & Date Filter
-    expect(find.text('LiveRestro', findRichText: true), findsOneWidget);
+    // 1. Dashboard Header, Privacy Eye & Date Filter (no Search/Online pill in top bar)
+    expect(find.bySemanticsLabel('LiveRestro'), findsOneWidget);
     expect(find.text('Welcome back, Meet Monani'), findsOneWidget);
-    expect(find.text('Online'), findsOneWidget);
-
-    await tester.tap(find.text('Online'));
-    await tester.pumpAndSettle();
-    expect(find.text('Online'), findsOneWidget);
-    expect(find.text('Offline'), findsNothing);
+    expect(find.byTooltip('Search'), findsNothing);
+    expect(find.text('Online'), findsNothing);
 
     await tester.tap(find.byTooltip('Hide amounts'));
     await tester.pumpAndSettle();
@@ -73,18 +72,7 @@ void main() {
     await tester.tap(find.byIcon(Icons.close));
     await tester.pumpAndSettle();
 
-    // 3. Quick Search Dialog -> filter & tap result opens OrderDetailSheet
-    await tester.tap(find.byTooltip('Search'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'LR-1044');
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('LR-1044 • Table 5'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('6 qty'), findsOneWidget);
-    await tester.tap(find.byTooltip('Close'));
-    await tester.pumpAndSettle();
-
-    // 4. New Order -> Table View -> Pickup with Customer Details & KOT submit
+    // 3. New Order -> Table View -> Pickup with Customer Details & KOT submit
     await tester.tap(find.text('New Order'));
     await tester.pumpAndSettle();
     expect(find.text('Table View'), findsOneWidget);
@@ -161,13 +149,24 @@ void main() {
     await tester.tap(find.byTooltip('Close'));
     await tester.pumpAndSettle();
 
-    // 7. Admin Panel -> open Settings screen
+    // 7. Admin -> Access Management PIN Gate -> Admin Mode (Dashboard, Role, Staff, Reports & Analysis, Setting) -> POS
     await tester.tap(find.text('Admin'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Settings'));
+    expect(find.text('Access Management'), findsOneWidget);
+    for (final d in ['1', '2', '3', '4']) {
+      await tester.tap(find.text(d).last);
+      await tester.pump();
+    }
+    await tester.tap(find.text('Verify'));
     await tester.pumpAndSettle();
-    expect(find.text('API & Store Settings'), findsOneWidget);
-    await tester.pageBack();
+    expect(find.text('Role'), findsOneWidget);
+    expect(find.text('Staff'), findsOneWidget);
+    expect(find.text('Reports & Analysis'), findsOneWidget);
+    expect(find.text('Setting'), findsOneWidget);
+    await tester.tap(find.text('Setting'));
+    await tester.pumpAndSettle();
+    expect(find.text('Outlet / Restaurant Details (Shown on Bills)'), findsOneWidget);
+    await tester.tap(find.text('POS'));
     await tester.pumpAndSettle();
 
     // 8. Drawer: toggle Online OFF, Customer Details (Pickup) OFF, Font Size, Order Details
@@ -194,7 +193,7 @@ void main() {
 
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.text('Offline'), findsOneWidget);
+    expect(state.isOnline, isFalse);
     await tester.tap(find.text('New Order'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Pickup').first);
@@ -318,7 +317,10 @@ void main() {
       return http.Response('{}', 200);
     });
 
-    final api = LiveRestroApi(client: mockClient);
+    final api = LiveRestroApi(
+      baseUrl: 'http://127.0.0.1:8080',
+      client: mockClient,
+    );
     final state = AppState(api: api, enableLiveSync: false);
     addTearDown(state.dispose);
 
@@ -411,7 +413,10 @@ void main() {
       return http.Response('{}', 200);
     });
 
-    final api = LiveRestroApi(client: mockClient);
+    final api = LiveRestroApi(
+      baseUrl: 'http://127.0.0.1:8080',
+      client: mockClient,
+    );
     final applied = await api.syncServerManifest();
     expect(applied, isTrue);
     expect(api.endpoints.orders, '/api/v2/custom-orders');
@@ -557,11 +562,17 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Add').first);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Save Bill'));
+    await tester.tap(find.text('KOT Print'));
     await tester.pumpAndSettle();
 
-    // Confirm updated count (7 items) appears in Bills list
+    // Confirm updated count (7 items) appears in Bills list; Eye sheet merges same items & shows QTY column
     expect(find.textContaining('7 items'), findsOneWidget);
+    await tester.tap(find.textContaining('LR-1044').first);
+    await tester.pumpAndSettle();
+    expect(find.text('QTY'), findsOneWidget);
+    expect(find.text('PRICE'), findsOneWidget);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
 
     // 2. Kitchen 5-tab workflow (Start -> Ready -> Serve -> Completed, NO settle dialog)
     await tester.tap(find.text('Kitchen'));
@@ -618,7 +629,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Print'), findsWidgets);
 
-    // 3. Logout from drawer -> navigates to LoginScreen -> Sign In returns to Dashboard
+    // 3. Logout from drawer -> navigates to LoginScreen -> Admin opens Admin Dashboard first, User opens POS Dashboard
     await tester.tap(find.byTooltip('Open navigation menu'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Logout'));
@@ -626,24 +637,72 @@ void main() {
     await tester.tap(find.text('Logout'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Admin & Kitchen POS Sign In'), findsOneWidget);
-    expect(find.text('Sign In'), findsOneWidget);
+    expect(find.text('Login to Your Account'), findsOneWidget);
+    expect(find.text('Quick Role Fill (Demo Accounts)'), findsNothing);
+    expect(find.text('Check Account'), findsOneWidget);
 
-    // Wrong PIN shows error
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Staff PIN'),
-      '9999',
+    // Log in as User (9876543210 + 2222) -> opens POS User Dashboard directly
+    await tester.enterText(find.byType(TextField).first, '9876543210');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Check Account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Enter Your PIN'), findsOneWidget);
+    for (final d in ['2', '2', '2', '2']) {
+      await tester.tap(find.text(d).last);
+      await tester.pump();
+    }
+    await tester.ensureVisible(find.text('LOGIN'));
+    await tester.tap(find.text('LOGIN'));
+    await tester.pumpAndSettle();
+    expect(find.text('Welcome back, POS User'), findsOneWidget);
+    // Staff User cannot access Admin Dashboard even if they try to invoke Admin PIN dialog
+    expect(state.isAdminUser, isFalse);
+    final staffAdminAllowed = await showAccessManagementPinDialog(
+      tester.element(find.text('Welcome back, POS User')),
+      state,
     );
-    await tester.ensureVisible(find.text('Sign In'));
-    await tester.tap(find.text('Sign In'));
+    expect(staffAdminAllowed, isFalse);
     await tester.pumpAndSettle();
-    expect(find.text('Incorrect PIN'), findsOneWidget);
 
-    // Quick Demo Admin sign in works
-    await tester.ensureVisible(find.text('Admin (1234)'));
-    await tester.tap(find.text('Admin (1234)'));
+    // Logout & log in as Admin (8128010202 + 1234) -> opens Admin Dashboard first
+    await tester.tap(find.byTooltip('Open navigation menu'));
     await tester.pumpAndSettle();
-    expect(find.text('Welcome back, admin'), findsOneWidget);
+    await tester.ensureVisible(find.text('Logout'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Logout'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField).first, '8128010202');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Check Account'));
+    await tester.pumpAndSettle();
+
+    for (final d in ['1', '2', '3', '4']) {
+      await tester.tap(find.text(d).last);
+      await tester.pump();
+    }
+    await tester.ensureVisible(find.text('LOGIN'));
+    await tester.tap(find.text('LOGIN'));
+    await tester.pumpAndSettle(const Duration(milliseconds: 600));
+    expect(find.text('POS'), findsOneWidget);
+    expect(find.text('Role'), findsOneWidget);
+
+    // Admin can switch to POS Dashboard when desired
+    await tester.tap(find.text('POS').first);
+    await tester.pumpAndSettle(const Duration(milliseconds: 600));
+    expect(find.text('Welcome back, Meet Monani'), findsOneWidget);
+    expect(state.rememberedPhone, '8128010202');
+
+    // Simulating app reopen while NOT logged out -> remembers phone & opens directly on Enter Your PIN
+    state.isAuthenticated = false;
+    await tester.pumpWidget(LiveRestroApp(appState: state));
+    await tester.pumpAndSettle();
+    expect(find.text('Enter Your PIN'), findsOneWidget);
+
+    // Explicit logout clears rememberedPhone -> returns to Step 1 Phone Number
+    state.logout();
+    expect(state.rememberedPhone, isEmpty);
   });
 
   test('ServerDiscovery.normalizeBaseUrl formats bare IPs and ports cleanly', () {
@@ -810,10 +869,16 @@ void main() {
     expect(find.byIcon(Icons.volume_up_rounded), findsNWidgets(2));
     expect(find.byTooltip('Kitchen voice active'), findsOneWidget);
 
-    // Top bar has direct Logout button instead of three-dot overflow menu & Refresh
+    // Top bar has Account initials avatar (MM) with My Profile & Logout menu
     expect(find.byIcon(Icons.more_vert), findsNothing);
-    expect(find.byIcon(Icons.logout_rounded), findsOneWidget);
+    expect(find.byTooltip('Account'), findsOneWidget);
     expect(find.text('Refresh'), findsNothing);
+    await tester.tap(find.byTooltip('Account'));
+    await tester.pumpAndSettle();
+    expect(find.text('My Profile'), findsOneWidget);
+    expect(find.text('Logout'), findsOneWidget);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('Dashboard'));
     await tester.pumpAndSettle();
@@ -973,20 +1038,26 @@ void main() {
     final state = AppState(enableLiveSync: false);
     addTearDown(state.dispose);
 
-    // 1. Change tax rate in SettingsScreen to 12%
+    // 1. Change tax rate in AdminSettingsPortalPage to 12% (6% CGST + 6% SGST)
     await tester.pumpWidget(
       AppStateScope(
         state: state,
-        child: const MaterialApp(home: SettingsScreen()),
+        child: const MaterialApp(
+          home: Scaffold(body: AdminSettingsPortalPage()),
+        ),
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('5% GST'), findsOneWidget);
-    await tester.ensureVisible(find.text('12%'));
-    await tester.tap(find.text('12%'));
+    expect(find.text('GST / Tax Rate'), findsNothing);
+    state.setTaxRate(0.12);
     await tester.pumpAndSettle();
     expect(state.taxRate, closeTo(0.12, 0.0001));
-    expect(find.text('12% GST'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('12.00%'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('12.00%'), findsOneWidget);
 
     // 2. Place Loyalty order in full app & verify 12% tax + Loyalty badge
     await tester.pumpWidget(LiveRestroApp(appState: state));
@@ -1158,14 +1229,8 @@ void main() {
       'bill_requested',
     );
 
-    // Tapping Green (bill_requested) Table 2 offers Add More Items OR Settle Payment
+    // Tapping Green (bill_requested) Table 2 opens Menu directly with locked billed KOT #1 & KOT #2 items
     await tester.tap(find.text('Table 2').first);
-    await tester.pumpAndSettle();
-    expect(find.text('Add More Items'), findsOneWidget);
-    expect(find.text('Settle Payment'), findsOneWidget);
-
-    // Add More Items -> previously billed KOT #1 & KOT #2 items are locked; Garlic Naan enters New Items
-    await tester.tap(find.text('Add More Items'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cart').last);
     await tester.pumpAndSettle();
@@ -1183,10 +1248,8 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Save & Print').last);
     await tester.pumpAndSettle();
 
-    // Now settle Green Table 2 via Settle Payment -> table returns to normal White
-    await tester.tap(find.text('Table 2').first);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Settle Payment'));
+    // Now settle Green Table 2 via Table card's Settle Payment button -> table returns to normal White
+    await tester.tap(find.byTooltip('Settle Payment').first);
     await tester.pumpAndSettle();
     expect(find.text('Select Payment Mode'), findsOneWidget);
     await tester.tap(find.textContaining('Confirm').last);
@@ -1727,7 +1790,216 @@ void main() {
 
       await tester.tap(find.text('Admin'));
       await tester.pumpAndSettle();
-      expect(find.text('Menu & Pricing'), findsOneWidget);
+      expect(find.text('Access Management'), findsOneWidget);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
     }
+  });
+
+  test('Overnight operating hours, updateTable, and publicQrBaseUrl behave properly', () async {
+    final state = AppState(enableLiveSync: false);
+    addTearDown(state.dispose);
+
+    // 09:00 -> 04:00 next day counts 02:30 AM on Dec 30 as Dec 29 business day
+    state.setOperatingHours(open: '09:00', close: '04:00');
+    expect(state.isOvernightOperatingHours, isTrue);
+    expect(
+      state.businessDateFor(DateTime(2026, 12, 30, 2, 30)),
+      DateTime(2026, 12, 29),
+    );
+    expect(
+      state.businessDateFor(DateTime(2026, 12, 29, 23, 45)),
+      DateTime(2026, 12, 29),
+    );
+    expect(
+      state.businessDateFor(DateTime(2026, 12, 30, 9, 5)),
+      DateTime(2026, 12, 30),
+    );
+
+    // Public QR base URL never emits localhost/127.0.0.1
+    expect(state.publicQrBaseUrl, 'https://pos.liverestro.com');
+    await state.updateApiBaseUrl('http://127.0.0.1:8080');
+    expect(state.publicQrBaseUrl, 'https://pos.liverestro.com');
+    await state.updateApiBaseUrl('http://192.168.29.100:8080');
+    expect(state.publicQrBaseUrl, 'http://192.168.29.100:8080');
+    final qrUrl = state.tableQrUrl(state.tables.first);
+    expect(qrUrl.contains('?token='), isTrue);
+    expect(qrUrl.contains('table_id='), isFalse);
+    expect(qrUrl.contains('outlet_id='), isFalse);
+
+    // Table edit updates name, capacity, zone, and status
+    final first = state.tables.first;
+    state.updateTable(
+      tableId: first.id,
+      tableName: 'VIP-9',
+      capacity: 8,
+      zone: 'Roof Top',
+      status: 'occupied',
+    );
+    final updated = state.tables.firstWhere((t) => t.id == first.id);
+    expect(updated.shortName, 'VIP-9');
+    expect(updated.capacity, 8);
+    expect(updated.zone, 'Roof Top');
+    expect(updated.isOccupied, isTrue);
+
+    // Daily Token No starts from 1 per day, paise-only Round Off & dynamic exact UPI QR
+    final roDown = BillMath.roundOffPaise(342.40);
+    expect(roDown.roundOff, closeTo(-0.40, 0.001));
+    expect(roDown.grandTotal, closeTo(342.00, 0.001));
+
+    final roUp = BillMath.roundOffPaise(342.65);
+    expect(roUp.roundOff, closeTo(0.35, 0.001));
+    expect(roUp.grandTotal, closeTo(343.00, 0.001));
+
+    // Tokens in same business day start at 1
+    final tokensToday = state.allOrders
+        .where((o) =>
+            !o.isCancelled &&
+            o.bucket != BillBucket.hold &&
+            state.businessDateFor(o.createdAt) ==
+                state.businessDateFor(DateTime.now()))
+        .map((o) => int.parse(o.displayToken))
+        .toList()
+      ..sort();
+    expect(tokensToday.first, 1);
+
+    final sampleOrder = state.allOrders.first.copyWith(subtotal: 342.65);
+    final pricedOrder = OrderRecord(
+      id: 'T-PAISE',
+      billNumber: 'LR-9001',
+      tableName: 'Table 1',
+      customerName: 'Guest',
+      orderType: OrderType.dineIn,
+      bucket: BillBucket.recent,
+      statusLabel: 'Open',
+      paymentMethod: PaymentMethodType.upi,
+      itemsCount: 1,
+      subtotal: 342.65,
+      discount: 0,
+      tax: 0,
+      createdAt: sampleOrder.createdAt,
+      dailyTokenNumber: 1,
+    );
+    final html = ReceiptPrinter.buildBillHtml(
+      pricedOrder,
+      restaurantName: 'Super Sales',
+      merchantUpiId: 'merchant@okicici',
+      taxPercent: 0,
+    );
+    expect(html.contains('ROUND OFF'), isTrue);
+    expect(html.contains('+₹0.35'), isTrue);
+    expect(html.contains('₹343.00'), isTrue);
+    expect(html.contains('SCAN TO PAY ₹343.00'), isTrue);
+    expect(html.contains('UPI: merchant@okicici'), isTrue);
+    expect(html.contains('<svg '), isTrue);
+
+    final pngUri = QrMatrixEncoder.toPngDataUri('upi://pay?pa=merchant@okicici&am=343.00');
+    expect(pngUri.startsWith('data:image/png;base64,'), isTrue);
+    final pngBytes = base64Decode(pngUri.substring(pngUri.indexOf(',') + 1));
+    expect(pngBytes.take(4).toList(), [137, 80, 78, 71]);
+
+    final escBytes = EscPosBuilder.buildSplitBillsBytes(
+      pricedOrder,
+      restaurantName: 'Super Sales',
+      merchantUpiId: 'merchant@okicici',
+      taxPercent: 0,
+      paperWidthMm: 80,
+    );
+    final escText = String.fromCharCodes(escBytes);
+    expect(escText.contains('ROUND OFF'), isTrue);
+    expect(escText.contains('SCAN TO PAY Rs.343.00'), isTrue);
+    expect(escBytes.contains(0x1D) && escText.contains('v0'), isTrue);
+
+    // Split bill generates per-split QRs with exact split amount in HTML & ESC/POS
+    final splitOrder = pricedOrder.copyWith(
+      splitPayments: const [
+        {'amount': 143.0, 'method': 'UPI'},
+        {'amount': 200.0, 'method': 'Cash'},
+      ],
+    );
+    final splitHtml = ReceiptPrinter.buildBillHtml(
+      splitOrder,
+      restaurantName: 'Super Sales',
+      merchantUpiId: 'merchant@okicici',
+      taxPercent: 0,
+    );
+    expect(splitHtml.contains('SPLIT 1 OF 2'), isTrue);
+    expect(splitHtml.contains('SPLIT 2 OF 2'), isTrue);
+    expect(splitHtml.contains('SCAN TO PAY ₹143.00'), isTrue);
+    expect(splitHtml.contains('SCAN TO PAY ₹200.00'), isTrue);
+    expect('<svg '.allMatches(splitHtml).length, 2);
+
+    final splitEscText = String.fromCharCodes(
+      EscPosBuilder.buildSplitBillsBytes(
+        splitOrder,
+        restaurantName: 'Super Sales',
+        merchantUpiId: 'merchant@okicici',
+        taxPercent: 0,
+      ),
+    );
+    expect(splitEscText.contains('SCAN TO PAY Rs.143.00'), isTrue);
+    expect(splitEscText.contains('SCAN TO PAY Rs.200.00'), isTrue);
+
+    // Add-ons / notes print on KOT only, never on Bills
+    const notedItem = OrderLineItem(
+      name: 'Paneer Tikka',
+      quantity: 1,
+      unitPrice: 320,
+      modifications: ['Extra Cheese'],
+      specialInstructions: 'Less spicy',
+    );
+    final notedOrder = pricedOrder.copyWith(items: const [notedItem]);
+    final billNoNotesHtml = ReceiptPrinter.buildBillHtml(
+      notedOrder,
+      restaurantName: 'Super Sales',
+      taxPercent: 0,
+    );
+    expect(billNoNotesHtml.contains('Extra Cheese'), isFalse);
+    expect(billNoNotesHtml.contains('Less spicy'), isFalse);
+    final billNoNotesEsc = String.fromCharCodes(
+      EscPosBuilder.buildSplitBillsBytes(
+        notedOrder,
+        restaurantName: 'Super Sales',
+        taxPercent: 0,
+      ),
+    );
+    expect(billNoNotesEsc.contains('Extra Cheese'), isFalse);
+    expect(billNoNotesEsc.contains('Less spicy'), isFalse);
+    final kotWithNotesHtml = ReceiptPrinter.buildKotHtml(
+      restaurantName: 'Super Sales',
+      kotNumber: 'KOT-1',
+      tableName: 'Table 1',
+      timestamp: DateTime.now(),
+      kotItems: const [notedItem],
+    );
+    expect(kotWithNotesHtml.contains('Extra Cheese'), isTrue);
+    expect(kotWithNotesHtml.contains('Less spicy'), isTrue);
+    final kotWithNotesEsc = String.fromCharCodes(
+      EscPosBuilder.buildKotBytes(
+        restaurantName: 'Super Sales',
+        kotNumber: 'KOT-1',
+        tableName: 'Table 1',
+        timestamp: DateTime.now(),
+        kotItems: const [notedItem],
+        paperWidthMm: 80,
+      ),
+    );
+    expect(kotWithNotesEsc.contains('Extra Cheese'), isTrue);
+    expect(kotWithNotesEsc.contains('Less spicy'), isTrue);
+
+    // Deferred KOT voice plays only when entering Kitchen tab
+    state.setKitchenSectionActive(false);
+    await state.placeOrder(
+      tableName: 'Ac hall - Table 3',
+      customerName: 'Voice Test',
+      orderType: OrderType.dineIn,
+      items: const [OrderLineItem(name: 'Paneer Tikka', quantity: 1, unitPrice: 200)],
+      action: 'kot',
+    );
+    expect(state.pendingKitchenAnnouncementCount, greaterThan(0));
+    state.setKitchenSectionActive(true);
+    expect(state.pendingKitchenAnnouncementCount, 0);
   });
 }

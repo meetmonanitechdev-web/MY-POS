@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../features/orders/decrease_item_dialog.dart';
 import '../api/live_restro_api.dart';
 import '../data/mock_data.dart';
+import '../printing/receipt_printer.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'app_toast.dart';
@@ -183,25 +184,67 @@ class _EditBillSheetState extends State<_EditBillSheet> {
     return merged.values.toList();
   }
 
-  Future<void> _save() async {
+  List<OrderLineItem> _addedKotItems() {
+    final map = <String, OrderLineItem>{};
+    for (final entry in _cart.entries) {
+      final orig = _originalQty[entry.key] ?? 0;
+      final extra = entry.value.quantity - orig;
+      if (extra > 0) {
+        map[entry.key] = entry.value.copyWith(quantity: extra);
+      }
+    }
+    for (final entry in _addedCart.entries) {
+      if (entry.value.quantity <= 0) continue;
+      final prev = map[entry.key];
+      map[entry.key] = prev != null
+          ? prev.copyWith(quantity: prev.quantity + entry.value.quantity)
+          : entry.value;
+    }
+    return map.values.toList();
+  }
+
+  Future<void> _saveAndPrintKot() async {
     final items = _mergedItems();
     if (items.isEmpty) return;
     setState(() => _saving = true);
     final state = AppStateScope.of(context);
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    final kotItems = _addedKotItems();
     await state.updateBillItems(
       widget.order.id,
       items,
+      kotItems: kotItems,
+      action: kotItems.isNotEmpty ? 'kot_print' : null,
       discountAmount: widget.order.discount,
       isComplimentary: widget.order.isComplimentary,
       isLoyalty: widget.order.isLoyalty,
       auditEvents: _pendingAuditEvents,
     );
     if (!mounted) return;
-    Navigator.of(context).pop(true);
+    final nav = Navigator.of(context);
+    final hostCtx = nav.context;
+    nav.pop(true);
+    if (kotItems.isNotEmpty && hostCtx.mounted) {
+      final updated = state.allOrders.firstWhere(
+        (o) => o.id == widget.order.id,
+        orElse: () => widget.order,
+      );
+      final kotNum = updated.kotBatches.isNotEmpty
+          ? updated.kotBatches.last.kotNumber
+          : updated.displayKot;
+      await ReceiptPrinter.printKot(
+        hostCtx,
+        state,
+        order: updated,
+        kotNumber: kotNum,
+        kotItems: kotItems,
+      );
+    }
     showAppToastWithOverlay(
       overlay,
-      'Updated items on ${widget.order.billNumber}',
+      kotItems.isNotEmpty
+          ? 'KOT printed & added to ${widget.order.billNumber}'
+          : 'Updated items on ${widget.order.billNumber}',
     );
   }
 
@@ -542,7 +585,7 @@ class _EditBillSheetState extends State<_EditBillSheet> {
                         ),
                       ),
                       onPressed:
-                          currentItems.isEmpty || _saving ? null : _save,
+                          currentItems.isEmpty || _saving ? null : _saveAndPrintKot,
                       icon: _saving
                           ? const SizedBox(
                               width: 16,
@@ -552,8 +595,8 @@ class _EditBillSheetState extends State<_EditBillSheet> {
                                 color: Colors.white,
                               ),
                             )
-                          : const Icon(Icons.check, size: 18),
-                      label: const Text('Save Bill'),
+                          : const Icon(Icons.print_outlined, size: 18),
+                      label: const Text('KOT Print'),
                     ),
                   ],
                 ),

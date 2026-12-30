@@ -61,6 +61,17 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
         .where((e) => e.orderRef == order.id || e.billNumber == order.billNumber)
         .toList();
 
+    final mergedMap = <String, OrderLineItem>{};
+    for (final it in order.items) {
+      final k = it.variantKey;
+      final prev = mergedMap[k];
+      mergedMap[k] = prev != null
+          ? prev.copyWith(quantity: prev.quantity + it.quantity)
+          : it;
+    }
+    final mergedItems = mergedMap.values.toList();
+    final totalItemQty = mergedItems.fold<int>(0, (s, it) => s + it.quantity);
+
     return SafeArea(
       child: DraggableScrollableSheet(
         expand: false,
@@ -203,6 +214,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                             restaurantFssai: state.restaurantFssai,
                             restaurantFooter: state.restaurantFooter,
                             paymentQrBase64: state.paymentQrBase64,
+                            merchantUpiId: state.merchantUpiId,
                             taxPercent: state.taxPercent,
                             cgstPercent: state.cgstPercent,
                             sgstPercent: state.sgstPercent,
@@ -250,7 +262,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                       ),
                       const SizedBox(width: 6),
                       ChoiceChip(
-                        label: Text('Items (${order.items.length})'),
+                        label: Text('Items (${mergedItems.length})'),
                         selected: _subTab == 1,
                         onSelected: (_) => setState(() => _subTab = 1),
                       ),
@@ -308,13 +320,13 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                     ],
                     if (_subTab == 0 || _subTab == 1) ...[
                       Text(
-                        'Ordered Items (${order.items.length} • ${order.itemsCount} qty)',
+                        'Ordered Items (${mergedItems.length} • $totalItemQty qty)',
                         style: Theme.of(context).textTheme.titleSmall?.copyWith(
                               fontWeight: FontWeight.bold,
                             ),
                       ),
                       const SizedBox(height: 8),
-                      if (order.items.isEmpty)
+                      if (mergedItems.isEmpty)
                         Container(
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
@@ -326,31 +338,60 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                             style: const TextStyle(color: Color(0xFF4B5563)),
                           ),
                         )
-                      else
-                        ...order.items.map(
-                          (item) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFFFEDE0),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    '${item.quantity}x',
-                                    style: const TextStyle(
-                                      color: AppTheme.primaryOrange,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 12,
-                                    ),
+                      else ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF3F4F6),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'ITEM',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF4B5563),
                                   ),
                                 ),
-                                const SizedBox(width: 10),
+                              ),
+                              SizedBox(
+                                width: 48,
+                                child: Text(
+                                  'QTY',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF4B5563),
+                                  ),
+                                ),
+                              ),
+                              SizedBox(
+                                width: 78,
+                                child: Text(
+                                  'PRICE',
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF4B5563),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ...mergedItems.map(
+                          (item) => Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            child: Row(
+                              children: [
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment:
@@ -359,7 +400,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                                       Text(
                                         item.name,
                                         style: const TextStyle(
-                                          fontWeight: FontWeight.w500,
+                                          fontWeight: FontWeight.w600,
                                         ),
                                       ),
                                       if (item.hasNotes)
@@ -374,20 +415,47 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                                     ],
                                   ),
                                 ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  state.formatCurrency(
-                                    item.lineTotal,
-                                    respectHide: false,
+                                SizedBox(
+                                  width: 48,
+                                  child: Center(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFFFEDE0),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        '${item.quantity}',
+                                        style: const TextStyle(
+                                          color: AppTheme.primaryOrange,
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 12.5,
+                                        ),
+                                      ),
+                                    ),
                                   ),
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
+                                ),
+                                SizedBox(
+                                  width: 78,
+                                  child: Text(
+                                    state.formatCurrency(
+                                      item.lineTotal,
+                                      respectHide: false,
+                                    ),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
+                      ],
                     ],
                     if (_subTab == 2) ...[
                       if (mods.isEmpty)

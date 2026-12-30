@@ -1,14 +1,15 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../../core/data/mock_data.dart';
+import '../../core/data/rbac_models.dart';
 import '../../core/printing/qr_image_picker.dart';
 import '../../core/printing/receipt_printer.dart';
+import '../../core/qr/qr_encoder.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
-import 'bogo_offers_screen.dart';
 
-/// Admin Panel screen with quick management shortcuts.
+/// Admin Dashboard & Control Center with role-gated management modules.
 class AdminScreen extends StatelessWidget {
   const AdminScreen({
     super.key,
@@ -19,69 +20,148 @@ class AdminScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final modules = [
+    final state = AppStateScope.of(context);
+    final modules = <(String, IconData, Color, Color, AppPermission)>[
+      (
+        'Management Dashboard',
+        Icons.dashboard_customize_outlined,
+        const Color(0xFFDBEAFE),
+        const Color(0xFF1D4ED8),
+        AppPermission.viewDashboard,
+      ),
       (
         'Menu & Pricing',
         Icons.restaurant_menu,
         AppTheme.mintBg,
         AppTheme.mintAccent,
+        AppPermission.manageMenu,
       ),
       (
         'Combo Meals',
         Icons.fastfood_outlined,
         const Color(0xFFEDE9FE),
         const Color(0xFF7C3AED),
+        AppPermission.manageCombos,
       ),
       (
-        'Staff & Roles',
+        'Roles & Permissions',
+        Icons.admin_panel_settings_outlined,
+        const Color(0xFFE0E7FF),
+        const Color(0xFF4338CA),
+        AppPermission.manageStaffRoles,
+      ),
+      (
+        'Staff & Users',
         Icons.badge_outlined,
         AppTheme.periwinkleBg,
         AppTheme.periwinkleAccent,
+        AppPermission.manageStaffRoles,
+      ),
+      (
+        'Admin Settings',
+        Icons.settings,
+        AppTheme.pinkBg,
+        AppTheme.pinkAccent,
+        AppPermission.manageAdminSettings,
       ),
       (
         'Tax & Discounts',
         Icons.percent,
         AppTheme.amberBg,
         AppTheme.amberAccent,
+        AppPermission.manageAdminSettings,
       ),
       (
         'BOGO Offers',
         Icons.card_giftcard,
-        Color(0xFFFEE2E2),
-        Color(0xFFDC2626),
+        const Color(0xFFFEE2E2),
+        const Color(0xFFDC2626),
+        AppPermission.manageMenu,
       ),
       (
         'Reports',
         Icons.bar_chart,
         AppTheme.lavenderBg,
         AppTheme.lavenderAccent,
+        AppPermission.viewReports,
       ),
       (
         'Banquet Management',
         Icons.celebration,
         AppTheme.skyBg,
         AppTheme.skyAccent,
+        AppPermission.manageBanquet,
       ),
-      (
-        'Settings',
-        Icons.settings,
-        AppTheme.pinkBg,
-        AppTheme.pinkAccent,
-      ),
-    ];
+    ].where((m) => state.hasPermission(m.$5)).toList();
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Admin Panel',
-            style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.bold,
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Admin Dashboard',
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                    ),
+                    Text(
+                      'Signed in as ${state.currentUserName} (${state.currentUserRole})',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF6B7280),
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF3E8FF),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '${state.roles.length} Roles • ${state.staffUsers.where((u) => u.isActive).length} Staff',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.brandPlum,
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _AdminStatPill(
+                label: 'Menu Items',
+                value: '${state.menuItems.length}',
+                color: AppTheme.mintAccent,
+              ),
+              _AdminStatPill(
+                label: 'Combos',
+                value:
+                    '${state.menuItems.where((m) => m.category.toLowerCase() == 'combos').length}',
+                color: const Color(0xFF7C3AED),
+              ),
+              _AdminStatPill(
+                label: 'GST Rate',
+                value: '${state.taxPercent}%',
+                color: AppTheme.amberAccent,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
           LayoutBuilder(
             builder: (context, constraints) {
               final cols = constraints.maxWidth >= 900
@@ -97,40 +177,81 @@ class AdminScreen extends StatelessWidget {
                   mainAxisExtent: 108,
                 ),
                 itemCount: modules.length,
-            itemBuilder: (context, index) {
-              final (title, icon, bg, accent) = modules[index];
-              return InkWell(
-                borderRadius: BorderRadius.circular(14),
-                onTap: () => onOpenModule(title, icon),
-                child: Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: bg,
+                itemBuilder: (context, index) {
+                  final (title, icon, bg, accent, _) = modules[index];
+                  return InkWell(
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: accent.withAlpha(60)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Icon(icon, color: accent),
-                      Text(
-                        title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                          color: Color(0xFF1F2937),
-                        ),
+                    onTap: () => onOpenModule(title, icon),
+                    child: Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: accent.withAlpha(60)),
                       ),
-                    ],
-                  ),
-                ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Icon(icon, color: accent),
+                          Text(
+                            title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                              color: Color(0xFF1F2937),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               );
             },
-          );
-            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AdminStatPill extends StatelessWidget {
+  const _AdminStatPill({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$label: ',
+            style: const TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: color,
+            ),
           ),
         ],
       ),
@@ -140,7 +261,8 @@ class AdminScreen extends StatelessWidget {
 
 /// Interactive Settings screen for API Server URL & Outlet selection.
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.embedded = false});
+  final bool embedded;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -494,9 +616,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('API & Store Settings')),
-      body: SingleChildScrollView(
+    final body = SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -522,7 +642,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           child: Text(
                             state.isApiConnected
                                 ? 'Connected to LiveRestro API (${state.activeRestaurantName})'
-                                : 'API Offline — Running in Demo Mode',
+                                : 'API Offline — Running Locally',
                             style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
                         ),
@@ -677,146 +797,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
             const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Expanded(
-                          child: Text(
-                            'GST / Tax Rate',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 15,
-                          ),
-                        ),
-                      ),
-                      Text(
-                        '${state.taxPercent}% GST',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.brandPlum,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    state.taxRate == 0
-                        ? 'Tax exempt (0.0% CGST + 0.0% SGST)'
-                        : '${state.cgstPercent.toStringAsFixed(1)}% CGST + ${state.sgstPercent.toStringAsFixed(1)}% SGST on new & edited bills',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: Color(0xFF6B7280),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'Total GST Presets',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [0.0, 0.05, 0.12, 0.18].map((rate) {
-                      final selected = (state.taxRate - rate).abs() < 0.001;
-                      return ChoiceChip(
-                        label: Text('${(rate * 100).round()}%'),
-                        selected: selected,
-                        selectedColor: AppTheme.brandPlum,
-                        labelStyle: TextStyle(
-                          color: selected
-                              ? Colors.white
-                              : const Color(0xFF1F2937),
-                          fontWeight: FontWeight.w600,
-                        ),
-                        onSelected: (_) => state.setTaxRate(rate),
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'CGST %',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [0.0, 0.025, 0.06, 0.09].map((r) {
-                      final selected = (state.cgstRate - r).abs() < 0.001;
-                      return ChoiceChip(
-                        label: Text('${(r * 100).toStringAsFixed(r == 0.025 ? 1 : 0)}%'),
-                        selected: selected,
-                        selectedColor: AppTheme.brandPlum,
-                        labelStyle: TextStyle(
-                          color: selected
-                              ? Colors.white
-                              : const Color(0xFF1F2937),
-                          fontWeight: FontWeight.w600,
-                        ),
-                        onSelected: (_) => state.setCgstSgst(cgst: r),
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'SGST %',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [0.0, 0.025, 0.06, 0.09].map((r) {
-                      final selected = (state.sgstRate - r).abs() < 0.001;
-                      return ChoiceChip(
-                        label: Text('${(r * 100).toStringAsFixed(r == 0.025 ? 1 : 0)}%'),
-                        selected: selected,
-                        selectedColor: AppTheme.brandPlum,
-                        labelStyle: TextStyle(
-                          color: selected
-                              ? Colors.white
-                              : const Color(0xFF1F2937),
-                          fontWeight: FontWeight.w600,
-                        ),
-                        onSelected: (_) => state.setCgstSgst(sgst: r),
-                      );
-                    }).toList(),
-                  ),
-                ],
-              ),
-            ),
-            ),
-            const SizedBox(height: 12),
-            Card(
-              child: ListTile(
-                leading: const Icon(
-                  Icons.card_giftcard,
-                  color: Color(0xFFDC2626),
-                ),
-                title: const Text(
-                  'BOGO Offers',
-                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
-                ),
-                subtitle: Text(
-                  state.bogoOffers.isEmpty
-                      ? 'Configure items eligible for Buy X Get Y offers'
-                      : '${state.bogoOffers.length} offer(s) configured',
-                  style: const TextStyle(fontSize: 12.5),
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => const BogoOffersScreen(),
-                  ),
-                ),
-              ),
-            ),
             const SizedBox(height: 12),
             Card(
               child: Padding(
@@ -1229,7 +1209,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
         ),
-      ),
+      );
+    if (widget.embedded) return body;
+    return Scaffold(
+      appBar: AppBar(title: const Text('API & Store Settings')),
+      body: body,
     );
   }
 }
@@ -1251,6 +1235,7 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
   late final TextEditingController _gstinCtrl;
   late final TextEditingController _fssaiCtrl;
   late final TextEditingController _footerCtrl;
+  late final TextEditingController _upiCtrl;
   bool _uploadingQr = false;
 
   @override
@@ -1263,6 +1248,7 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
     _gstinCtrl = TextEditingController(text: widget.state.restaurantGstin);
     _fssaiCtrl = TextEditingController(text: widget.state.restaurantFssai);
     _footerCtrl = TextEditingController(text: widget.state.restaurantFooter);
+    _upiCtrl = TextEditingController(text: widget.state.merchantUpiId);
   }
 
   @override
@@ -1274,6 +1260,7 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
     _gstinCtrl.dispose();
     _fssaiCtrl.dispose();
     _footerCtrl.dispose();
+    _upiCtrl.dispose();
     super.dispose();
   }
 
@@ -1393,6 +1380,50 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
                 isDense: true,
               ),
             ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _upiCtrl,
+              onChanged: (v) {
+                widget.state.setRestaurantProfile(upiId: v);
+                setState(() {});
+              },
+              decoration: const InputDecoration(
+                labelText: 'Merchant UPI ID (Exact-Amount Bill QR)',
+                hintText: 'e.g., merchant@okicici',
+                helperText: 'Automatically generates UPI QR with exact bill total',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            if (_upiCtrl.text.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  RealQrCodeWidget(
+                    data: BillMath.buildUpiUri(
+                      upiId: _upiCtrl.text.trim(),
+                      merchantName: _nameCtrl.text.trim().isEmpty
+                          ? widget.state.activeRestaurantName
+                          : _nameCtrl.text.trim(),
+                      amount: 100,
+                      billNumber: 'PREVIEW',
+                    ),
+                    size: 56,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Live UPI QR active for ${_upiCtrl.text.trim()} (prints exact total on every bill & split)',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF15803D),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(12),
@@ -1518,6 +1549,7 @@ class _RestaurantProfileCardState extends State<_RestaurantProfileCard> {
                     gstin: _gstinCtrl.text,
                     fssai: _fssaiCtrl.text,
                     footer: _footerCtrl.text,
+                    upiId: _upiCtrl.text,
                   );
                   showAppToast(context, 'Restaurant details saved');
                 },

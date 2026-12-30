@@ -51,6 +51,18 @@ enum PaymentMethodType {
   final String label;
 }
 
+double _asDouble(dynamic v) =>
+    v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
+
+int _asInt(dynamic v, [int fallback = 0]) =>
+    v is num ? v.toInt() : (int.tryParse('${v ?? ''}') ?? fallback);
+
+int? _asIntOrNull(dynamic v) {
+  if (v == null) return null;
+  if (v is num) return v.toInt();
+  return int.tryParse('$v');
+}
+
 class OrderLineItem {
   const OrderLineItem({
     required this.name,
@@ -109,15 +121,10 @@ class OrderLineItem {
           .toList();
     }
     return OrderLineItem(
-      itemId: (i['item_id'] as num?)?.toInt() ?? (i['id'] as num?)?.toInt(),
+      itemId: _asIntOrNull(i['item_id'] ?? i['id']),
       name: (i['name'] ?? i['ItemName'] ?? i['item_name'] ?? 'Item').toString(),
-      quantity: (i['quantity'] as num?)?.toInt() ??
-          (i['qty'] as num?)?.toInt() ??
-          1,
-      unitPrice: (i['unit_price'] as num?)?.toDouble() ??
-          (i['price'] as num?)?.toDouble() ??
-          (i['Price'] as num?)?.toDouble() ??
-          0.0,
+      quantity: _asInt(i['quantity'] ?? i['qty'], 1),
+      unitPrice: _asDouble(i['unit_price'] ?? i['price'] ?? i['Price']),
       modifications: mods,
       specialInstructions:
           (i['special_instructions'] ?? i['notes'] ?? '').toString(),
@@ -185,6 +192,7 @@ class OrderRecord {
     required this.id,
     this.billId,
     this.orderId,
+    this.tableId,
     required this.billNumber,
     required this.tableName,
     required this.customerName,
@@ -208,11 +216,13 @@ class OrderRecord {
     this.isKotSent = false,
     this.isCancelled = false,
     this.splitPayments = const [],
+    this.dailyTokenNumber,
   });
 
   final String id;
   final int? billId;
   final int? orderId;
+  final int? tableId;
   final String billNumber;
   final String tableName;
   final String customerName;
@@ -236,10 +246,12 @@ class OrderRecord {
   final bool isKotSent;
   final bool isCancelled;
   final List<Map<String, dynamic>> splitPayments;
+  final int? dailyTokenNumber;
 
   String get displayKot => kotNumber.isNotEmpty ? kotNumber : 'KOT-$billNumber';
 
   String get displayToken {
+    if ((dailyTokenNumber ?? 0) > 0) return '$dailyTokenNumber';
     if ((orderId ?? 0) > 0) return '$orderId';
     final m = RegExp(r'\d+').firstMatch(billNumber);
     return m != null ? m.group(0)! : billNumber;
@@ -349,8 +361,9 @@ class OrderRecord {
         .map(OrderLineItem.fromJson)
         .toList();
 
-    final parsedBillId = (json['bill_id'] as num?)?.toInt();
-    final parsedOrderId = (json['order_id'] as num?)?.toInt();
+    final parsedBillId = _asIntOrNull(json['bill_id']);
+    final parsedOrderId = _asIntOrNull(json['order_id']);
+    final parsedTableId = _asIntOrNull(json['table_id']);
     final rawId = (json['id'] ?? '').toString();
     final resolvedId = rawId.isNotEmpty
         ? rawId
@@ -358,16 +371,19 @@ class OrderRecord {
             ? 'BILL-$parsedBillId'
             : (parsedOrderId != null ? 'ORD-$parsedOrderId' : ''));
 
-    final cgst = (json['cgst'] as num?)?.toDouble() ?? 0.0;
-    final sgst = (json['sgst'] as num?)?.toDouble() ?? 0.0;
-    final tax = (json['tax'] as num?)?.toDouble() ??
-        (json['tax_amount'] as num?)?.toDouble() ??
-        (cgst + sgst);
+    final cgst = _asDouble(json['cgst']);
+    final sgst = _asDouble(json['sgst']);
+    final tax = json['tax'] != null
+        ? _asDouble(json['tax'])
+        : (json['tax_amount'] != null
+            ? _asDouble(json['tax_amount'])
+            : (cgst + sgst));
 
     return OrderRecord(
       id: resolvedId,
       billId: parsedBillId,
       orderId: parsedOrderId,
+      tableId: parsedTableId,
       billNumber: (json['bill_number'] ??
               json['order_number'] ??
               (resolvedId.isNotEmpty ? resolvedId : ''))
@@ -393,13 +409,10 @@ class OrderRecord {
                           : (bucket == BillBucket.hold ? 'Hold' : 'Open')))))
           .toString(),
       paymentMethod: paymentMethod,
-      itemsCount: (json['items_count'] as num?)?.toInt() ??
-          (json['total_items'] as num?)?.toInt() ??
+      itemsCount: _asIntOrNull(json['items_count'] ?? json['total_items']) ??
           items.fold<int>(0, (s, i) => s + i.quantity),
-      subtotal: (json['subtotal'] as num?)?.toDouble() ?? 0.0,
-      discount: (json['discount'] as num?)?.toDouble() ??
-          (json['discount_amount'] as num?)?.toDouble() ??
-          0.0,
+      subtotal: _asDouble(json['subtotal']),
+      discount: _asDouble(json['discount'] ?? json['discount_amount']),
       tax: tax,
       createdAt: DateTime.tryParse(
             (json['created_at'] ?? '').toString().replaceFirst(' ', 'T'),
@@ -431,6 +444,7 @@ class OrderRecord {
   }
 
   OrderRecord copyWith({
+    String? tableName,
     BillBucket? bucket,
     String? statusLabel,
     PaymentMethodType? paymentMethod,
@@ -448,13 +462,15 @@ class OrderRecord {
     bool? isKotSent,
     bool? isCancelled,
     List<Map<String, dynamic>>? splitPayments,
+    int? dailyTokenNumber,
   }) {
     return OrderRecord(
       id: id,
       billId: billId,
       orderId: orderId,
+      tableId: tableId,
       billNumber: billNumber,
-      tableName: tableName,
+      tableName: tableName ?? this.tableName,
       customerName: customerName,
       customerPhone: customerPhone,
       orderType: orderType,
@@ -476,7 +492,37 @@ class OrderRecord {
       isKotSent: isKotSent ?? this.isKotSent,
       isCancelled: isCancelled ?? this.isCancelled,
       splitPayments: splitPayments ?? this.splitPayments,
+      dailyTokenNumber: dailyTokenNumber ?? this.dailyTokenNumber,
     );
+  }
+}
+
+/// Shared paise-only bill roundoff and NPCI UPI QR payload helpers.
+class BillMath {
+  BillMath._();
+
+  /// Rounds fractional paise ONLY to the nearest whole rupee (|roundOff| <= 0.50).
+  static ({double roundOff, double grandTotal}) roundOffPaise(double rawTotal) {
+    final safe = rawTotal < 0 ? 0.0 : rawTotal;
+    final rounded = safe.roundToDouble();
+    final diff = double.parse((rounded - safe).toStringAsFixed(2));
+    return (roundOff: diff, grandTotal: rounded);
+  }
+
+  /// Builds a dynamic UPI Intent URI pre-filled with exact bill amount.
+  static String buildUpiUri({
+    required String upiId,
+    required String merchantName,
+    required double amount,
+    required String billNumber,
+  }) {
+    final pa = Uri.encodeComponent(upiId.trim());
+    final pn = Uri.encodeComponent(
+      merchantName.trim().isEmpty ? 'LiveRestro POS' : merchantName.trim(),
+    );
+    final am = amount.toStringAsFixed(2);
+    final tn = Uri.encodeComponent('Bill $billNumber');
+    return 'upi://pay?pa=$pa&pn=$pn&am=$am&cu=INR&tn=$tn';
   }
 }
 
@@ -596,10 +642,10 @@ class HeldCartOrder {
     final rawItems = (json['items'] as List?) ?? const [];
     return HeldCartOrder(
       id: (json['id'] ?? '').toString(),
-      outletId: (json['outlet_id'] as num?)?.toInt() ?? 79,
-      tableId: (json['table_id'] as num?)?.toInt() ?? 0,
+      outletId: _asInt(json['outlet_id'], 79),
+      tableId: _asInt(json['table_id'], 0),
       tableName: (json['table_name'] ?? 'Table').toString(),
-      guestCount: (json['guest_count'] as num?)?.toInt() ?? 1,
+      guestCount: _asInt(json['guest_count'], 1),
       heldBy: (json['held_by'] ?? json['staff_name'] ?? 'Staff').toString(),
       heldAt: DateTime.tryParse(
             (json['held_at'] ?? '').toString().replaceFirst(' ', 'T'),
@@ -649,9 +695,7 @@ class QrOrder {
           (json['table_name'] ?? json['table_number'] ?? 'QR Table').toString(),
       customerName: (json['customer_name'] ?? 'QR Guest').toString(),
       itemsSummary: summary,
-      amount: (json['amount'] as num?)?.toDouble() ??
-          (json['total'] as num?)?.toDouble() ??
-          0.0,
+      amount: _asDouble(json['amount'] ?? json['total']),
       receivedAt: (json['received_at'] ?? fallbackTime).toString(),
     );
   }
@@ -744,7 +788,7 @@ class MockData {
         subtotal: 1420,
         discount: 100,
         tax: 66,
-        createdAt: today.add(const Duration(hours: 11, minutes: 20)),
+        createdAt: now.subtract(const Duration(minutes: 90)),
         items: const [
           OrderLineItem(name: 'Paneer Tikka', quantity: 2, unitPrice: 320),
           OrderLineItem(name: 'Butter Chicken', quantity: 1, unitPrice: 410),
@@ -767,7 +811,7 @@ class MockData {
         subtotal: 640,
         discount: 0,
         tax: 32,
-        createdAt: today.add(const Duration(hours: 12, minutes: 5)),
+        createdAt: now.subtract(const Duration(minutes: 60)),
         items: const [
           OrderLineItem(name: 'Dal Makhani', quantity: 1, unitPrice: 280),
           OrderLineItem(name: 'Masala Chaas', quantity: 2, unitPrice: 180),
@@ -789,7 +833,7 @@ class MockData {
         subtotal: 1180,
         discount: 80,
         tax: 55,
-        createdAt: today.add(const Duration(hours: 12, minutes: 35)),
+        createdAt: now.subtract(const Duration(minutes: 45)),
         items: const [
           OrderLineItem(name: 'Veg Biryani', quantity: 2, unitPrice: 310),
           OrderLineItem(name: 'Dal Makhani', quantity: 2, unitPrice: 280),
@@ -810,7 +854,7 @@ class MockData {
         subtotal: 1850,
         discount: 150,
         tax: 85,
-        createdAt: today.add(const Duration(hours: 13, minutes: 10)),
+        createdAt: now.subtract(const Duration(minutes: 30)),
         items: const [
           OrderLineItem(name: 'Butter Chicken', quantity: 2, unitPrice: 410),
           OrderLineItem(name: 'Paneer Tikka', quantity: 2, unitPrice: 320),
@@ -832,7 +876,7 @@ class MockData {
         subtotal: 980,
         discount: 0,
         tax: 49,
-        createdAt: today.add(const Duration(hours: 13, minutes: 25)),
+        createdAt: now.subtract(const Duration(minutes: 25)),
         items: const [
           OrderLineItem(name: 'Veg Biryani', quantity: 2, unitPrice: 310),
           OrderLineItem(name: 'Masala Chaas', quantity: 2, unitPrice: 180),
@@ -853,7 +897,7 @@ class MockData {
         subtotal: 420,
         discount: 0,
         tax: 0,
-        createdAt: today.add(const Duration(hours: 13, minutes: 30)),
+        createdAt: now.subtract(const Duration(minutes: 15)),
         isComplimentary: true,
       ),
       OrderRecord(
@@ -869,7 +913,7 @@ class MockData {
         subtotal: 510,
         discount: 0,
         tax: 0,
-        createdAt: today.add(const Duration(hours: 13, minutes: 40)),
+        createdAt: now.subtract(const Duration(minutes: 10)),
         isCancelled: true,
       ),
       OrderRecord(

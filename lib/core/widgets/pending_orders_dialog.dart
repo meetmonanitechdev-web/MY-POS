@@ -22,7 +22,7 @@ class PendingOrdersDialog extends StatelessWidget {
           children: [
             Container(
               width: double.infinity,
-              color: AppTheme.primaryOrange,
+              color: AppTheme.brandPlum,
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
               child: Row(
                 children: [
@@ -98,15 +98,14 @@ class PendingOrdersDialog extends StatelessWidget {
                                       vertical: 3,
                                     ),
                                     decoration: BoxDecoration(
-                                      color:
-                                          AppTheme.primaryOrange.withAlpha(28),
+                                      color: AppTheme.brandPlum.withAlpha(28),
                                       borderRadius: BorderRadius.circular(8),
                                     ),
                                     child: Text(
                                       '${qr.id} • ${qr.tableName}',
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
-                                        color: AppTheme.primaryOrange,
+                                        color: AppTheme.brandPlum,
                                         fontWeight: FontWeight.bold,
                                         fontSize: 12,
                                       ),
@@ -160,7 +159,7 @@ class PendingOrdersDialog extends StatelessWidget {
                                 const SizedBox(width: 4),
                                 FilledButton(
                                   style: FilledButton.styleFrom(
-                                    backgroundColor: AppTheme.primaryOrange,
+                                    backgroundColor: AppTheme.brandPlum,
                                     visualDensity: VisualDensity.compact,
                                   ),
                                   onPressed: () => state.acceptQrOrder(qr.id),

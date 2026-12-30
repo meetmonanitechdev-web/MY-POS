@@ -47,7 +47,7 @@ class _LiveRestroAppState extends State<LiveRestroApp> {
       child: ListenableBuilder(
         listenable: _appState,
         builder: (context, _) => MaterialApp(
-          title: 'LiveRestro',
+          title: 'LiveRestro POS',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.lightTheme(),
           home: _appState.isAuthenticated

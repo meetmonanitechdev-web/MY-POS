@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/api/live_restro_api.dart';
 import '../../core/data/mock_data.dart';
 import '../../core/state/app_state.dart';
@@ -424,8 +425,14 @@ class PosCartPanel extends StatelessWidget {
                   child: TextField(
                     controller: customerPhoneCtrl,
                     keyboardType: TextInputType.phone,
+                    maxLength: 10,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(10),
+                    ],
                     decoration: const InputDecoration(
                       labelText: 'Mobile number',
+                      counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
@@ -467,8 +474,14 @@ class PosCartPanel extends StatelessWidget {
                   child: TextField(
                     controller: customerPhoneCtrl,
                     keyboardType: TextInputType.phone,
+                    maxLength: 10,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(10),
+                    ],
                     decoration: const InputDecoration(
                       labelText: 'Phone',
+                      counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
@@ -1753,9 +1766,15 @@ class _LoyaltyDialogState extends State<_LoyaltyDialog> {
             controller: _phoneCtrl,
             autofocus: true,
             keyboardType: TextInputType.phone,
+            maxLength: 10,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(10),
+            ],
             decoration: const InputDecoration(
               labelText: 'Member Phone Number',
               hintText: 'e.g. 9876543210',
+              counterText: '',
               border: OutlineInputBorder(),
               isDense: true,
             ),

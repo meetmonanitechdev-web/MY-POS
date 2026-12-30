@@ -1,20 +1,26 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../features/admin/access_management_dialog.dart';
+import '../../features/admin/admin_management_portal.dart';
 import '../../features/admin/admin_modules.dart';
+import '../../features/admin/admin_operations_pages.dart';
 import '../../features/admin/admin_screens.dart';
 import '../../features/admin/bogo_offers_screen.dart';
 import '../../features/admin/combos_page.dart';
 import '../../features/admin/menu_management_screen.dart';
+import '../../features/admin/printer_server_page.dart';
+import '../../features/auth/user_profile_page.dart';
 import '../../features/bills/bills_screen.dart';
 import '../../features/dashboard/dashboard_screen.dart';
 import '../../features/kitchen/kitchen_screen.dart';
 import '../../features/order_details/order_details_screen.dart';
 import '../../features/orders/new_order_screen.dart';
+import '../data/rbac_models.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'app_drawer.dart';
 import 'app_toast.dart';
-import 'order_detail_sheet.dart';
 import 'pending_orders_dialog.dart';
 
 /// Main responsive shell containing Top AppBar, Sidebar Drawer, and 5-item Bottom Nav.
@@ -29,6 +35,10 @@ class _AppShellState extends State<AppShell> {
   int _bottomNavIndex = 0;
   int _billsInitialTab = 0;
   int _lastNoticeSeq = 0;
+  bool _isAdminMode = false;
+  bool _initializedEntryMode = false;
+  bool _showAdminSplash = false;
+  int _adminTabIndex = 0;
   String? _activeAdminModule;
   final List<int> _tabHistory = [0];
   bool Function()? _ordersBackHandler;
@@ -37,6 +47,13 @@ class _AppShellState extends State<AppShell> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final state = AppStateScope.of(context);
+    if (!_initializedEntryMode) {
+      _initializedEntryMode = true;
+      _isAdminMode = state.initialAdminDashboard;
+      if (_isAdminMode) {
+        state.setKitchenSectionActive(false);
+      }
+    }
     if (state.liveNoticeSeq > _lastNoticeSeq) {
       _lastNoticeSeq = state.liveNoticeSeq;
       final msg = state.latestLiveNotice;
@@ -63,14 +80,26 @@ class _AppShellState extends State<AppShell> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => switch (title) {
+          'Management Dashboard' => Scaffold(
+              appBar: AppBar(title: const Text('Management Dashboard')),
+              body: const DashboardScreen(),
+            ),
           'Menu & Pricing' => const MenuPricingScreen(),
           'Combo Meals' => const CombosPage(),
+          'Roles & Permissions' => Scaffold(
+              appBar: AppBar(title: const Text('Roles & Permissions')),
+              body: PortalRolesManagementView(state: AppStateScope.of(context)),
+            ),
+          'Staff & Users' => Scaffold(
+              appBar: AppBar(title: const Text('Staff & Users')),
+              body: PortalStaffManagementView(state: AppStateScope.of(context)),
+            ),
           'Staff & Roles' => const StaffRolesScreen(),
           'Tax & Discounts' => const TaxDiscountsScreen(),
           'Reports' => const ReportsScreen(),
           'Banquet Management' => const BanquetManagementScreen(),
           'BOGO Offers' => const BogoOffersScreen(),
-          'Settings' => const SettingsScreen(),
+          'Admin Settings' || 'Settings' => const SettingsScreen(),
           _ => const SettingsScreen(),
         },
       ),
@@ -85,7 +114,50 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
+  Future<void> _openAdminPortalWithPin() async {
+    final state = AppStateScope.of(context);
+    if (!state.isAdminUser) {
+      showAppToast(
+        context,
+        'Admin dashboard is restricted to Admin accounts',
+        isError: true,
+      );
+      return;
+    }
+    if (_isAdminMode) return;
+    final verified = await showAccessManagementPinDialog(context, state);
+    if (!verified || !mounted) return;
+    setState(() {
+      _showAdminSplash = true;
+      _isAdminMode = true;
+      _adminTabIndex = 0;
+      _activeAdminModule = null;
+    });
+    state.setKitchenSectionActive(false);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (mounted) {
+      setState(() => _showAdminSplash = false);
+    }
+  }
+
+  Future<void> _exitAdminMode() async {
+    setState(() {
+      _showAdminSplash = true;
+      _isAdminMode = false;
+      _activeAdminModule = null;
+      _bottomNavIndex = 0;
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (mounted) {
+      setState(() => _showAdminSplash = false);
+    }
+  }
+
   void _selectNavTab(int index, {int? billsTab, bool recordHistory = true}) {
+    if (index == 4) {
+      _openAdminPortalWithPin();
+      return;
+    }
     setState(() {
       _activeAdminModule = null;
       if (billsTab != null) {
@@ -102,6 +174,14 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _handleSystemBack() {
+    if (_isAdminMode) {
+      if (_adminTabIndex != 0) {
+        setState(() => _adminTabIndex = 0);
+        return;
+      }
+      _exitAdminMode();
+      return;
+    }
     if (_bottomNavIndex == 4 && _activeAdminModule != null) {
       setState(() => _activeAdminModule = null);
       return;
@@ -142,95 +222,65 @@ class _AppShellState extends State<AppShell> {
         _openModule('Banquet Management', Icons.celebration);
       case DrawerDestination.kitchenDisplay:
         _selectNavTab(3);
-      case DrawerDestination.adminPanel:
-        _selectNavTab(4);
-      case DrawerDestination.settings:
-        _openModule('Settings', Icons.settings);
+      case DrawerDestination.holdOrders:
+        _selectNavTab(1, billsTab: 2);
+      case DrawerDestination.profile:
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const UserProfilePage()),
+        );
     }
   }
 
-  void _showSearchDialog(AppState state) {
-    showDialog<void>(
-      context: context,
-      builder: (context) {
-        var query = '';
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final matches = state.allOrders.where((o) {
-              if (query.trim().isEmpty) return true;
-              final q = query.toLowerCase();
-              return o.billNumber.toLowerCase().contains(q) ||
-                  o.tableName.toLowerCase().contains(q) ||
-                  o.customerName.toLowerCase().contains(q);
-            }).take(6).toList();
-
-            return AlertDialog(
-              insetPadding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-              title: const Text('Quick Search'),
-              content: SizedBox(
-                width: 360,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextField(
-                      autofocus: true,
-                      decoration: const InputDecoration(
-                        hintText: 'Bill #, table, or guest name...',
-                        prefixIcon: Icon(Icons.search),
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      onChanged: (value) => setDialogState(() => query = value),
-                    ),
-                    const SizedBox(height: 12),
-                    if (matches.isEmpty)
-                      const Text('No matching orders found.')
-                    else
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 260),
-                        child: SingleChildScrollView(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: matches
-                                .map(
-                                  (o) => ListTile(
-                                    dense: true,
-                                    contentPadding: EdgeInsets.zero,
-                                    onTap: () {
-                                      Navigator.of(context).pop();
-                                      showOrderDetailSheet(this.context, o);
-                                    },
-                                    title:
-                                        Text('${o.billNumber} • ${o.tableName}'),
-                                    subtitle:
-                                        Text('${o.customerName} • ${o.statusLabel}'),
-                                    trailing: Text(
-                                      state.formatCurrency(
-                                        o.total,
-                                        respectHide: false,
-                                      ),
-                                    ),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Close'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
+  void _handleAdminDrawerDestination(AdminSidebarDestination dest) {
+    switch (dest) {
+      case AdminSidebarDestination.dashboard:
+        setState(() {
+          _activeAdminModule = null;
+          _adminTabIndex = 0;
+        });
+      case AdminSidebarDestination.roles:
+        setState(() {
+          _activeAdminModule = null;
+          _adminTabIndex = 1;
+        });
+      case AdminSidebarDestination.staff:
+        setState(() {
+          _activeAdminModule = null;
+          _adminTabIndex = 2;
+        });
+      case AdminSidebarDestination.reportsAnalytics:
+        setState(() {
+          _activeAdminModule = null;
+          _adminTabIndex = 3;
+        });
+      case AdminSidebarDestination.settings:
+        setState(() {
+          _activeAdminModule = null;
+          _adminTabIndex = 4;
+        });
+      case AdminSidebarDestination.printerServer:
+        setState(() => _activeAdminModule = 'Printer Server');
+      case AdminSidebarDestination.menu:
+        setState(() => _activeAdminModule = 'Menu');
+      case AdminSidebarDestination.combos:
+        setState(() => _activeAdminModule = 'Combo Meals');
+      case AdminSidebarDestination.bogo:
+        setState(() => _activeAdminModule = 'BOGO Offers');
+      case AdminSidebarDestination.banquet:
+        setState(() => _activeAdminModule = 'Banquet Management');
+      case AdminSidebarDestination.zoneTables:
+        setState(() => _activeAdminModule = 'Zone & Tables');
+      case AdminSidebarDestination.loyaltyProgram:
+        setState(() => _activeAdminModule = 'Loyalty Program');
+      case AdminSidebarDestination.expenses:
+        setState(() => _activeAdminModule = 'Expenses');
+      case AdminSidebarDestination.auditLogs:
+        setState(() => _activeAdminModule = 'Audit Logs');
+      case AdminSidebarDestination.logs:
+        setState(() => _activeAdminModule = 'Logs');
+      case AdminSidebarDestination.backToPos:
+        _exitAdminMode();
+    }
   }
 
   void _showLogoutNotice() {
@@ -239,7 +289,37 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext context) {
+    if (_showAdminSplash) {
+      return Scaffold(
+        backgroundColor: Colors.white,
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Image.asset(
+                'assets/images/logo.png',
+                height: 54,
+                fit: BoxFit.contain,
+                semanticLabel: 'LiveRestro POS',
+              ),
+              const SizedBox(height: 14),
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.4,
+                  color: AppTheme.brandPlum,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     final state = AppStateScope.of(context);
+    if (_isAdminMode && !state.isAdminUser) {
+      _isAdminMode = false;
+    }
     final pendingCount = state.pendingQrOrders.length;
 
     final pages = [
@@ -273,134 +353,176 @@ class _AppShellState extends State<AppShell> {
             toolbarHeight: 60,
             leadingWidth: 42,
             titleSpacing: 0,
-            title: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text.rich(
-                    TextSpan(
-                      style: TextStyle(
-                        fontSize: 19,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.4,
-                      ),
-                      children: [
-                        TextSpan(
-                          text: 'Live',
-                          style: TextStyle(color: Color(0xFF111827)),
-                        ),
-                        TextSpan(
-                          text: 'Restro',
-                          style: TextStyle(color: AppTheme.brandPlum),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: (state.isOnline
-                              ? AppTheme.onlineGreen
-                              : AppTheme.offlineRed)
-                          .withAlpha(24),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.circle,
-                          size: 7,
-                          color: state.isOnline
-                              ? AppTheme.onlineGreen
-                              : AppTheme.offlineRed,
-                        ),
-                        const SizedBox(width: 3),
-                        Text(
-                          state.isOnline ? 'Online' : 'Offline',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            color: state.isOnline
-                                ? AppTheme.onlineGreen
-                                : AppTheme.offlineRed,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
+            title: Image.asset(
+              'assets/images/logo.png',
+              height: 24,
+              fit: BoxFit.contain,
+              semanticLabel: 'LiveRestro',
             ),
             actions: [
-              IconButton(
-                tooltip: 'Search',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                icon: const Icon(Icons.search, size: 20),
-                onPressed: () => _showSearchDialog(state),
-              ),
-              IconButton(
-                tooltip: 'Pending Orders (QR)',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                onPressed: () {
-                  showDialog<void>(
-                    context: context,
-                    builder: (_) => const PendingOrdersDialog(),
-                  );
-                },
-                icon: Badge(
-                  isLabelVisible: pendingCount > 0,
-                  backgroundColor: AppTheme.primaryOrange,
-                  label: Text('$pendingCount'),
-                  child: const Icon(Icons.notifications_outlined, size: 20),
+              if (!_isAdminMode) ...[
+                SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: IconButton(
+                    tooltip: 'Pending Orders (QR)',
+                    padding: EdgeInsets.zero,
+                    onPressed: () {
+                      showDialog<void>(
+                        context: context,
+                        builder: (_) => const PendingOrdersDialog(),
+                      );
+                    },
+                    icon: Badge(
+                      isLabelVisible: pendingCount > 0,
+                      backgroundColor: AppTheme.brandPlum,
+                      label: Text('$pendingCount'),
+                      child: const Icon(Icons.notifications_outlined,
+                          size: 21, color: Color(0xFF374151)),
+                    ),
+                  ),
                 ),
-              ),
-              Tooltip(
-                message: state.soundEnabled
-                    ? 'Kitchen voice active'
-                    : 'Kitchen voice muted',
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: state.soundEnabled
+                      ? 'Kitchen voice active'
+                      : 'Kitchen voice muted',
                   child: Container(
-                    padding: const EdgeInsets.all(5),
+                    width: 34,
+                    height: 34,
                     decoration: BoxDecoration(
                       color: state.soundEnabled
                           ? const Color(0xFFDCFCE7)
                           : const Color(0xFFFEE2E2),
                       shape: BoxShape.circle,
                     ),
-                    child: Icon(
-                      state.soundEnabled
-                          ? Icons.volume_up_rounded
-                          : Icons.volume_off_rounded,
-                      size: 18,
-                      color: state.soundEnabled
-                          ? const Color(0xFF15803D)
-                          : const Color(0xFFDC2626),
+                    child: Center(
+                      child: Icon(
+                        state.soundEnabled
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_off_rounded,
+                        size: 19,
+                        color: state.soundEnabled
+                            ? const Color(0xFF15803D)
+                            : const Color(0xFFDC2626),
+                      ),
                     ),
                   ),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Logout',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                onPressed: _showLogoutNotice,
-                icon: const Icon(Icons.logout_rounded, size: 20),
+                const SizedBox(width: 8),
+              ],
+              if (_isAdminMode)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF047857),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 8),
+                      minimumSize: const Size(0, 38),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: _exitAdminMode,
+                    icon: const Icon(Icons.point_of_sale, size: 17),
+                    label: const Text('POS',
+                        style: TextStyle(
+                            fontSize: 13.5, fontWeight: FontWeight.w800)),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(right: 10),
+                child: PopupMenuButton<String>(
+                  tooltip: 'Account',
+                  offset: const Offset(0, 44),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  onSelected: (value) {
+                    if (value == 'profile') {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const UserProfilePage(),
+                        ),
+                      );
+                    } else if (value == 'logout') {
+                      _showLogoutNotice();
+                    }
+                  },
+                  itemBuilder: (context) => [
+                    const PopupMenuItem<String>(
+                      value: 'profile',
+                      child: Row(
+                        children: [
+                          Icon(Icons.person_outline_rounded,
+                              size: 19, color: Color(0xFF374151)),
+                          SizedBox(width: 10),
+                          Text('My Profile',
+                              style: TextStyle(
+                                  fontSize: 13.5, fontWeight: FontWeight.w600)),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuDivider(height: 1),
+                    const PopupMenuItem<String>(
+                      value: 'logout',
+                      child: Row(
+                        children: [
+                          Icon(Icons.logout_rounded,
+                              size: 19, color: Color(0xFFDC2626)),
+                          SizedBox(width: 10),
+                          Text('Logout',
+                              style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFFDC2626))),
+                        ],
+                      ),
+                    ),
+                  ],
+                  child: () {
+                    final rawPhoto = state.currentUserPhotoBase64.isNotEmpty
+                        ? state.currentUserPhotoBase64
+                        : state.userPhotoForPhone(state.currentUserPhone);
+                    ImageProvider? avatarImg;
+                    if (rawPhoto.trim().isNotEmpty) {
+                      try {
+                        avatarImg = MemoryImage(base64Decode(rawPhoto.trim()));
+                      } catch (_) {}
+                    }
+                    final initials = state.currentUserName
+                        .trim()
+                        .split(RegExp(r'\s+'))
+                        .where((s) => s.isNotEmpty)
+                        .take(2)
+                        .map((s) => s[0].toUpperCase())
+                        .join();
+                    return CircleAvatar(
+                      radius: 19,
+                      backgroundColor: const Color(0xFFEDE9FE),
+                      backgroundImage: avatarImg,
+                      child: avatarImg == null
+                          ? Text(
+                              initials.isEmpty ? 'AD' : initials,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: AppTheme.brandPlum,
+                              ),
+                            )
+                          : null,
+                    );
+                  }(),
+                ),
               ),
             ],
           ),
           drawer: AppSidebarDrawer(
+            isAdminMode: _isAdminMode,
             onSelectDestination: _handleDrawerDestination,
+            onSelectAdminDestination: _handleAdminDrawerDestination,
             onLogout: _showLogoutNotice,
           ),
           body: Column(
@@ -442,54 +564,160 @@ class _AppShellState extends State<AppShell> {
                     ],
                   ),
                 ),
-              Expanded(child: pages[_bottomNavIndex]),
-            ],
-          ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _bottomNavIndex,
-            onDestinationSelected: (index) => _selectNavTab(index),
-            destinations: [
-              const NavigationDestination(
-                icon: Icon(Icons.dashboard_outlined),
-                selectedIcon: Icon(Icons.dashboard),
-                label: 'Dashboard',
-              ),
-              const NavigationDestination(
-                icon: Icon(Icons.receipt_long_outlined),
-                selectedIcon: Icon(Icons.receipt_long),
-                label: 'Bills',
-              ),
-              NavigationDestination(
-                icon: Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: const BoxDecoration(
-                    color: AppTheme.primaryOrange,
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.add, color: Colors.white, size: 22),
-                ),
-                selectedIcon: Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: const BoxDecoration(
-                    color: AppTheme.primaryOrange,
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.add, color: Colors.white, size: 22),
-                ),
-                label: 'New Order',
-              ),
-              const NavigationDestination(
-                icon: Icon(Icons.soup_kitchen_outlined),
-                selectedIcon: Icon(Icons.soup_kitchen),
-                label: 'Kitchen',
-              ),
-              const NavigationDestination(
-                icon: Icon(Icons.admin_panel_settings_outlined),
-                selectedIcon: Icon(Icons.admin_panel_settings),
-                label: 'Admin',
+              Expanded(
+                child: () {
+                  if (_isAdminMode) {
+                    if (_activeAdminModule != null) {
+                      return switch (_activeAdminModule) {
+                        'Zone & Tables' =>
+                          PortalZonesTablesView(state: state),
+                        'Menu' => const MenuManagementScreen(),
+                        'Combo Meals' => const CombosPage(),
+                        'BOGO Offers' => const BogoOffersScreen(),
+                        'Banquet Management' =>
+                          const BanquetManagementScreen(),
+                        'Loyalty Program' =>
+                          const LoyaltyProgramPage(embedded: true),
+                        'Expenses' =>
+                          const ExpenseManagementPage(embedded: true),
+                        'Audit Logs' => const AuditLogsPage(embedded: true),
+                        'Logs' => const LogsAndAuditsPage(embedded: true),
+                        'Printer Server' =>
+                          const PrinterServerManagementPage(embedded: true),
+                        _ => const DashboardScreen(),
+                      };
+                    }
+                    return switch (_adminTabIndex) {
+                      0 => const DashboardScreen(),
+                      1 => PortalRolesManagementView(state: state),
+                      2 => PortalStaffManagementView(state: state),
+                      3 => const ReportsScreen(embedded: true),
+                      _ => const AdminSettingsPortalPage(),
+                    };
+                  }
+                  final visible = <int>[
+                    if (state.hasPermission(AppPermission.viewDashboard)) 0,
+                    if (state.hasPermission(AppPermission.viewBills)) 1,
+                    if (state.hasPermission(AppPermission.createOrder)) 2,
+                    if (state.hasPermission(AppPermission.viewKitchen)) 3,
+                    if (state.hasAnyAdminPermission) 4,
+                  ];
+                  final activeIdx = visible.contains(_bottomNavIndex)
+                      ? _bottomNavIndex
+                      : (visible.isNotEmpty ? visible.first : 0);
+                  return pages[activeIdx];
+                }(),
               ),
             ],
           ),
+          bottomNavigationBar: () {
+            if (_isAdminMode) {
+              return NavigationBar(
+                selectedIndex: _adminTabIndex,
+                onDestinationSelected: (pos) => setState(() {
+                  _activeAdminModule = null;
+                  _adminTabIndex = pos;
+                }),
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.dashboard_outlined),
+                    selectedIcon: Icon(Icons.dashboard),
+                    label: 'Dashboard',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.sell_outlined),
+                    selectedIcon: Icon(Icons.sell),
+                    label: 'Role',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.people_outline),
+                    selectedIcon: Icon(Icons.people),
+                    label: 'Staff',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.bar_chart_outlined),
+                    selectedIcon: Icon(Icons.bar_chart),
+                    label: 'Reports & Analysis',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.settings_outlined),
+                    selectedIcon: Icon(Icons.settings),
+                    label: 'Setting',
+                  ),
+                ],
+              );
+            }
+            final allDestinations = <(int, NavigationDestination)>[
+              if (state.hasPermission(AppPermission.viewDashboard))
+                (
+                  0,
+                  const NavigationDestination(
+                    icon: Icon(Icons.dashboard_outlined),
+                    selectedIcon: Icon(Icons.dashboard),
+                    label: 'Dashboard',
+                  ),
+                ),
+              if (state.hasPermission(AppPermission.viewBills))
+                (
+                  1,
+                  const NavigationDestination(
+                    icon: Icon(Icons.receipt_long_outlined),
+                    selectedIcon: Icon(Icons.receipt_long),
+                    label: 'Bills',
+                  ),
+                ),
+              if (state.hasPermission(AppPermission.createOrder))
+                (
+                  2,
+                  NavigationDestination(
+                    icon: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: const BoxDecoration(
+                        color: AppTheme.primaryOrange,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.add, color: Colors.white, size: 22),
+                    ),
+                    selectedIcon: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: const BoxDecoration(
+                        color: AppTheme.primaryOrange,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.add, color: Colors.white, size: 22),
+                    ),
+                    label: 'New Order',
+                  ),
+                ),
+              if (state.hasPermission(AppPermission.viewKitchen))
+                (
+                  3,
+                  const NavigationDestination(
+                    icon: Icon(Icons.soup_kitchen_outlined),
+                    selectedIcon: Icon(Icons.soup_kitchen),
+                    label: 'Kitchen',
+                  ),
+                ),
+              if (state.hasAnyAdminPermission)
+                (
+                  4,
+                  const NavigationDestination(
+                    icon: Icon(Icons.admin_panel_settings_outlined),
+                    selectedIcon: Icon(Icons.admin_panel_settings),
+                    label: 'Admin',
+                  ),
+                ),
+            ];
+            if (allDestinations.length < 2) return null;
+            final activePos = allDestinations
+                .indexWhere((e) => e.$1 == _bottomNavIndex);
+            return NavigationBar(
+              selectedIndex: activePos >= 0 ? activePos : 0,
+              onDestinationSelected: (pos) =>
+                  _selectNavTab(allDestinations[pos].$1),
+              destinations: allDestinations.map((e) => e.$2).toList(),
+            );
+          }(),
         ),
       ),
     );

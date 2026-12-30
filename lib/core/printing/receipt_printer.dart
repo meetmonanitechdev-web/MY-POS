@@ -3,10 +3,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../data/mock_data.dart';
+import '../qr/qr_encoder.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_toast.dart';
 import 'escpos_builder.dart';
+import 'qr_image_picker.dart';
 
 /// Bluetooth printer descriptor returned by Android native channel.
 class BluetoothPrinterDevice {
@@ -201,6 +203,7 @@ class ReceiptPrinter {
     String restaurantTagline = '',
     String restaurantFooter = 'Thank You! Visit Again!',
     String paymentQrBase64 = '',
+    String merchantUpiId = '',
     required int taxPercent,
     double? cgstPercent,
     double? sgstPercent,
@@ -226,12 +229,9 @@ class ReceiptPrinter {
     final rows = order.items.asMap().entries.map((entry) {
       final idx = entry.key + 1;
       final it = entry.value;
-      final notes = it.hasNotes
-          ? '<div class="notes">${_esc(it.notesSummary)}</div>'
-          : '';
       return '''
 <tr class="item-row">
-  <td><b>$idx. ${_esc(it.name)}</b>$notes</td>
+  <td><b>$idx. ${_esc(it.name)}</b></td>
   <td class="c">${it.quantity}</td>
   <td class="r">₹${it.unitPrice.toStringAsFixed(2)}</td>
   <td class="r"><b>₹${it.lineTotal.toStringAsFixed(2)}</b></td>
@@ -242,16 +242,13 @@ class ReceiptPrinter {
         ? '<tr><td>DISCOUNT</td><td class="r">-₹${order.discount.toStringAsFixed(2)}</td></tr>'
         : '';
 
+    final ro = BillMath.roundOffPaise(order.total);
+    final roSign = ro.roundOff >= 0 ? '+' : '-';
+    final roundOffRow =
+        '<tr><td>ROUND OFF</td><td class="r">$roSign₹${ro.roundOff.abs().toStringAsFixed(2)}</td></tr>';
+
     final loyaltyTag =
         order.isLoyalty ? '<div class="badge">LOYALTY MEMBER</div>' : '';
-
-    final qrBlock = paymentQrBase64.trim().isNotEmpty
-        ? '''
-  <div class="qr-box">
-    <div class="qr-title">SCAN TO PAY</div>
-    <img src="data:image/png;base64,${paymentQrBase64.trim()}" alt="Payment QR"/>
-  </div>'''
-        : '';
 
     final splitList = order.splitPayments.isNotEmpty
         ? order.splitPayments
@@ -268,6 +265,31 @@ class ReceiptPrinter {
       final splitRow = (isSplit && partAmt != null)
           ? '<tr class="split-grand"><td>SPLIT ${i + 1}/${splitList.length} (${_esc(partMethod)})</td><td class="r">₹${partAmt.toStringAsFixed(2)}</td></tr>'
           : '';
+      final qrPayAmt = partAmt ?? ro.grandTotal;
+      final String qrBlock;
+      if (merchantUpiId.trim().isNotEmpty) {
+        final upiUri = BillMath.buildUpiUri(
+          upiId: merchantUpiId,
+          merchantName: restaurantName,
+          amount: qrPayAmt,
+          billNumber: order.billNumber,
+        );
+        final svgMarkup = QrMatrixEncoder.toSvg(upiUri, sizePx: 148);
+        qrBlock = '''
+  <div class="qr-box">
+    <div class="qr-title">SCAN TO PAY ₹${qrPayAmt.toStringAsFixed(2)}</div>
+    $svgMarkup
+    <div class="sub">UPI: ${_esc(merchantUpiId.trim())}</div>
+  </div>''';
+      } else if (paymentQrBase64.trim().isNotEmpty) {
+        qrBlock = '''
+  <div class="qr-box">
+    <div class="qr-title">SCAN TO PAY</div>
+    <img src="data:image/png;base64,${paymentQrBase64.trim()}" alt="Payment QR"/>
+  </div>''';
+      } else {
+        qrBlock = '';
+      }
       final pageBreakStyle =
           i < splitList.length - 1 ? ' style="page-break-after: always;"' : '';
       pagesHtml.add('''
@@ -302,10 +324,11 @@ class ReceiptPrinter {
     $discRow
     <tr><td>CGST ($cgstStr%)</td><td class="r">₹${cgst.toStringAsFixed(2)}</td></tr>
     <tr><td>SGST ($sgstStr%)</td><td class="r">₹${sgst.toStringAsFixed(2)}</td></tr>
+    $roundOffRow
   </table>
   <div class="grand-box">
     <table>
-      <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${order.total.toStringAsFixed(2)}</td></tr>
+      <tr class="grand"><td>GRAND TOTAL</td><td class="r">₹${ro.grandTotal.toStringAsFixed(2)}</td></tr>
       $splitRow
     </table>
   </div>
@@ -334,44 +357,45 @@ class ReceiptPrinter {
 <meta charset="utf-8" />
 <title>TAX INVOICE</title>
 <style>
-  @page { margin: 4mm; }
+  @page { margin: 2mm; }
   body {
     font-family: 'Consolas', 'Roboto Mono', 'Liberation Mono', 'Courier New', monospace;
     width: ${paperWidthMm <= 58 ? '54mm' : '74mm'};
     margin: 0 auto;
-    font-size: ${paperWidthMm <= 58 ? '11px' : '12px'};
+    font-size: ${paperWidthMm <= 58 ? '10.5px' : '11.5px'};
+    line-height: 1.25;
     color: #111;
   }
   .center { text-align: center; }
-  h2 { margin: 4px 0 2px; font-size: 17px; letter-spacing: 0.6px; }
-  .tagline { font-size: 10px; font-weight: bold; letter-spacing: 0.8px; margin: 3px 0 6px; }
-  .sub { font-size: 11px; color: #333; margin: 2px 0; }
-  .reg { font-size: 11px; font-weight: bold; margin: 3px 0; }
-  .badge { display:inline-block; border:1px solid #111; padding:1px 6px; font-size:10px; font-weight:bold; margin:4px 0; }
-  hr { border: none; border-top: 1px dashed #666; margin: 7px 0; }
+  h2 { margin: 2px 0 1px; font-size: 16px; letter-spacing: 0.4px; }
+  .tagline { font-size: 9.5px; font-weight: bold; letter-spacing: 0.6px; margin: 1px 0 3px; }
+  .sub { font-size: 10.5px; color: #333; margin: 1px 0; }
+  .reg { font-size: 10.5px; font-weight: bold; margin: 1px 0; }
+  .badge { display:inline-block; border:1px solid #111; padding:1px 5px; font-size:9.5px; font-weight:bold; margin:2px 0; }
+  hr { border: none; border-top: 1px dashed #666; margin: 3px 0; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { padding: 3px 1px; vertical-align: top; text-align: left; }
-  th { font-size: 10.5px; border-bottom: 1px dashed #666; }
-  .item-row td { border-bottom: 1px dashed #ddd; padding: 5px 1px; }
-  .meta .mk { font-weight: bold; width: 42%; }
-  .meta .mc { width: 6%; text-align: center; }
-  .meta .mv { text-align: right; }
-  .c { text-align: center; width: 28px; }
+  th, td { padding: 1.5px 1px; vertical-align: top; text-align: left; }
+  th { font-size: 10px; border-bottom: 1px dashed #666; }
+  .item-row td { border-bottom: 1px dashed #e5e7eb; padding: 2px 1px; }
+  .meta .mk { font-weight: bold; white-space: nowrap; width: 1%; padding-right: 4px; }
+  .meta .mc { width: 1%; padding-right: 6px; text-align: center; }
+  .meta .mv { text-align: left; font-weight: 600; }
+  .c { text-align: center; width: 26px; }
   .r { text-align: right; white-space: nowrap; }
-  .notes { font-size: 10px; color: #555; font-weight: normal; }
-  .totals td { padding: 3px 1px; }
-  .grand-box { border-top: 2px solid #111; border-bottom: 2px solid #111; margin: 6px 0; padding: 4px 0; }
-  .grand { font-size: 15px; font-weight: 900; }
-  .split-grand { font-size: 17px; font-weight: 900; }
-  .pay-row td { border-bottom: 1px dashed #ddd; padding-bottom: 5px; }
-  .footer { margin-top: 10px; }
-  .f-main { font-weight: bold; font-size: 11.5px; letter-spacing: 0.5px; }
-  .f-star { margin: 5px 0; font-size: 12px; }
-  .f-ty { font-weight: 900; font-size: 12.5px; letter-spacing: 1px; }
-  .f-sub { font-style: italic; font-size: 11px; margin-top: 2px; }
-  .qr-box { text-align: center; margin-top: 10px; padding-top: 8px; border-top: 1px dashed #666; }
-  .qr-title { font-size: 10.5px; font-weight: bold; letter-spacing: 0.8px; margin-bottom: 5px; }
-  .qr-box img { width: 145px; height: 145px; object-fit: contain; }
+  .notes { font-size: 9.5px; color: #555; font-weight: normal; }
+  .totals td { padding: 1.5px 1px; }
+  .grand-box { border-top: 1.5px solid #111; border-bottom: 1.5px solid #111; margin: 3px 0; padding: 2px 0; }
+  .grand { font-size: 14px; font-weight: 900; }
+  .split-grand { font-size: 16px; font-weight: 900; }
+  .pay-row td { border-bottom: 1px dashed #e5e7eb; padding-bottom: 2px; }
+  .footer { margin-top: 5px; }
+  .f-main { font-weight: bold; font-size: 11px; letter-spacing: 0.4px; }
+  .f-star { margin: 2px 0; font-size: 11px; }
+  .f-ty { font-weight: 900; font-size: 12px; letter-spacing: 0.8px; }
+  .f-sub { font-style: italic; font-size: 10.5px; margin-top: 1px; }
+  .qr-box { text-align: center; margin-top: 6px; padding-top: 5px; border-top: 1px dashed #666; }
+  .qr-title { font-size: 10.5px; font-weight: bold; letter-spacing: 0.6px; margin-bottom: 4px; }
+  .qr-box img, .qr-box svg { display: block; margin: 2px auto; width: 148px; height: 148px; object-fit: contain; }
 </style>
 </head>
 <body>
@@ -442,8 +466,16 @@ ${pagesHtml.join('\n')}
     OrderRecord order, {
     bool openPreviewIfDesktop = false,
   }) async {
+    final resolved = state.resolveOrderWithToken(order);
+    if (state.paymentQrBase64.trim().isNotEmpty &&
+        state.paymentQrEscPosBase64.trim().isEmpty) {
+      final esc = await buildEscPosQrRasterBase64(state.paymentQrBase64);
+      if (esc.isNotEmpty) {
+        state.setRestaurantProfile(qrEscPosBase64: esc);
+      }
+    }
     final html = buildBillHtml(
-      order,
+      resolved,
       restaurantName: state.activeRestaurantName,
       restaurantAddress: state.restaurantAddress,
       restaurantPhone: state.restaurantPhone,
@@ -452,13 +484,14 @@ ${pagesHtml.join('\n')}
       restaurantTagline: state.restaurantTagline,
       restaurantFooter: state.restaurantFooter,
       paymentQrBase64: state.paymentQrBase64,
+      merchantUpiId: state.merchantUpiId,
       taxPercent: state.taxPercent,
       cgstPercent: state.cgstPercent,
       sgstPercent: state.sgstPercent,
       paperWidthMm: state.printerPaperWidthMm,
     );
     final bytes = EscPosBuilder.buildSplitBillsBytes(
-      order,
+      resolved,
       restaurantName: state.activeRestaurantName,
       restaurantAddress: state.restaurantAddress,
       restaurantPhone: state.restaurantPhone,
@@ -467,6 +500,7 @@ ${pagesHtml.join('\n')}
       restaurantTagline: state.restaurantTagline,
       restaurantFooter: state.restaurantFooter,
       paymentQrEscPosBase64: state.paymentQrEscPosBase64,
+      merchantUpiId: state.merchantUpiId,
       taxPercent: state.taxPercent,
       cgstPercent: state.cgstPercent,
       sgstPercent: state.sgstPercent,
@@ -477,13 +511,13 @@ ${pagesHtml.join('\n')}
       context,
       state,
       jobType: 'bill',
-      jobLabel: 'Bill ${order.billNumber}',
-      previewTitle: 'Bill • ${order.billNumber}',
-      htmlJobName: 'LiveRestro_Bill_${order.billNumber}',
+      jobLabel: 'Bill ${resolved.billNumber}',
+      previewTitle: 'Bill • ${resolved.billNumber}',
+      htmlJobName: 'LiveRestro_Bill_${resolved.billNumber}',
       html: html,
       escposBytes: bytes,
-      order: order,
-      items: order.items,
+      order: resolved,
+      items: resolved.items,
       openPreviewIfDesktop: openPreviewIfDesktop,
     );
     if (ok && order.kitchenStatus != KitchenStatus.completed) {
@@ -501,23 +535,24 @@ ${pagesHtml.join('\n')}
     bool openPreviewIfDesktop = false,
   }) async {
     if (kotItems.isEmpty) return true;
+    final resolved = state.resolveOrderWithToken(order);
     final now = DateTime.now();
     final html = buildKotHtml(
       restaurantName: state.activeRestaurantName,
       kotNumber: kotNumber,
-      tableName: order.tableName,
+      tableName: resolved.tableName,
       timestamp: now,
       kotItems: kotItems,
-      tokenNumber: order.displayToken,
+      tokenNumber: resolved.displayToken,
       paperWidthMm: state.printerPaperWidthMm,
     );
     final bytes = EscPosBuilder.buildKotBytes(
       restaurantName: state.activeRestaurantName,
       kotNumber: kotNumber,
-      tableName: order.tableName,
+      tableName: resolved.tableName,
       timestamp: now,
       kotItems: kotItems,
-      tokenNumber: order.displayToken,
+      tokenNumber: resolved.displayToken,
       paperWidthMm: state.printerPaperWidthMm,
       autoCut: state.printerAutoCut,
     );
@@ -530,7 +565,7 @@ ${pagesHtml.join('\n')}
       htmlJobName: 'LiveRestro_KOT_$kotNumber',
       html: html,
       escposBytes: bytes,
-      order: order,
+      order: resolved,
       items: kotItems,
       kotNumber: kotNumber,
       openPreviewIfDesktop: openPreviewIfDesktop,
@@ -1039,7 +1074,7 @@ ${pagesHtml.join('\n')}
                       style: const TextStyle(
                           fontSize: 11, fontWeight: FontWeight.w700),
                     ),
-                    const Divider(height: 14),
+                    const Divider(height: 8),
                     Text(
                       isKot
                           ? 'KOT: ${kotNumber ?? order.displayKot}'
@@ -1051,7 +1086,7 @@ ${pagesHtml.join('\n')}
                       'Token: #${order.displayToken}',
                       style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
-                    const Divider(height: 14),
+                    const Divider(height: 8),
                     ...items.map(
                       (it) => Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
@@ -1072,7 +1107,7 @@ ${pagesHtml.join('\n')}
                                   Text('₹${it.lineTotal.toStringAsFixed(2)}'),
                               ],
                             ),
-                            if (it.hasNotes)
+                            if (isKot && it.hasNotes)
                               Text(
                                 '  * ${it.notesSummary}',
                                 style: const TextStyle(
@@ -1091,12 +1126,25 @@ ${pagesHtml.join('\n')}
                         _previewRow('Discount', '-₹${order.discount.toStringAsFixed(2)}'),
                       _previewRow('CGST ($cgstPct%)', '₹${cgst.toStringAsFixed(2)}'),
                       _previewRow('SGST ($sgstPct%)', '₹${sgst.toStringAsFixed(2)}'),
-                      const Divider(height: 10),
-                      _previewRow(
-                        'GRAND TOTAL',
-                        '₹${order.total.toStringAsFixed(2)}',
-                        bold: true,
-                      ),
+                      () {
+                        final ro = BillMath.roundOffPaise(order.total);
+                        final roSign = ro.roundOff >= 0 ? '+' : '-';
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _previewRow(
+                              'Round Off',
+                              '$roSign₹${ro.roundOff.abs().toStringAsFixed(2)}',
+                            ),
+                            const Divider(height: 10),
+                            _previewRow(
+                              'GRAND TOTAL',
+                              '₹${ro.grandTotal.toStringAsFixed(2)}',
+                              bold: true,
+                            ),
+                          ],
+                        );
+                      }(),
                       if (order.splitPayments.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         for (var i = 0; i < order.splitPayments.length; i++)
@@ -1142,7 +1190,120 @@ ${pagesHtml.join('\n')}
                         style: const TextStyle(
                             fontSize: 11, fontWeight: FontWeight.w700),
                       ),
-                      if (state.paymentQrBase64.trim().isNotEmpty) ...[
+                      if (order.splitPayments.isNotEmpty) ...[
+                        if (state.merchantUpiId.trim().isNotEmpty)
+                          for (var i = 0; i < order.splitPayments.length; i++)
+                            () {
+                              final sp = order.splitPayments[i];
+                              final partAmt =
+                                  (sp['amount'] as num?)?.toDouble() ?? 0.0;
+                              final partMethod =
+                                  (sp['method'] ?? 'Cash').toString();
+                              final upiUri = BillMath.buildUpiUri(
+                                upiId: state.merchantUpiId,
+                                merchantName: state.activeRestaurantName,
+                                amount: partAmt,
+                                billNumber: order.billNumber,
+                              );
+                              return Column(
+                                children: [
+                                  const Divider(height: 16),
+                                  Text(
+                                    'SPLIT ${i + 1}/${order.splitPayments.length} ($partMethod) • SCAN TO PAY ₹${partAmt.toStringAsFixed(2)}',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 0.4,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Center(
+                                    child: RealQrCodeWidget(
+                                        data: upiUri, size: 140),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'UPI: ${state.merchantUpiId.trim()}',
+                                    style: const TextStyle(
+                                      fontSize: 10.5,
+                                      color: Color(0xFF4B5563),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            }()
+                        else if (state.paymentQrBase64.trim().isNotEmpty)
+                          for (var i = 0; i < order.splitPayments.length; i++)
+                            () {
+                              final sp = order.splitPayments[i];
+                              final partAmt =
+                                  (sp['amount'] as num?)?.toDouble() ?? 0.0;
+                              final partMethod =
+                                  (sp['method'] ?? 'Cash').toString();
+                              return Column(
+                                children: [
+                                  const Divider(height: 16),
+                                  Text(
+                                    'SPLIT ${i + 1}/${order.splitPayments.length} ($partMethod) • ₹${partAmt.toStringAsFixed(2)}',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Center(
+                                    child: Image.memory(
+                                      base64Decode(
+                                          state.paymentQrBase64.trim()),
+                                      width: 140,
+                                      height: 140,
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, _, _) =>
+                                          const SizedBox.shrink(),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            }(),
+                      ] else if (state.merchantUpiId.trim().isNotEmpty) ...[
+                        () {
+                          final ro = BillMath.roundOffPaise(order.total);
+                          final upiUri = BillMath.buildUpiUri(
+                            upiId: state.merchantUpiId,
+                            merchantName: state.activeRestaurantName,
+                            amount: ro.grandTotal,
+                            billNumber: order.billNumber,
+                          );
+                          return Column(
+                            children: [
+                              const Divider(height: 16),
+                              Text(
+                                'SCAN TO PAY ₹${ro.grandTotal.toStringAsFixed(2)}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.6,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Center(
+                                child: RealQrCodeWidget(data: upiUri, size: 152),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'UPI: ${state.merchantUpiId.trim()}',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  color: Color(0xFF4B5563),
+                                ),
+                              ),
+                            ],
+                          );
+                        }(),
+                      ] else if (state.paymentQrBase64.trim().isNotEmpty) ...[
                         const Divider(height: 16),
                         const Text(
                           'SCAN TO PAY',
@@ -1157,8 +1318,8 @@ ${pagesHtml.join('\n')}
                         Center(
                           child: Image.memory(
                             base64Decode(state.paymentQrBase64.trim()),
-                            width: 140,
-                            height: 140,
+                            width: 152,
+                            height: 152,
                             fit: BoxFit.contain,
                             errorBuilder: (_, _, _) => const SizedBox.shrink(),
                           ),

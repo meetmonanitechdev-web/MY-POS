@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../data/mock_data.dart';
+import '../qr/qr_encoder.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'app_toast.dart';
@@ -80,7 +82,9 @@ class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
     final extraDisc = _discIsPercent
         ? (order.total * (rawDisc.clamp(0.0, 100.0) / 100.0))
         : rawDisc.clamp(0.0, order.total);
-    final grandTotal = (order.total - extraDisc).clamp(0.0, order.total);
+    final rawGrand = (order.total - extraDisc).clamp(0.0, order.total);
+    final ro = BillMath.roundOffPaise(rawGrand);
+    final grandTotal = ro.grandTotal;
     final received = double.tryParse(_recvCtrl.text.trim()) ?? grandTotal;
     final tip =
         (double.tryParse(_tipCtrl.text.trim()) ?? 0.0).clamp(0.0, double.infinity);
@@ -260,6 +264,78 @@ class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
                 ],
               ),
               const SizedBox(height: 10),
+              if (_selectedMethod == PaymentMethodType.upi)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFAF5FF),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE9D5FF)),
+                  ),
+                  child: Column(
+                    children: [
+                      Text(
+                        'Scan to Pay ₹${grandTotal.toStringAsFixed(2)}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13.5,
+                          color: AppTheme.brandPlum,
+                        ),
+                      ),
+                      if (ro.roundOff != 0)
+                        Text(
+                          'Includes paise roundoff (${ro.roundOff >= 0 ? '+' : '-'}₹${ro.roundOff.abs().toStringAsFixed(2)})',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFF6B7280),
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      if (state.merchantUpiId.trim().isNotEmpty) ...[
+                        RealQrCodeWidget(
+                          data: BillMath.buildUpiUri(
+                            upiId: state.merchantUpiId,
+                            merchantName: state.activeRestaurantName,
+                            amount: grandTotal,
+                            billNumber: order.billNumber,
+                          ),
+                          size: 162,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'UPI: ${state.merchantUpiId}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF374151),
+                          ),
+                        ),
+                      ] else if (state.paymentQrBase64.trim().isNotEmpty) ...[
+                        Image.memory(
+                          base64Decode(state.paymentQrBase64),
+                          width: 150,
+                          height: 150,
+                          fit: BoxFit.contain,
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Add UPI ID in Settings for auto exact-amount QR',
+                          style: TextStyle(fontSize: 10.5, color: Color(0xFF6B7280)),
+                        ),
+                      ] else
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: Text(
+                            'Enter your Merchant UPI ID in Admin Settings to auto-generate exact-amount UPI QR.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               Row(
                 children: [
                   Expanded(

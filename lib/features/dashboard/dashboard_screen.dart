@@ -142,8 +142,9 @@ class _DashboardScreenState extends State<DashboardScreen>
                     'Welcome back, ${state.currentUserName}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
                         ),
                   ),
                 ),
@@ -159,102 +160,11 @@ class _DashboardScreenState extends State<DashboardScreen>
               ],
             ),
             const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(color: const Color(0xFFE5E7EB)),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      value: state.selectedDateFilter,
-                      isDense: true,
-                      icon: const Icon(Icons.keyboard_arrow_down, size: 18),
-                      items: AppState.dateFilters
-                          .map(
-                            (filter) => DropdownMenuItem<String>(
-                              value: filter,
-                              child: Text(
-                                filter,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (value) {
-                        if (value != null) {
-                          state.setDateFilter(value);
-                        }
-                      },
-                    ),
-                  ),
-                ),
-                InkWell(
-                  borderRadius: BorderRadius.circular(24),
-                  onTap: () =>
-                      setState(() => _filtersExpanded = !_filtersExpanded),
+                Expanded(
                   child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: (_filtersExpanded || state.hasDashboardSubFilters)
-                          ? const Color(0xFFEDE9FE)
-                          : Colors.white,
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(
-                        color: (_filtersExpanded || state.hasDashboardSubFilters)
-                            ? const Color(0xFF7C3AED)
-                            : const Color(0xFFE5E7EB),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.tune_rounded,
-                          size: 16,
-                          color: (_filtersExpanded || state.hasDashboardSubFilters)
-                              ? const Color(0xFF5B21B6)
-                              : const Color(0xFF374151),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'Advance Filter',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color: (_filtersExpanded || state.hasDashboardSubFilters)
-                                ? const Color(0xFF5B21B6)
-                                : const Color(0xFF1F2937),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          _filtersExpanded
-                              ? Icons.keyboard_arrow_up
-                              : Icons.keyboard_arrow_down,
-                          size: 16,
-                          color: (_filtersExpanded || state.hasDashboardSubFilters)
-                              ? const Color(0xFF5B21B6)
-                              : const Color(0xFF6B7280),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (state.outlets.isNotEmpty)
-                  Container(
+                    height: 34,
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                     decoration: BoxDecoration(
                       color: Colors.white,
@@ -262,22 +172,22 @@ class _DashboardScreenState extends State<DashboardScreen>
                       border: Border.all(color: const Color(0xFFE5E7EB)),
                     ),
                     child: DropdownButtonHideUnderline(
-                      child: DropdownButton<int>(
-                        value: state.outlets
-                                .any((o) => o.id == state.selectedOutletId)
-                            ? state.selectedOutletId
-                            : state.outlets.first.id,
+                      child: DropdownButton<String>(
+                        value: state.selectedDateFilter,
                         isDense: true,
-                        icon: const Icon(Icons.storefront, size: 15),
-                        items: state.outlets
+                        isExpanded: true,
+                        icon: const Icon(Icons.keyboard_arrow_down, size: 16),
+                        items: AppState.dateFilters
                             .map(
-                              (o) => DropdownMenuItem<int>(
-                                value: o.id,
+                              (filter) => DropdownMenuItem<String>(
+                                value: filter,
                                 child: Text(
-                                  o.name,
+                                  filter,
+                                  overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF1F2937),
                                   ),
                                 ),
                               ),
@@ -285,12 +195,130 @@ class _DashboardScreenState extends State<DashboardScreen>
                             .toList(),
                         onChanged: (value) {
                           if (value != null) {
-                            state.setOutlet(value);
+                            state.setDateFilter(value);
                           }
                         },
                       ),
                     ),
                   ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(24),
+                    onTap: () =>
+                        setState(() => _filtersExpanded = !_filtersExpanded),
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: (_filtersExpanded || state.hasDashboardSubFilters)
+                            ? const Color(0xFFEDE9FE)
+                            : Colors.white,
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(
+                          color:
+                              (_filtersExpanded || state.hasDashboardSubFilters)
+                                  ? const Color(0xFF7C3AED)
+                                  : const Color(0xFFE5E7EB),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.tune_rounded,
+                            size: 14,
+                            color: (_filtersExpanded ||
+                                    state.hasDashboardSubFilters)
+                                ? const Color(0xFF5B21B6)
+                                : const Color(0xFF374151),
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              'Advance Filter',
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: (_filtersExpanded ||
+                                        state.hasDashboardSubFilters)
+                                    ? const Color(0xFF5B21B6)
+                                    : const Color(0xFF1F2937),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            _filtersExpanded
+                                ? Icons.keyboard_arrow_up
+                                : Icons.keyboard_arrow_down,
+                            size: 15,
+                            color: (_filtersExpanded ||
+                                    state.hasDashboardSubFilters)
+                                ? const Color(0xFF5B21B6)
+                                : const Color(0xFF6B7280),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (state.outlets.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: const Color(0xFFE5E7EB)),
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          value: state.outlets
+                                  .any((o) => o.id == state.selectedOutletId)
+                              ? state.selectedOutletId
+                              : state.outlets.first.id,
+                          isDense: true,
+                          isExpanded: true,
+                          icon: const Icon(Icons.storefront, size: 14),
+                          items: state.outlets
+                              .map(
+                                (o) => DropdownMenuItem<int>(
+                                  value: o.id,
+                                  child: Text(
+                                    o.name,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF1F2937),
+                                    ),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (value) {
+                            if (value != null) {
+                              state.setOutlet(value);
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
                 InkWell(
                   borderRadius: BorderRadius.circular(20),
                   onTap: () => state.syncFromApi(),
@@ -323,7 +351,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                                   ? 'Live Stream'
                                   : (state.isApiConnected
                                       ? 'Live DB'
-                                      : 'Demo Mode')),
+                                      : 'Offline Mode')),
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.bold,
@@ -953,7 +981,8 @@ class _DashboardScreenState extends State<DashboardScreen>
       ),
       _PastelFloorCard(
         title: 'Occupancy Rate',
-        value: '${floor.occupancyRate}%',
+        value:
+            '${floor.totalTables > 0 ? (((floor.totalTables - floor.availableTables) / floor.totalTables) * 100).round() : 0}%',
         subtitle: 'Overall utilization',
         icon: Icons.pie_chart_outline,
         bgColor: AppTheme.skyBg,
@@ -1309,11 +1338,12 @@ class _DashboardScreenState extends State<DashboardScreen>
                         padding: const EdgeInsets.all(12),
                         child: SingleChildScrollView(
                           scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.only(right: 12),
                           child: DataTable(
                             headingRowHeight: 38,
                             dataRowMinHeight: 36,
                             dataRowMaxHeight: 44,
-                            columnSpacing: 18,
+                            columnSpacing: 14,
                             columns: const [
                               DataColumn(label: Text('Bill #')),
                               DataColumn(label: Text('Order #')),

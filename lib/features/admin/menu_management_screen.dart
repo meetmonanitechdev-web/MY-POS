@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import '../../core/api/live_restro_api.dart';
 import '../../core/state/app_state.dart';
 import '../../core/widgets/app_toast.dart';
+import 'add_menu_item_page.dart';
+import 'bulk_sizes_dialog.dart';
 import 'combos_page.dart';
 
 class _MenuPalette {
@@ -1158,346 +1160,6 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
     }
   }
 
-  Future<void> _openItemModal(
-    BuildContext context,
-    AppState appState, {
-    MenuItemOption? existing,
-    required List<String> categories,
-  }) async {
-    final nameCtrl = TextEditingController(text: existing?.name ?? '');
-    final codeCtrl = TextEditingController(
-        text: existing?.itemCode.isNotEmpty == true
-            ? existing!.itemCode
-            : (existing != null ? 'M${existing.id}' : ''));
-    final costCtrl = TextEditingController(
-        text: existing != null
-            ? existing.costPrice.toStringAsFixed(2)
-            : '0.00');
-    final priceCtrl = TextEditingController(
-        text: existing != null ? existing.price.toStringAsFixed(2) : '');
-    final prepCtrl = TextEditingController(
-        text: existing != null ? '${existing.prepTime}' : '15');
-    final orderCtrl = TextEditingController(
-        text: existing != null ? '${existing.displayOrder}' : '0');
-    final descCtrl = TextEditingController(text: existing?.description ?? '');
-
-    final catList = <String>{
-      ...categories,
-      if (existing != null && existing.category.isNotEmpty) existing.category,
-      'Gujarati',
-      'Italian',
-      'Fast Food',
-    }.toList();
-    String selectedCat =
-        existing?.category.isNotEmpty == true ? existing!.category : catList.first;
-    String foodType = existing?.foodType ?? 'veg';
-    bool isFavorite = existing?.isFavorite ?? false;
-    String pricingMode = existing?.pricingMode ?? 'fixed';
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) {
-          final cost = double.tryParse(costCtrl.text.trim()) ?? 0.0;
-          final selling = double.tryParse(priceCtrl.text.trim()) ?? 0.0;
-          final margin = cost > 0
-              ? ((selling - cost) / cost) * 100.0
-              : (selling > 0 ? 100.0 : 0.0);
-
-          return Dialog(
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560, maxHeight: 680),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 14, 12, 10),
-                    child: Row(
-                      children: [
-                        Icon(
-                          existing == null ? Icons.add_box_outlined : Icons.edit,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            existing == null
-                                ? 'Add Menu Item'
-                                : 'Edit Menu Item',
-                            style: const TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close),
-                          onPressed: () => Navigator.pop(ctx, false),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          TextField(
-                            controller: nameCtrl,
-                            maxLength: 100,
-                            decoration: const InputDecoration(
-                              labelText: 'Item Name *',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          TextField(
-                            controller: codeCtrl,
-                            maxLength: 20,
-                            decoration: const InputDecoration(
-                              labelText: 'Item Code *',
-                              helperText: 'Unique code for quick search',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          DropdownButtonFormField<String>(
-                            initialValue: selectedCat,
-                            decoration: const InputDecoration(
-                              labelText: 'Category *',
-                              border: OutlineInputBorder(),
-                            ),
-                            items: catList
-                                .map((c) => DropdownMenuItem(
-                                    value: c, child: Text(c)))
-                                .toList(),
-                            onChanged: (v) {
-                              if (v != null) {
-                                setModalState(() => selectedCat = v);
-                              }
-                            },
-                          ),
-                          const SizedBox(height: 14),
-                          const Text('Type',
-                              style: TextStyle(fontWeight: FontWeight.w700)),
-                          Wrap(
-                            spacing: 12,
-                            children: [
-                              _RadioChip(
-                                label: 'Vegetarian',
-                                selected: foodType == 'veg',
-                                onTap: () =>
-                                    setModalState(() => foodType = 'veg'),
-                              ),
-                              _RadioChip(
-                                label: 'Non-Vegetarian',
-                                selected: foodType == 'non_veg',
-                                onTap: () =>
-                                    setModalState(() => foodType = 'non_veg'),
-                              ),
-                              _RadioChip(
-                                label: 'Eggs',
-                                selected: foodType == 'eggs',
-                                onTap: () =>
-                                    setModalState(() => foodType = 'eggs'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            decoration: BoxDecoration(
-                              border: Border.all(color: _MenuPalette.border),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: CheckboxListTile(
-                              value: isFavorite,
-                              onChanged: (v) => setModalState(
-                                  () => isFavorite = v ?? false),
-                              title: const Text('☆ Mark as Favorite',
-                                  style:
-                                      TextStyle(fontWeight: FontWeight.w700)),
-                              subtitle: const Text(
-                                  'Highlight this item as a popular/favorite dish',
-                                  style: TextStyle(fontSize: 12)),
-                              controlAffinity:
-                                  ListTileControlAffinity.leading,
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          const Text('Pricing Mode',
-                              style: TextStyle(fontWeight: FontWeight.w700)),
-                          Wrap(
-                            spacing: 12,
-                            children: [
-                              _RadioChip(
-                                label: '\$ Fixed Price',
-                                selected: pricingMode == 'fixed',
-                                onTap: () =>
-                                    setModalState(() => pricingMode = 'fixed'),
-                              ),
-                              _RadioChip(
-                                label: 'Weight-Based',
-                                selected: pricingMode == 'weight',
-                                onTap: () => setModalState(
-                                    () => pricingMode = 'weight'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: costCtrl,
-                            keyboardType:
-                                const TextInputType.numberWithOptions(
-                                    decimal: true),
-                            onChanged: (_) => setModalState(() {}),
-                            decoration: const InputDecoration(
-                              labelText: 'Cost Price (₹) *',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: priceCtrl,
-                            keyboardType:
-                                const TextInputType.numberWithOptions(
-                                    decimal: true),
-                            onChanged: (_) => setModalState(() {}),
-                            decoration: const InputDecoration(
-                              labelText: 'Selling Price (₹) *',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '\$ Profit Margin: ${margin.toStringAsFixed(1)}%',
-                            style: const TextStyle(
-                              color: Color(0xFF047857),
-                              fontWeight: FontWeight.w700,
-                              fontSize: 13,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: prepCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(
-                              labelText: 'Preparation Time (mins)',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: orderCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(
-                              labelText: 'Display Order',
-                              helperText:
-                                  'Item position in menu (0 = first, 1 = second, etc.)',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: descCtrl,
-                            maxLines: 3,
-                            maxLength: 500,
-                            decoration: const InputDecoration(
-                              labelText: 'Description',
-                              hintText:
-                                  'Item description - ingredients, taste profile, etc. (optional)',
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const Divider(height: 1),
-                  Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        OutlinedButton(
-                          onPressed: () => Navigator.pop(ctx, false),
-                          child: const Text('Cancel'),
-                        ),
-                        const SizedBox(width: 10),
-                        ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF582C51),
-                            foregroundColor: Colors.white,
-                          ),
-                          onPressed: () => Navigator.pop(ctx, true),
-                          child: Text(
-                              existing == null ? 'Save Item' : 'Update Item'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-
-    if (ok != true || nameCtrl.text.trim().isEmpty) return;
-    final sellingPrice = double.tryParse(priceCtrl.text.trim()) ?? 0.0;
-    if (sellingPrice <= 0) {
-      if (context.mounted) {
-        showAppToast(context, 'Enter a valid selling price', isError: true);
-      }
-      return;
-    }
-    final costPrice = double.tryParse(costCtrl.text.trim()) ?? 0.0;
-    final prepTime = int.tryParse(prepCtrl.text.trim()) ?? 15;
-    final displayOrder = int.tryParse(orderCtrl.text.trim()) ?? 0;
-    final isVeg = foodType == 'veg';
-
-    if (existing == null) {
-      await appState.createMenuItemAdmin(
-        name: nameCtrl.text.trim(),
-        price: sellingPrice,
-        category: selectedCat,
-        isVeg: isVeg,
-        costPrice: costPrice,
-        prepTime: prepTime,
-        itemCode: codeCtrl.text.trim(),
-        foodType: foodType,
-        pricingMode: pricingMode,
-        description: descCtrl.text.trim(),
-        isFavorite: isFavorite,
-        displayOrder: displayOrder,
-      );
-      await _loadItems();
-      if (context.mounted) showAppToast(context, 'Menu item created');
-    } else {
-      await appState.updateMenuItemAdmin(
-        id: existing.id,
-        name: nameCtrl.text.trim(),
-        price: sellingPrice,
-        category: selectedCat,
-        isVeg: isVeg,
-        costPrice: costPrice,
-        prepTime: prepTime,
-        itemCode: codeCtrl.text.trim(),
-        foodType: foodType,
-        pricingMode: pricingMode,
-        description: descCtrl.text.trim(),
-        isFavorite: isFavorite,
-        displayOrder: displayOrder,
-      );
-      await _loadItems();
-      if (context.mounted) showAppToast(context, 'Menu item updated');
-    }
-  }
-
   Future<void> _openCategoriesModal(
     BuildContext context,
     AppState appState,
@@ -1571,113 +1233,33 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
     );
   }
 
+  Future<void> _openItemModal(
+    BuildContext context,
+    AppState appState, {
+    MenuItemOption? existing,
+    required List<String> categories,
+  }) async {
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => AddMenuItemPage(
+          appState: appState,
+          categories: categories,
+          existing: existing,
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      await _loadItems();
+    }
+  }
+
   Future<void> _openBulkSizesModal(
     BuildContext context,
     AppState appState,
   ) async {
-    final selectedIds = <int>{};
-    final halfCtrl = TextEditingController(text: '120');
-    final fullCtrl = TextEditingController(text: '220');
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => AlertDialog(
-          title: const Text('Bulk Assign Sizes / Variants'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: halfCtrl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: 'Half Price (₹)',
-                            border: OutlineInputBorder(),
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: fullCtrl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: 'Full Price (₹)',
-                            border: OutlineInputBorder(),
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 220),
-                    child: ListView(
-                      shrinkWrap: true,
-                      children: appState.menuItems.map((m) {
-                        return CheckboxListTile(
-                          dense: true,
-                          value: selectedIds.contains(m.id),
-                          title: Text(m.name),
-                          onChanged: (v) => setModalState(() {
-                            if (v == true) {
-                              selectedIds.add(m.id);
-                            } else {
-                              selectedIds.remove(m.id);
-                            }
-                          }),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF6B3460)),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Apply Sizes'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (ok == true && selectedIds.isNotEmpty) {
-      final variants = [
-        MenuVariantOption(
-          id: 'half',
-          name: 'Half',
-          price: double.tryParse(halfCtrl.text.trim()) ?? 0.0,
-        ),
-        MenuVariantOption(
-          id: 'full',
-          name: 'Full',
-          price: double.tryParse(fullCtrl.text.trim()) ?? 0.0,
-        ),
-      ];
-      await appState.bulkAssignSizesAdmin(
-        itemIds: selectedIds.toList(),
-        variants: variants,
-      );
+    final changed = await showBulkSizesDialog(context, appState);
+    if (changed && mounted) {
       await _loadItems();
-      if (context.mounted) {
-        showAppToast(
-            context, 'Assigned sizes to ${selectedIds.length} items');
-      }
     }
   }
 
@@ -2339,42 +1921,3 @@ class _SoftActionBtn extends StatelessWidget {
   }
 }
 
-class _RadioChip extends StatelessWidget {
-  const _RadioChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              selected
-                  ? Icons.radio_button_checked
-                  : Icons.radio_button_unchecked,
-              size: 18,
-              color: selected ? const Color(0xFF2563EB) : _MenuPalette.inkMuted,
-            ),
-            const SizedBox(width: 6),
-            Text(label,
-                style: TextStyle(
-                    fontWeight:
-                        selected ? FontWeight.w700 : FontWeight.w500)),
-          ],
-        ),
-      ),
-    );
-  }
-}
