@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../api/live_restro_api.dart';
+import '../data/mock_data.dart';
 import '../state/app_state.dart';
 import '../widgets/app_toast.dart';
 import 'qr_encoder.dart';
@@ -26,7 +27,7 @@ class TableQrCardData {
 
   factory TableQrCardData.fromJson(Map<String, dynamic> json) {
     return TableQrCardData(
-      tableId: (json['table_id'] as num?)?.toInt(),
+      tableId: intOrNull(json['table_id']),
       tableNumber: '${json['table_number'] ?? ''}',
       zoneName: '${json['zone_name'] ?? 'Dining Hall'}',
       url: '${json['url'] ?? ''}',

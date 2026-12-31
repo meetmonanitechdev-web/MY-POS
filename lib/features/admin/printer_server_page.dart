@@ -54,6 +54,7 @@ class _PrinterServerManagementPageState
   bool _serverConnected = false;
   bool _checking = false;
   bool _initializedJobs = false;
+  String _printerToken = '';
   final List<_PrintJobItem> _jobs = <_PrintJobItem>[];
   final List<_ConfiguredPrinterItem> _printers = <_ConfiguredPrinterItem>[
     _ConfiguredPrinterItem(
@@ -71,28 +72,16 @@ class _PrinterServerManagementPageState
     if (!_initializedJobs) {
       _initializedJobs = true;
       final state = AppStateScope.of(context);
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (!mounted) return;
-        await state.syncPriority2LiveModules();
-        if (!mounted || state.livePrinters.isEmpty) return;
-        setState(() {
-          _printers
-            ..clear()
-            ..addAll(state.livePrinters.map((p) => _ConfiguredPrinterItem(
-                  serverId: (p['id'] ?? p['printer_id'])?.toString(),
-                  name: (p['printer_name'] ?? p['name'] ?? 'Printer').toString(),
-                  role: (p['role'] ?? 'Bill & KOT').toString(),
-                  type: (p['type'] ?? 'thermal').toString(),
-                  connection:
-                      (p['connection_type'] ?? p['connection'] ?? 'network')
-                          .toString(),
-                  device: (p['device_path'] ?? p['device'] ?? '').toString(),
-                  enabled: p['is_enabled'] != false &&
-                      p['is_enabled'] != 0 &&
-                      p['is_enabled'] != '0',
-                )));
+      if (state.enableLiveSync) {
+        _printers.clear();
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          if (!mounted) return;
+          await state.syncPriority2LiveModules();
+          if (mounted) _showServerPrinters(state);
+          await _loadServer(state);
         });
-      });
+        return;
+      }
       for (final o in state.allOrders.take(10)) {
         _jobs.add(
           _PrintJobItem(
@@ -119,9 +108,82 @@ class _PrinterServerManagementPageState
     }
   }
 
+  void _showServerPrinters(AppState state) {
+    setState(() {
+      _printers
+        ..clear()
+        ..addAll(state.livePrinters.map((p) => _ConfiguredPrinterItem(
+              serverId: (p['id'] ?? p['printer_id'])?.toString(),
+              name: (p['printer_name'] ?? p['name'] ?? 'Printer').toString(),
+              role: (p['role'] ?? 'Bill & KOT').toString(),
+              type: (p['type'] ?? 'thermal').toString(),
+              connection: (p['connection_type'] ?? p['connection'] ?? 'network')
+                  .toString(),
+              device: (p['device_path'] ?? p['device'] ?? '').toString(),
+              enabled: p['is_enabled'] != false &&
+                  p['is_enabled'] != 0 &&
+                  p['is_enabled'] != '0',
+            )));
+    });
+  }
+
+  /// The print program's state, its last slips and its token. Returns what went wrong, or null.
+  Future<String?> _loadServer(AppState state) async {
+    try {
+      final server = await state.fetchPrintServer();
+      final token = await state.fetchPrinterToken();
+      if (!mounted) return null;
+      setState(() {
+        _serverConnected = server.online;
+        _printerToken = token;
+        _jobs
+          ..clear()
+          ..addAll(server.jobs.map((j) {
+            final created = '${j['created_at'] ?? ''}';
+            return _PrintJobItem(
+              jobId: '#${j['job_id']}',
+              type: '${j['type'] ?? ''}'.toUpperCase(),
+              printer: '${j['printer'] ?? '-'}',
+              status: '${j['status'] ?? ''}'.toUpperCase(),
+              created: created.length >= 16 ? created.substring(5, 16) : created,
+            );
+          }));
+      });
+      return null;
+    } on Exception catch (e) {
+      return AppState.errorText(e);
+    }
+  }
+
+  /// Runs one change on the server and shows how it went.
+  Future<bool> _onServer(Future<void> Function() change, String done) async {
+    String? problem;
+    try {
+      await change();
+    } on Exception catch (e) {
+      problem = AppState.errorText(e);
+    }
+    if (mounted) showAppToast(context, problem ?? done, isError: problem != null);
+    return problem == null;
+  }
+
   Future<void> _checkStatus() async {
     setState(() => _checking = true);
     final state = AppStateScope.of(context);
+    if (state.enableLiveSync) {
+      final problem = await _loadServer(state);
+      if (!mounted) return;
+      setState(() => _checking = false);
+      showAppToast(
+        context,
+        problem ??
+            (_serverConnected
+                ? 'Printer server is running'
+                : 'Printer server is not running'),
+        isError: problem != null,
+      );
+      return;
+    }
     final ok = await state.checkApiHealth();
     if (!mounted) return;
     setState(() {
@@ -227,20 +289,28 @@ class _PrinterServerManagementPageState
             ),
             FilledButton(
               style: FilledButton.styleFrom(backgroundColor: AppTheme.brandPlum),
-              onPressed: () {
+              onPressed: () async {
                 if (nameCtrl.text.trim().isEmpty) return;
                 final pName = nameCtrl.text.trim();
                 final pDevice = deviceCtrl.text.trim();
                 final state = AppStateScope.of(context);
-                final payload = {
-                  'printer_name': pName,
-                  'name': pName,
-                  'role': role,
-                  'type': 'thermal',
-                  'connection_type': conn,
-                  'device_path': pDevice,
-                  'is_enabled': enabled ? 1 : 0,
-                };
+                if (state.enableLiveSync) {
+                  final saved = await _onServer(
+                    () => state.savePrinterLive(
+                      id: edit?.serverId,
+                      name: pName,
+                      role: role,
+                      connection: conn,
+                      device: pDevice,
+                      enabled: enabled,
+                    ),
+                    'Printer saved',
+                  );
+                  if (!saved || !mounted) return;
+                  _showServerPrinters(state);
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                  return;
+                }
                 setState(() {
                   if (edit == null) {
                     _printers.add(_ConfiguredPrinterItem(
@@ -259,13 +329,6 @@ class _PrinterServerManagementPageState
                     edit.enabled = enabled;
                   }
                 });
-                if (edit == null) {
-                  state.createLivePrinter(payload).catchError((_) {});
-                } else if (edit.serverId != null && edit.serverId!.isNotEmpty) {
-                  state
-                      .updateLivePrinter(edit.serverId!, payload)
-                      .catchError((_) {});
-                }
                 Navigator.of(ctx).pop();
                 showAppToast(context, 'Printer saved');
               },
@@ -285,9 +348,9 @@ class _PrinterServerManagementPageState
   @override
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
-    final printerToken = state.authToken.isNotEmpty
-        ? state.authToken
-        : '2ac6081aef49acf15eb9790de48a5458261c7fe182f0cbcb483b99bf1be0';
+    final printerToken = _printerToken.isNotEmpty
+        ? _printerToken
+        : 'No token yet: make one on the website';
 
     final content = ListView(
         padding: const EdgeInsets.all(14),
@@ -448,7 +511,16 @@ class _PrinterServerManagementPageState
                           DataCell(
                             isPending
                                 ? TextButton(
-                                    onPressed: () {
+                                    onPressed: () async {
+                                      if (state.enableLiveSync) {
+                                        await _onServer(
+                                          () => state.cancelPrintJob(
+                                              j.jobId.substring(1)),
+                                          'Cancelled ${j.jobId}',
+                                        );
+                                        await _loadServer(state);
+                                        return;
+                                      }
                                       setState(() => j.status = 'CANCELLED');
                                       showAppToast(
                                           context, 'Cancelled ${j.jobId}');
@@ -645,8 +717,13 @@ class _PrinterServerManagementPageState
                           spacing: 8,
                           children: [
                             OutlinedButton(
-                              onPressed: () => showAppToast(
-                                  context, 'Test print sent to ${p.name}'),
+                              onPressed: () => p.serverId == null
+                                  ? showAppToast(
+                                      context, 'Test print sent to ${p.name}')
+                                  : _onServer(
+                                      () => state.testPrinter(p.serverId!),
+                                      'Test print sent to ${p.name}',
+                                    ),
                               child: const Text('Test'),
                             ),
                             OutlinedButton(
@@ -657,15 +734,17 @@ class _PrinterServerManagementPageState
                             OutlinedButton(
                               style: OutlinedButton.styleFrom(
                                   foregroundColor: const Color(0xFFDC2626)),
-                              onPressed: () {
-                                final state = AppStateScope.of(context);
-                                setState(() => _printers.remove(p));
-                                if (p.serverId != null &&
-                                    p.serverId!.isNotEmpty) {
-                                  state
-                                      .deleteLivePrinter(p.serverId!)
-                                      .catchError((_) {});
+                              onPressed: () async {
+                                final id = p.serverId;
+                                if (id != null) {
+                                  await _onServer(
+                                    () => state.deletePrinterLive(id),
+                                    'Deleted ${p.name}',
+                                  );
+                                  if (mounted) _showServerPrinters(state);
+                                  return;
                                 }
+                                setState(() => _printers.remove(p));
                                 showAppToast(context, 'Deleted ${p.name}');
                               },
                               child: const Text('Delete'),

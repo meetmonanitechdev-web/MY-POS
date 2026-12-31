@@ -8,6 +8,7 @@ import '../../core/qr/table_qr_service.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/code_dialog.dart';
 import 'admin_modules.dart';
 import 'admin_screens.dart';
 import 'bogo_offers_screen.dart';
@@ -1683,18 +1684,23 @@ class _PortalStaffManagementViewState
                             backgroundColor: AppTheme.brandPlum,
                             padding: const EdgeInsets.symmetric(vertical: 14),
                           ),
-                          onPressed: () {
+                          onPressed: () async {
                             final fullName =
                                 '${_firstCtrl.text.trim()} ${_lastCtrl.text.trim()}'
                                     .trim();
                             final phone =
                                 _phoneCtrl.text.replaceAll(RegExp(r'\D'), '');
                             final pin = _pinCtrl.text.trim();
+                            // On the server the staff member chooses the PIN
+                            final live = state.enableLiveSync;
                             if (fullName.isEmpty ||
                                 phone.length != 10 ||
-                                pin.length != 4) {
-                              showAppToast(context,
-                                  'Enter Name, 10-digit Phone & 4-digit PIN');
+                                (!live && pin.length != 4)) {
+                              showAppToast(
+                                  context,
+                                  live
+                                      ? 'Enter Name & 10-digit Phone'
+                                      : 'Enter Name, 10-digit Phone & 4-digit PIN');
                               return;
                             }
                             final user = (_editing ??
@@ -1718,8 +1724,14 @@ class _PortalStaffManagementViewState
                               shiftRestrictions: _shiftRestrictions,
                               allowAllTables: _allowAllTables,
                             );
-                            state.upsertStaffUser(user);
                             setState(() => _creating = false);
+                            final result = await state.upsertStaffUser(user);
+                            if (!context.mounted || !result.saved) return;
+                            if (result.setupCode.isNotEmpty) {
+                              await showStaffSetupCode(
+                                  context, fullName, result.setupCode);
+                              return;
+                            }
                             showAppToast(context, 'Staff "$fullName" saved');
                           },
                           icon: const Icon(Icons.check, size: 17),
@@ -1914,7 +1926,10 @@ class _PortalStaffManagementViewState
                             context: context,
                             builder: (dCtx) => AlertDialog(
                               title: Text('Change PIN for ${u.name}'),
-                              content: TextField(
+                              content: state.enableLiveSync
+                                  ? Text(
+                                      'The old PIN stops working. ${u.name} chooses a new one at the next login.')
+                                  : TextField(
                                 controller: newPinCtrl,
                                 keyboardType: TextInputType.number,
                                 maxLength: 4,
@@ -1933,11 +1948,13 @@ class _PortalStaffManagementViewState
                                 FilledButton(
                                   onPressed: () {
                                     final p = newPinCtrl.text.trim();
-                                    if (p.length == 4) {
+                                    if (p.length == 4 || state.enableLiveSync) {
                                       Navigator.of(dCtx).pop(p);
                                     }
                                   },
-                                  child: const Text('Save PIN'),
+                                  child: Text(state.enableLiveSync
+                                      ? 'Reset PIN'
+                                      : 'Save PIN'),
                                 ),
                               ],
                             ),
@@ -1945,7 +1962,7 @@ class _PortalStaffManagementViewState
                           newPinCtrl.dispose();
                           if (updated != null && mounted) {
                             await state.resetStaffPinLive(u, newPin: updated);
-                            if (mounted) {
+                            if (mounted && !state.enableLiveSync) {
                               showAppToast(
                                   context, 'PIN updated for ${u.name}');
                             }
@@ -2172,16 +2189,24 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
                           return;
                         }
                         setDlg(() => creating = true);
-                        await widget.state.createZoneLive(
-                          name: zName,
-                          description: descCtrl.text.trim(),
-                        );
-                        for (var i = 1; i <= count; i++) {
-                          await widget.state.addTable(
-                            zone: zName,
-                            tableName: 'Table $i',
-                            capacity: cap.clamp(1, 50),
+                        try {
+                          await widget.state.createZoneLive(
+                            name: zName,
+                            description: descCtrl.text.trim(),
+                            isActive: active,
+                            capacity: int.tryParse(zoneCapCtrl.text.trim()) ?? 0,
+                            tables: count,
+                            seats: cap.clamp(1, 50),
                           );
+                        } on Exception catch (e) {
+                          if (ctx.mounted) {
+                            setDlg(() => creating = false);
+                            showAppToast(ctx,
+                                'Not all created: ${AppState.errorText(e)}',
+                                isError: true,
+                                duration: const Duration(seconds: 4));
+                          }
+                          return;
                         }
                         if (mounted) {
                           setState(() {
@@ -2216,9 +2241,15 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
 
   Future<void> _showEditZoneDialog(String zoneName) async {
     final nameCtrl = TextEditingController(text: zoneName);
-    final descCtrl =
-        TextEditingController(text: _zoneDescriptions[zoneName] ?? '');
-    var active = !_inactiveZones.contains(zoneName);
+    final row = widget.state.zoneRow(zoneName);
+    final oldDesc = row == null
+        ? _zoneDescriptions[zoneName] ?? ''
+        : '${row['zone_description'] ?? ''}';
+    final wasActive = row == null
+        ? !_inactiveZones.contains(zoneName)
+        : row['is_active'] != 0 && row['is_active'] != false;
+    final descCtrl = TextEditingController(text: oldDesc);
+    var active = wasActive;
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -2262,7 +2293,9 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
               onPressed: () {
                 final newName = nameCtrl.text.trim();
                 if (newName.isEmpty) return;
-                if (newName != zoneName || descCtrl.text.trim().isNotEmpty) {
+                if (newName != zoneName ||
+                    descCtrl.text.trim() != oldDesc ||
+                    active != wasActive) {
                   widget.state.renameZone(
                     zoneName,
                     newName,
@@ -2299,7 +2332,8 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
         .toList();
     var selectedZone = t.zone.trim().isEmpty ? 'Main Hall' : t.zone.trim();
     if (!zoneNames.contains(selectedZone)) zoneNames.insert(0, selectedZone);
-    var status = t.isOccupied ? 'occupied' : 'available';
+    final oldStatus = t.isOccupied ? 'occupied' : 'available';
+    var status = oldStatus;
 
     await showDialog<void>(
       context: context,
@@ -2379,7 +2413,8 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
                   tableName: clean,
                   capacity: int.tryParse(capCtrl.text.trim()) ?? t.capacity,
                   zone: selectedZone,
-                  status: status,
+                  // "Occupied" stands for several states of the server: only a real change is sent
+                  status: status == oldStatus ? null : status,
                 );
                 Navigator.of(ctx).pop();
                 showAppToast(context, 'Updated $clean');

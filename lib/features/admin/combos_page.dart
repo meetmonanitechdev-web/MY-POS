@@ -45,6 +45,21 @@ class _CombosPageState extends State<CombosPage> {
     });
   }
 
+  Future<bool> _change(Future<void> Function() save) async {
+    String? problem;
+    try {
+      await save();
+    } on Exception catch (e) {
+      problem = AppState.errorText(e);
+    }
+    if (!mounted) return false;
+    await _load();
+    if (problem != null && mounted) {
+      showAppToast(context, problem, isError: true);
+    }
+    return problem == null;
+  }
+
   Future<void> _createCombo() async {
     final name = _nameCtrl.text.trim();
     final price = double.tryParse(_priceCtrl.text.trim()) ?? 0.0;
@@ -76,7 +91,9 @@ class _CombosPageState extends State<CombosPage> {
       }
     } catch (e) {
       if (mounted) {
-        showAppToast(context, 'Failed to create combo: $e', isError: true);
+        showAppToast(
+            context, 'Failed to create combo: ${AppState.errorText(e)}',
+            isError: true);
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -287,35 +304,19 @@ class _CombosPageState extends State<CombosPage> {
                             Switch(
                               value: c.isAvailable,
                               onChanged: (v) async {
-                                await state.updateMenuItemAdmin(
-                                  id: c.id,
-                                  isAvailable: v,
-                                );
-                                if (c.itemCode.startsWith('CMB') ||
-                                    c.category.toLowerCase() == 'combos') {
-                                  await state
-                                      .updateLiveCombo(
-                                        comboId: '${c.id}',
-                                        body: {'is_available': v ? 1 : 0},
-                                      )
-                                      .catchError((_) {});
-                                }
-                                await _load();
+                                await _change(() => state.updateMenuItemAdmin(
+                                      id: c.id,
+                                      isAvailable: v,
+                                    ));
                               },
                             ),
                             IconButton(
                               icon: const Icon(Icons.delete_outline,
                                   color: Color(0xFFDC2626)),
                               onPressed: () async {
-                                await state.deleteMenuItemAdmin(c.id);
-                                if (c.itemCode.startsWith('CMB') ||
-                                    c.category.toLowerCase() == 'combos') {
-                                  await state
-                                      .deleteLiveCombo('${c.id}')
-                                      .catchError((_) {});
-                                }
-                                await _load();
-                                if (context.mounted) {
+                                final ok = await _change(
+                                    () => state.deleteMenuItemAdmin(c.id));
+                                if (ok && context.mounted) {
                                   showAppToast(
                                       context, 'Deleted combo ${c.name}');
                                 }

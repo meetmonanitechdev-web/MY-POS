@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../core/data/mock_data.dart';
 import '../../core/utils/csv_downloader.dart';
 import '../../core/widgets/app_toast.dart';
 
@@ -15,22 +16,22 @@ class BanquetReportsPage extends StatelessWidget {
 
     final totalEstimated = active.fold<double>(
       0,
-      (s, b) => s + ((b['package_amount'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['package_amount']) ?? 0.0),
     );
     final advanceCollected = active.fold<double>(
       0,
-      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
     );
     final totalCollected = active.fold<double>(0, (s, b) {
-      final pkg = (b['package_amount'] as num?)?.toDouble() ?? 0.0;
-      final adv = (b['advance_paid'] as num?)?.toDouble() ?? 0.0;
+      final pkg = doubleOrNull(b['package_amount']) ?? 0.0;
+      final adv = doubleOrNull(b['advance_paid']) ?? 0.0;
       return s + (b['status'] == 'Completed' ? pkg : adv);
     });
     final pendingAmt =
         (totalEstimated - totalCollected).clamp(0.0, totalEstimated);
     final refundedAmt = cancelled.fold<double>(
       0,
-      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
     );
     final confirmedCount =
         active.where((b) => b['status'] == 'Confirmed').length;
@@ -198,7 +199,7 @@ class BanquetReportsPage extends StatelessWidget {
                   _StatLine('Cancelled Bookings', '${cancelled.length}'),
                   _StatLine(
                     'Total Guests Booked',
-                    '${active.fold<int>(0, (s, b) => s + ((b['guest_count'] as num?)?.toInt() ?? 0))}',
+                    '${active.fold<int>(0, (s, b) => s + (intOrNull(b['guest_count']) ?? 0))}',
                   ),
                 ],
               ),
@@ -242,7 +243,7 @@ class BanquetReportsPage extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             Text(
-                              '₹${((b['package_amount'] as num?) ?? 0).toStringAsFixed(0)}',
+                              '₹${(doubleOrNull(b['package_amount']) ?? 0).toStringAsFixed(0)}',
                               style: const TextStyle(fontWeight: FontWeight.w800),
                             ),
                             Text(

@@ -309,12 +309,13 @@ class _BillsList extends StatelessWidget {
                       children: [
                         OutlinedButton.icon(
                           onPressed: () async {
-                            var picked = order.paymentMethod;
-                            final chosen = await showDialog<PaymentMethodType>(
+                            (PaymentMethodType, String)? picked;
+                            final chosen = await showDialog<
+                                (PaymentMethodType, String)>(
                               context: context,
                               builder: (dCtx) => StatefulBuilder(
                                 builder: (dCtx, setD) {
-                                  final opts = [
+                                  const opts = [
                                     (PaymentMethodType.cash, 'Cash', Icons.payments_outlined),
                                     (PaymentMethodType.upi, 'UPI', Icons.qr_code_scanner),
                                     (PaymentMethodType.card, 'Card', Icons.credit_card),
@@ -322,6 +323,13 @@ class _BillsList extends StatelessWidget {
                                     (PaymentMethodType.due, 'Credit', Icons.assignment_outlined),
                                     (PaymentMethodType.online, 'Complimentary', Icons.card_giftcard),
                                   ];
+                                  final current = opts.firstWhere(
+                                    (o) => order.isComplimentary
+                                        ? o.$2 == 'Complimentary'
+                                        : o.$1 == order.paymentMethod,
+                                  );
+                                  final selected =
+                                      picked ?? (current.$1, current.$2);
                                   return AlertDialog(
                                     insetPadding: const EdgeInsets.symmetric(
                                         horizontal: 16, vertical: 24),
@@ -380,11 +388,11 @@ class _BillsList extends StatelessWidget {
                                                 runSpacing: 8,
                                                 children: opts.map((opt) {
                                                   final (m, label, icon) = opt;
-                                                  final sel = picked == m &&
-                                                      label != 'Complimentary';
+                                                  final sel =
+                                                      selected.$2 == label;
                                                   return InkWell(
                                                     onTap: () => setD(
-                                                        () => picked = m),
+                                                        () => picked = (m, label)),
                                                     borderRadius:
                                                         BorderRadius.circular(
                                                             10),
@@ -457,7 +465,7 @@ class _BillsList extends StatelessWidget {
                                           backgroundColor: AppTheme.brandPlum,
                                         ),
                                         onPressed: () =>
-                                            Navigator.of(dCtx).pop(picked),
+                                            Navigator.of(dCtx).pop(selected),
                                         child: const Text('Update'),
                                       ),
                                     ],
@@ -466,14 +474,24 @@ class _BillsList extends StatelessWidget {
                               ),
                             );
                             if (chosen != null && context.mounted) {
-                              await state.updateSettledPaymentMethod(
+                              final (method, label) = chosen;
+                              final refused =
+                                  await state.updateSettledPaymentMethod(
                                 order.id,
-                                chosen,
+                                method,
+                                serverCode: switch (label) {
+                                  'Wallet' => 'wallet',
+                                  'Complimentary' => 'complimentary',
+                                  _ => method.name,
+                                },
                               );
                               if (context.mounted) {
                                 showAppToast(
                                   context,
-                                  'Payment updated to ${chosen.label}',
+                                  refused == null
+                                      ? 'Payment updated to $label'
+                                      : 'Not updated: $refused',
+                                  isError: refused != null,
                                 );
                               }
                             }
@@ -576,13 +594,16 @@ class _BillsList extends StatelessWidget {
                               ),
                             );
                             if (result != null && context.mounted) {
-                              await state.updateBillItems(
-                                order.id,
-                                order.items,
-                                discountAmount: result,
-                              );
+                              final refused = await state.updateSettledDiscount(
+                                  order.id, result);
                               if (context.mounted) {
-                                showAppToast(context, 'Discount updated');
+                                showAppToast(
+                                  context,
+                                  refused == null
+                                      ? 'Discount updated'
+                                      : 'Not updated: $refused',
+                                  isError: refused != null,
+                                );
                               }
                             }
                           },
@@ -754,8 +775,9 @@ class _HoldBillsTab extends StatelessWidget {
                   '${h.tableName} • ${h.heldBy.isNotEmpty ? h.heldBy : '${h.guestCount} guest(s)'}',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                subtitle: Text(
-                    '${h.items.length} item(s) • ₹${h.items.fold<double>(0.0, (s, i) => s + i.lineTotal).toStringAsFixed(2)}'),
+                subtitle: Text(h.items.isEmpty
+                    ? '${h.totalQty} item(s)'
+                    : '${h.items.length} item(s) • ₹${h.items.fold<double>(0.0, (s, i) => s + i.lineTotal).toStringAsFixed(2)}'),
                 trailing: IconButton(
                   tooltip: 'Discard Held Order',
                   icon: const Icon(Icons.delete_outline,

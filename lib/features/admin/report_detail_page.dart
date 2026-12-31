@@ -88,7 +88,6 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
   }
 
   String _buildCsv(
-    List<OrderRecord> orders,
     List<OrderRecord> valid,
     Map<PaymentMethodType, ({int count, double amount})> payMap,
     Map<OrderType, ({int count, double amount})> typeMap,
@@ -100,7 +99,7 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
     buf.writeln('');
     buf.writeln('Metric,Value');
     buf.writeln('Total Revenue,${valid.fold<double>(0, (s, o) => s + o.total).toStringAsFixed(2)}');
-    buf.writeln('Total Orders,${orders.length}');
+    buf.writeln('Total Orders,${valid.length}');
     buf.writeln('Total Discount,${valid.fold<double>(0, (s, o) => s + o.discount).toStringAsFixed(2)}');
     buf.writeln('Total Tax,${valid.fold<double>(0, (s, o) => s + o.tax).toStringAsFixed(2)}');
     buf.writeln('');
@@ -127,27 +126,28 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
     final canGoNext = !_anchorDate.isAtSameMomentAs(today) &&
         _anchorDate.isBefore(today);
 
-    final orders = state.allOrders
-        .where((o) => !o.createdAt.isBefore(start) && !o.createdAt.isAfter(end))
-        .toList();
-    final valid =
-        orders.where((o) => !o.isCancelled && !o.isComplimentary).toList();
+    final orders = state.reportOrders(start, end);
+    final valid = state.reportSales(start, end);
 
     final totalRev = valid.fold<double>(0, (s, o) => s + o.total);
     final totalDisc = valid.fold<double>(0, (s, o) => s + o.discount);
     final totalTax = valid.fold<double>(0, (s, o) => s + o.tax);
     final compOrders = orders.where((o) => o.isComplimentary).toList();
     final cancOrders = orders.where((o) => o.isCancelled).toList();
-    final dueOrders =
-        valid.where((o) => o.paymentMethod == PaymentMethodType.due).toList();
+    final dueOrders = orders
+        .where((o) =>
+            !o.isCancelled &&
+            !o.isComplimentary &&
+            (state.enableLiveSync
+                ? o.bucket == BillBucket.hold
+                : o.paymentMethod == PaymentMethodType.due))
+        .toList();
 
     final payMap = <PaymentMethodType, ({int count, double amount})>{
       for (final m in PaymentMethodType.values)
         m: (
-          count: valid.where((o) => o.paymentMethod == m).length,
-          amount: valid
-              .where((o) => o.paymentMethod == m)
-              .fold<double>(0, (s, o) => s + o.total),
+          count: valid.where((o) => o.paidBy.containsKey(m)).length,
+          amount: valid.fold<double>(0, (s, o) => s + (o.paidBy[m] ?? 0)),
         ),
     };
     final typeMap = <OrderType, ({int count, double amount})>{
@@ -193,7 +193,7 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
             ? '${_anchorDate.year}-${_anchorDate.month.toString().padLeft(2, '0')}'
             : '${_isoDate(start)} to ${_isoDate(end)}');
 
-    final csvData = _buildCsv(orders, valid, payMap, typeMap);
+    final csvData = _buildCsv(valid, payMap, typeMap);
     final csvFilename =
         '${widget.reportId}_report_${_isoDate(_anchorDate)}.csv';
 
@@ -207,7 +207,7 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
       ),
       (
         'Total Orders',
-        '${orders.length}',
+        '${valid.length}',
         'Latest metrics',
         const Color(0xFFEFF6FF),
         const Color(0xFF2563EB),
@@ -536,6 +536,24 @@ class _ReportDetailPageState extends State<ReportDetailPage> {
                   : modEvents
                       .map((e) => [e.billNumber, e.itemName, e.reason])
                       .toList(),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (widget.reportId == 'staff' && state.enableLiveSync) ...[
+            _BreakdownTableCard(
+              title: 'Staff Performance',
+              headers: const ['Staff', 'Orders', 'Revenue'],
+              rows: [
+                for (final s in state.reportStaff(start, end))
+                  [
+                    '${s['name'] ?? ''}',
+                    '${s['orders_created'] ?? 0}',
+                    state.formatCurrency(
+                      doubleOrNull(s['total_revenue']) ?? 0,
+                      respectHide: false,
+                    ),
+                  ],
+              ],
             ),
             const SizedBox(height: 14),
           ],

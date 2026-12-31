@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'mock_data.dart';
 
 /// Granular permissions matching LiveRestro Management Roles & Permissions.
 enum AppPermission {
@@ -56,6 +57,50 @@ enum AppPermission {
   final String label;
   final String description;
   final String category;
+
+  /// Permission codes of the server behind this switch. An empty list needs no permission there.
+  List<String> get serverCodes => switch (this) {
+        createOrder => const ['order.create'],
+        updateOrder => const ['order.update'],
+        viewOwnOrders => const ['order.view_own'],
+        viewAllOrders => const ['order.view_all'],
+        viewKitchen => const ['order.view_kds'],
+        updateKotStatus => const ['order.update_kot_status'],
+        markItemAvailability => const ['order.mark_item_availability'],
+        addTemporaryItem => const ['order.temp_item'],
+        markComplimentary => const ['order.complimentary'],
+        settleBill => const ['payment.take', 'bill.settle'],
+        voidItem => const ['bill.void_item'],
+        voidBill => const ['bill.void'],
+        refundBill => const ['bill.refund'],
+        viewBills => const ['bill.view'],
+        reprintBill => const ['bill.reprint'],
+        applyDiscount => const ['discount.apply'],
+        viewReports => const ['report.view'],
+        exportReports => const ['report.export'],
+        manageMenu => const ['menu.edit'],
+        viewInventory => const ['inventory.view'],
+        manageInventory => const ['inventory.manage'],
+        viewExpenses => const ['expense.view'],
+        addExpenses => const ['expense.create'],
+        approveExpenses => const ['expense.approve'],
+        manageStaffRoles => const ['staff.manage'],
+        manageAdminSettings => const ['settings.manage', 'table.edit'],
+        viewAuditLog => const ['audit.view'],
+        approveOverrides => const ['override.approve'],
+        // Not on the server: each follows the permission it needs there
+        viewDashboard => const ['report.view'],
+        editBill => const ['order.update', 'order.create'],
+        manageCombos => const ['menu.edit'],
+        manageBanquet => const ['settings.manage'],
+      };
+
+  static Set<AppPermission> fromServerCodes(Iterable<String> codes) {
+    final held = codes.toSet();
+    return values.where((p) => p.serverCodes.any(held.contains)).toSet();
+  }
+
+  bool get _isAlias => index >= viewDashboard.index;
 }
 
 class PosRole {
@@ -65,7 +110,43 @@ class PosRole {
     required this.description,
     required this.permissions,
     this.isSystem = false,
+    this.serverCodes,
   });
+
+  /// A role of the server, from GET /roles and GET /roles/:id.
+  factory PosRole.fromServer(Map<String, dynamic> json, List<String> codes) {
+    final isOwner = json['is_owner'] == true || json['is_owner'] == 1;
+    return PosRole(
+      id: 'srv_role_${json['id']}',
+      name: (json['name'] ?? 'Role').toString(),
+      description: (json['description'] ?? '').toString(),
+      isSystem: isOwner,
+      permissions: isOwner
+          ? AppPermission.values.toSet()
+          : AppPermission.fromServerCodes(codes),
+      serverCodes: codes,
+    );
+  }
+
+  /// Codes the role has on the server; null for a role that is only in this app.
+  final List<String>? serverCodes;
+
+  /// Codes to save: switches that were not touched, and codes this app has no switch for, stay as they are.
+  List<String> codesToSave() {
+    final before = serverCodes ?? const <String>[];
+    final wasOn = AppPermission.fromServerCodes(before);
+    final known = {for (final p in AppPermission.values) ...p.serverCodes};
+    return {
+      ...before.where((c) => !known.contains(c)),
+      for (final p in permissions)
+        if (p._isAlias) ...[
+          if (!wasOn.contains(p)) p.serverCodes.first,
+        ] else
+          ...(wasOn.contains(p)
+              ? p.serverCodes.where(before.contains)
+              : p.serverCodes),
+    }.toList();
+  }
 
   final String id;
   final String name;
@@ -86,6 +167,7 @@ class PosRole {
       description: description ?? this.description,
       permissions: permissions ?? this.permissions,
       isSystem: isSystem,
+      serverCodes: serverCodes,
     );
   }
 
@@ -95,6 +177,7 @@ class PosRole {
         'description': description,
         'isSystem': isSystem,
         'permissions': permissions.map((e) => e.name).toList(),
+        if (serverCodes != null) 'serverCodes': serverCodes,
       };
 
   factory PosRole.fromJson(Map<String, dynamic> json) {
@@ -110,6 +193,7 @@ class PosRole {
       description: (json['description'] ?? '').toString(),
       isSystem: json['isSystem'] == true,
       permissions: parsedPerms,
+      serverCodes: (json['serverCodes'] as List?)?.map((e) => '$e').toList(),
     );
   }
 
@@ -256,12 +340,12 @@ class PosStaffUser {
         pin: (json['pin'] ?? '').toString(),
         setupCode: (json['setupCode'] ?? '').toString(),
         businessName: (json['businessName'] ?? '').toString(),
-        outletId: (json['outletId'] as num?)?.toInt() ?? 79,
+        outletId: intOrNull(json['outletId']) ?? 79,
         email: (json['email'] ?? '').toString(),
         photoBase64: (json['photoBase64'] ?? '').toString(),
         assignedSection: (json['assignedSection'] ?? '').toString(),
         joiningDate: (json['joiningDate'] ?? '').toString(),
-        salary: (json['salary'] as num?)?.toDouble() ?? 0,
+        salary: doubleOrNull(json['salary']) ?? 0,
         geofenceLogin: json['geofenceLogin'] == true,
         shiftRestrictions: json['shiftRestrictions'] == true,
         allowAllTables: json['allowAllTables'] != false,

@@ -198,7 +198,7 @@ class EscPosBuilder {
     final n = order.splitPayments.length;
     for (var i = 0; i < n; i++) {
       final sp = order.splitPayments[i];
-      final partAmt = (sp['amount'] as num?)?.toDouble() ?? 0.0;
+      final partAmt = doubleOrNull(sp['amount']) ?? 0.0;
       final partMethod = (sp['method'] ?? 'Cash').toString();
       all.addAll(
         buildBillBytes(

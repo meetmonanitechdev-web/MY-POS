@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../state/app_state.dart';
 
 OverlayEntry? _activeToastEntry;
 
@@ -17,6 +18,26 @@ void showAppToast(
     isError: isError,
     duration: duration,
   );
+}
+
+/// Runs a change on the server and shows the reason when it is refused. True when it was saved.
+Future<bool> savedOrToast(
+  BuildContext context,
+  Future<void> Function() save,
+) async {
+  final overlay = Overlay.maybeOf(context, rootOverlay: true);
+  try {
+    await save();
+    return true;
+  } on Exception catch (e) {
+    showAppToastWithOverlay(
+      overlay,
+      AppState.errorText(e),
+      isError: true,
+      duration: const Duration(milliseconds: 4500),
+    );
+    return false;
+  }
 }
 
 /// Shows a short toast using a previously captured [OverlayState].

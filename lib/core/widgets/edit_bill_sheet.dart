@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../features/orders/decrease_item_dialog.dart';
 import '../api/live_restro_api.dart';
@@ -10,6 +11,21 @@ import 'item_options_picker.dart';
 
 /// Opens a bottom sheet allowing staff to add or modify items on an existing bill.
 Future<bool> showEditBillSheet(BuildContext context, OrderRecord order) async {
+  final state = AppStateScope.of(context);
+  if (state.enableLiveSync) {
+    // The lists come without items, and another screen may have changed the order
+    try {
+      order =
+          await state.loadOrder(order.id, tableName: order.tableName) ?? order;
+    } on Exception catch (e) {
+      if (context.mounted) {
+        showAppToast(context, 'Bill not loaded: ${AppState.errorText(e)}',
+            isError: true);
+      }
+      return false;
+    }
+    if (!context.mounted) return false;
+  }
   final result = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
@@ -124,6 +140,8 @@ class _EditBillSheetState extends State<_EditBillSheet> {
     int delta, {
     int? itemId,
     List<String> modifications = const [],
+    int? variantId,
+    List<Map<String, dynamic>> addons = const [],
   }) {
     final cur = _addedCart[variantKey];
     final nextQty = (cur?.quantity ?? 0) + delta;
@@ -139,13 +157,15 @@ class _EditBillSheetState extends State<_EditBillSheet> {
           quantity: nextQty,
           unitPrice: price,
           modifications: modifications,
+          variantId: variantId,
+          addons: addons,
         );
       }
     });
   }
 
   Future<void> _addMenuItemWithOptions(MenuItemOption m) async {
-    if (m.variants.isEmpty && m.addonIds.isEmpty) {
+    if (m.variants.isEmpty && m.addonIds.isEmpty && m.addons.isEmpty) {
       final plainKey = OrderLineItem.plainKey(m.name);
       _changeAddedQty(plainKey, m.name, m.price, 1, itemId: m.id);
       return;
@@ -166,6 +186,8 @@ class _EditBillSheetState extends State<_EditBillSheet> {
       1,
       itemId: m.id,
       modifications: picked.modifications,
+      variantId: picked.variantId,
+      addons: picked.addons,
     );
   }
 
@@ -203,16 +225,32 @@ class _EditBillSheetState extends State<_EditBillSheet> {
     return map.values.toList();
   }
 
+  /// The lines of the bill that stay, each with its own row on the server, and below them the new ones.
+  List<OrderLineItem> _itemsToSave(List<OrderLineItem> newItems) {
+    final left = {
+      for (final e in _cart.entries)
+        e.key: math.min(e.value.quantity, _originalQty[e.key] ?? 0),
+    };
+    final kept = <OrderLineItem>[];
+    for (final item in widget.order.items) {
+      final quantity = math.min(item.quantity, left[item.variantKey] ?? 0);
+      if (quantity <= 0) continue;
+      left[item.variantKey] = left[item.variantKey]! - quantity;
+      kept.add(item.copyWith(quantity: quantity));
+    }
+    return [...kept, ...newItems];
+  }
+
   Future<void> _saveAndPrintKot() async {
-    final items = _mergedItems();
-    if (items.isEmpty) return;
+    if (_mergedItems().isEmpty) return;
     setState(() => _saving = true);
     final state = AppStateScope.of(context);
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    final kotItems = _addedKotItems();
-    await state.updateBillItems(
+    final kotItems = [for (final i in _addedKotItems()) i.asNewLine()];
+    final refused = await state.updateBillItems(
       widget.order.id,
-      items,
+      _itemsToSave(kotItems),
+      previousItems: widget.order.items,
       kotItems: kotItems,
       action: kotItems.isNotEmpty ? 'kot_print' : null,
       discountAmount: widget.order.discount,
@@ -220,6 +258,10 @@ class _EditBillSheetState extends State<_EditBillSheet> {
       isLoyalty: widget.order.isLoyalty,
       auditEvents: _pendingAuditEvents,
     );
+    if (refused != null) {
+      if (mounted) setState(() => _saving = false);
+      return;
+    }
     if (!mounted) return;
     final nav = Navigator.of(context);
     final hostCtx = nav.context;

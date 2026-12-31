@@ -16,7 +16,7 @@ Future<String?> showBogoOfferDialog(
     builder: (dCtx) {
       final state = AppStateScope.of(dCtx);
       final enabledRules =
-          state.bogoOffers.where((r) => r.enabled).toList();
+          state.bogoOffers.where((r) => r.enabled && r.runningNow).toList();
       final menuNamesById = {for (final m in state.menuItems) m.id: m.name};
 
       return Dialog(

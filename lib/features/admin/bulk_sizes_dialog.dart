@@ -588,11 +588,14 @@ class _BulkSizesDialogState extends State<_BulkSizesDialog>
     ];
     setState(() => _applying = true);
     try {
-      await widget.appState.bulkAssignSizesAdmin(
-        itemIds: _pickedItemIds.toList(),
-        variants: variants,
+      final ok = await savedOrToast(
+        context,
+        () => widget.appState.bulkAssignSizesAdmin(
+          itemIds: _pickedItemIds.toList(),
+          variants: variants,
+        ),
       );
-      if (mounted) {
+      if (ok && mounted) {
         showAppToast(
             context, 'Assigned ${variants.length} sizes to ${_pickedItemIds.length} items');
         Navigator.of(context).pop(true);
@@ -731,50 +734,37 @@ class _BulkSizesDialogState extends State<_BulkSizesDialog>
   Future<void> _renameSizeAcrossItems(String oldName) async {
     final newName = _renameSizeCtrl.text.trim();
     if (newName.isEmpty || newName == oldName) return;
-    var updatedCount = 0;
-    for (final m in widget.appState.menuItems) {
-      if (!m.variants.any((v) => v.name.trim() == oldName)) continue;
-      final nextVariants = m.variants
-          .map((v) => v.name.trim() == oldName
-              ? MenuVariantOption(id: v.id, name: newName, price: v.price)
-              : v)
-          .toList();
-      await widget.appState.updateMenuItemAdmin(
-        id: m.id,
-        name: m.name,
-        price: m.price,
-        category: m.category,
-        isVeg: m.isVeg,
-        variants: nextVariants,
-      );
-      updatedCount++;
-    }
-    if (mounted) {
+    final sizes = {
+      for (final m in widget.appState.menuItems)
+        if (m.variants.any((v) => v.name.trim() == oldName))
+          m.id: [
+            for (final v in m.variants)
+              v.name.trim() == oldName
+                  ? MenuVariantOption(
+                      id: v.id, name: newName, price: v.price, cost: v.cost)
+                  : v,
+          ],
+    };
+    final ok = await savedOrToast(
+        context, () => widget.appState.setSizesAdmin(sizes));
+    if (ok && mounted) {
       showAppToast(
-          context, 'Renamed "$oldName" → "$newName" ($updatedCount items)');
+          context, 'Renamed "$oldName" → "$newName" (${sizes.length} items)');
       setState(() => _selectedEditSize = newName);
     }
   }
 
   Future<void> _deleteSizeAcrossItems(String sizeName) async {
-    var updatedCount = 0;
-    for (final m in widget.appState.menuItems) {
-      if (!m.variants.any((v) => v.name.trim() == sizeName)) continue;
-      final nextVariants =
-          m.variants.where((v) => v.name.trim() != sizeName).toList();
-      await widget.appState.updateMenuItemAdmin(
-        id: m.id,
-        name: m.name,
-        price: m.price,
-        category: m.category,
-        isVeg: m.isVeg,
-        variants: nextVariants,
-      );
-      updatedCount++;
-    }
-    if (mounted) {
+    final sizes = {
+      for (final m in widget.appState.menuItems)
+        if (m.variants.any((v) => v.name.trim() == sizeName))
+          m.id: m.variants.where((v) => v.name.trim() != sizeName).toList(),
+    };
+    final ok = await savedOrToast(
+        context, () => widget.appState.setSizesAdmin(sizes));
+    if (ok && mounted) {
       showAppToast(
-          context, 'Removed "$sizeName" from $updatedCount items');
+          context, 'Removed "$sizeName" from ${sizes.length} items');
       setState(() => _selectedEditSize = null);
     }
   }
@@ -884,29 +874,18 @@ class _BulkSizesDialogState extends State<_BulkSizesDialog>
       showAppToast(context, 'Enter a base item name', isError: true);
       return;
     }
-    final primary = selected.first;
-    final variants = selected.map((m) {
-      final lbl = (_mergeLabelCtrls[m.id]?.text ?? '').trim();
-      final finalLbl = lbl.isEmpty ? m.name : lbl;
-      return MenuVariantOption(
-        id: finalLbl.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_'),
-        name: finalLbl,
-        price: m.price,
-      );
-    }).toList();
-
-    await widget.appState.updateMenuItemAdmin(
-      id: primary.id,
-      name: baseName,
-      price: primary.price,
-      category: primary.category,
-      isVeg: primary.isVeg,
-      variants: variants,
+    final sizeNames = {
+      for (final m in selected)
+        m.id: switch ((_mergeLabelCtrls[m.id]?.text ?? '').trim()) {
+          '' => m.name,
+          final label => label,
+        },
+    };
+    final ok = await savedOrToast(
+      context,
+      () => widget.appState.mergeIntoSizesAdmin(baseName, sizeNames),
     );
-    for (final other in selected.skip(1)) {
-      await widget.appState.deleteMenuItemAdmin(other.id);
-    }
-    if (mounted) {
+    if (ok && mounted) {
       showAppToast(
           context, 'Merged ${selected.length} items into "$baseName"');
       Navigator.of(context).pop(true);

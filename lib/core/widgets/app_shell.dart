@@ -21,6 +21,7 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'app_drawer.dart';
 import 'app_toast.dart';
+import 'code_dialog.dart';
 import 'pending_orders_dialog.dart';
 
 /// Main responsive shell containing Top AppBar, Sidebar Drawer, and 5-item Bottom Nav.
@@ -53,17 +54,32 @@ class _AppShellState extends State<AppShell> {
       if (_isAdminMode) {
         state.setKitchenSectionActive(false);
       }
+      state.askManagerPin = (message) async => mounted
+          ? showCodeDialog(
+              context,
+              title: 'Manager PIN',
+              message: message,
+              length: 4,
+              obscure: true,
+            )
+          : null;
     }
     if (state.liveNoticeSeq > _lastNoticeSeq) {
       _lastNoticeSeq = state.liveNoticeSeq;
       final msg = state.latestLiveNotice;
+      final isError = state.liveNoticeIsError;
       if (msg != null && msg.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
           if (state.soundEnabled && state.isKitchenSectionActive) {
             SystemSound.play(SystemSoundType.alert);
           }
-          showAppToast(context, msg);
+          showAppToast(
+            context,
+            msg,
+            isError: isError,
+            duration: Duration(milliseconds: msg.length > 40 ? 4500 : 1600),
+          );
         });
       }
     }

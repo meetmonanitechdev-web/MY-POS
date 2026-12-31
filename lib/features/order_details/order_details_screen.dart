@@ -86,7 +86,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
   @override
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
-    final allOrders = state.allOrders;
+    final allOrders = state.reportOrders(_appliedFrom, _appliedTo);
 
     final tableOptions = <String>{
       'All Tables',
@@ -98,14 +98,6 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     }.toList();
 
     final filtered = allOrders.where((order) {
-      final d = DateTime(
-        order.createdAt.year,
-        order.createdAt.month,
-        order.createdAt.day,
-      );
-      if (d.isBefore(_appliedFrom) || d.isAfter(_appliedTo)) {
-        return false;
-      }
       if (_appliedTable != 'All Tables' && order.tableName != _appliedTable) {
         return false;
       }

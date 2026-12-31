@@ -183,6 +183,8 @@ class _KitchenScreenState extends State<KitchenScreen> {
     final today = DateTime(now.year, now.month, now.day);
     final orders = state.allOrders.where((o) {
       if (o.isCancelled || o.bucket == BillBucket.hold) return false;
+      // Only saved, not sent to the kitchen
+      if (state.enableLiveSync && o.kotItems.isEmpty) return false;
       if (_orderTypeFilter != null && o.orderType != _orderTypeFilter) {
         return false;
       }

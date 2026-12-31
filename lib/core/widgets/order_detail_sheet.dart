@@ -37,6 +37,51 @@ class _OrderDetailSheet extends StatefulWidget {
 
 class _OrderDetailSheetState extends State<_OrderDetailSheet> {
   int _subTab = 0;
+  double? _loadedFor;
+
+  OrderRecord _current(AppState state) => state.allOrders.firstWhere(
+        (o) => o.id == state.serverIdOf(widget.orderId),
+        orElse: () => widget.fallback,
+      );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final state = AppStateScope.of(context);
+    if (!state.enableLiveSync) return;
+    final order = _current(state);
+    // The lists come without items; loaded again when the total changed since
+    if (_loadedFor == order.total ||
+        (_loadedFor != null && order.items.isNotEmpty)) {
+      return;
+    }
+    _loadedFor = order.total;
+    state.loadOrder(order.id, tableName: order.tableName).then((_) {},
+        onError: (Object e) {
+      if (mounted) {
+        showAppToast(context, 'Items not loaded: ${AppState.errorText(e)}',
+            isError: true);
+      }
+    });
+  }
+
+  /// A due bill needs to say who owes the money.
+  Future<void> _hold(AppState state, OrderRecord order) async {
+    if (state.enableLiveSync && order.customerName == 'Walk-in Guest') {
+      final customer = await showCustomerDetailsDialog(
+        context,
+        title: 'Hold as due bill',
+        subtitle: 'Who will pay later?',
+        initialPhone: order.customerPhone ?? '',
+      );
+      if (customer == null || !mounted) return;
+      state.holdOrder(order.id,
+          customerName: customer.name, customerPhone: customer.phone);
+    } else {
+      state.holdOrder(order.id);
+    }
+    Navigator.of(context).pop();
+  }
 
   String _formatDateTime(DateTime dt) {
     final day = dt.day.toString().padLeft(2, '0');
@@ -50,10 +95,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
   @override
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
-    final order = state.allOrders.firstWhere(
-      (o) => o.id == widget.orderId,
-      orElse: () => widget.fallback,
-    );
+    final order = _current(state);
     final mods = [
       ...state.modifiedOrdersSummary.events,
       ...state.cancelledKotSummary.events,
@@ -531,10 +573,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                     children: [
                       if (order.bucket == BillBucket.recent) ...[
                         OutlinedButton(
-                          onPressed: () {
-                            state.holdOrder(order.id);
-                            Navigator.of(context).pop();
-                          },
+                          onPressed: () => _hold(state, order),
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 12,
@@ -599,11 +638,14 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                             padding: const EdgeInsets.symmetric(vertical: 12),
                           ),
                           onPressed: () async {
-                            await state.refundOrder(order.id);
+                            final refused = await state.refundOrder(order.id);
                             if (context.mounted) {
                               showAppToast(
                                 context,
-                                'Refund issued (${order.billNumber})',
+                                refused == null
+                                    ? 'Refund issued (${order.billNumber})'
+                                    : 'Not refunded: $refused',
+                                isError: refused != null,
                               );
                               Navigator.of(context).pop();
                             }

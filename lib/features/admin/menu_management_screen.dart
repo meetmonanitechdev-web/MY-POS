@@ -61,8 +61,10 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
       if (mounted) {
         setState(() => _addons = list);
       }
-    } catch (_) {
-      // Offline/unconnected fallback keeps empty list safely.
+    } on Exception catch (e) {
+      if (mounted) {
+        showAppToast(context, AppState.errorText(e), isError: true);
+      }
     } finally {
       if (mounted) setState(() => _loadingAddons = false);
     }
@@ -557,11 +559,14 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                                             bg: const Color(0xFFFEE2E2),
                                             fg: const Color(0xFFDC2626),
                                             onTap: () async {
-                                              await appState
-                                                  .deleteMenuAddonAdmin(
-                                                      addon.id);
-                                              await _loadAddons();
-                                              if (context.mounted) {
+                                              final ok = await savedOrToast(
+                                                context,
+                                                () => appState
+                                                    .deleteMenuAddonAdmin(
+                                                        addon.id),
+                                              );
+                                              if (ok) await _loadAddons();
+                                              if (ok && context.mounted) {
                                                 showAppToast(context,
                                                     'Add-on deleted');
                                               }
@@ -584,17 +589,23 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
   }
 
   Future<void> _toggleFavorite(AppState appState, MenuItemOption item) async {
-    await appState.updateMenuItemAdmin(
-      id: item.id,
-      isFavorite: !item.isFavorite,
+    await savedOrToast(
+      context,
+      () => appState.updateMenuItemAdmin(
+        id: item.id,
+        isFavorite: !item.isFavorite,
+      ),
     );
     await _loadItems();
   }
 
   Future<void> _toggleAvailable(AppState appState, MenuItemOption item) async {
-    await appState.updateMenuItemAdmin(
-      id: item.id,
-      isAvailable: !item.isAvailable,
+    await savedOrToast(
+      context,
+      () => appState.updateMenuItemAdmin(
+        id: item.id,
+        isAvailable: !item.isAvailable,
+      ),
     );
     await _loadItems();
   }
@@ -622,10 +633,11 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
         ],
       ),
     );
-    if (ok == true) {
-      await appState.deleteMenuItemAdmin(item.id);
-      await _loadItems();
-      if (context.mounted) {
+    if (ok == true && context.mounted) {
+      final deleted = await savedOrToast(
+          context, () => appState.deleteMenuItemAdmin(item.id));
+      if (deleted) await _loadItems();
+      if (deleted && context.mounted) {
         showAppToast(context, 'Deleted ${item.name}');
       }
     }
@@ -684,15 +696,18 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
         ],
       ),
     );
-    if (saved == true && nameCtrl.text.trim().isNotEmpty) {
-      await appState.upsertMenuAddonAdmin(
-        id: existing?.id,
-        name: nameCtrl.text.trim(),
-        price: double.tryParse(priceCtrl.text.trim()) ?? 0.0,
-        cost: double.tryParse(costCtrl.text.trim()) ?? 0.0,
+    if (saved == true && nameCtrl.text.trim().isNotEmpty && context.mounted) {
+      final ok = await savedOrToast(
+        context,
+        () => appState.upsertMenuAddonAdmin(
+          id: existing?.id,
+          name: nameCtrl.text.trim(),
+          price: double.tryParse(priceCtrl.text.trim()) ?? 0.0,
+          cost: double.tryParse(costCtrl.text.trim()) ?? 0.0,
+        ),
       );
-      await _loadAddons();
-      if (context.mounted) {
+      if (ok) await _loadAddons();
+      if (ok && context.mounted) {
         showAppToast(context, 'Add-on saved');
       }
     }
@@ -709,6 +724,19 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
     final nameCtrl = TextEditingController();
     final priceCtrl = TextEditingController();
     final costCtrl = TextEditingController();
+
+    Future<void> saveSizes(BuildContext ctx, StateSetter setModalState) async {
+      await savedOrToast(
+        context,
+        () => appState.updateMenuItemAdmin(id: item.id, variants: variants),
+      );
+      await _loadItems();
+      // The server's sizes count: they have their ids, and after a refusal nothing changed
+      final now = _allItems.where((m) => m.id == item.id).firstOrNull;
+      if (now != null && ctx.mounted) {
+        setModalState(() => variants = [...now.variants]);
+      }
+    }
 
     await showDialog<void>(
       context: context,
@@ -845,10 +873,7 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                                           showForm = false;
                                           editingIndex = null;
                                         });
-                                        await appState.updateMenuItemAdmin(
-                                          id: item.id,
-                                          variants: variants,
-                                        );
+                                        await saveSizes(ctx, setModalState);
                                       },
                                       child: Text(editingIndex == null
                                           ? 'Save Variant'
@@ -946,11 +971,7 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                                               onPressed: () async {
                                                 setModalState(() =>
                                                     variants.removeAt(idx));
-                                                await appState
-                                                    .updateMenuItemAdmin(
-                                                  id: item.id,
-                                                  variants: variants,
-                                                );
+                                                await saveSizes(ctx, setModalState);
                                               },
                                             ),
                                           ],
@@ -1148,13 +1169,16 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
         ),
       ),
     );
-    if (saved == true) {
-      await appState.updateMenuItemAdmin(
-        id: item.id,
-        addonIds: selected.toList(),
+    if (saved == true && context.mounted) {
+      final ok = await savedOrToast(
+        context,
+        () => appState.updateMenuItemAdmin(
+          id: item.id,
+          addonIds: selected.toList(),
+        ),
       );
-      await _loadItems();
-      if (context.mounted) {
+      if (ok) await _loadItems();
+      if (ok && context.mounted) {
         showAppToast(context, 'Add-ons updated for ${item.name}');
       }
     }
@@ -1193,8 +1217,12 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                         backgroundColor: const Color(0xFFB45309)),
                     onPressed: () async {
                       if (ctrl.text.trim().isEmpty) return;
-                      await appState
-                          .createMenuCategoryAdmin(ctrl.text.trim());
+                      final ok = await savedOrToast(
+                        context,
+                        () => appState
+                            .createMenuCategoryAdmin(ctrl.text.trim()),
+                      );
+                      if (!ok) return;
                       if (ctx.mounted) Navigator.pop(ctx);
                       await _loadItems();
                       if (context.mounted) {
@@ -1314,9 +1342,17 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
             showAppToast(context, 'Imported $count items');
           }
         }
-      } catch (_) {
+      } catch (e) {
+        await _loadItems(); // some of them may be saved
         if (context.mounted) {
-          showAppToast(context, 'Invalid JSON format', isError: true);
+          showAppToast(
+            context,
+            e is FormatException || e is TypeError
+                ? 'Invalid JSON format'
+                : AppState.errorText(e),
+            isError: true,
+            duration: const Duration(milliseconds: 4500),
+          );
         }
       }
     }

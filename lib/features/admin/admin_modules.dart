@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/data/mock_data.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/code_dialog.dart';
 import '../order_details/order_details_screen.dart';
 import 'banquet_reports_page.dart';
 import 'bogo_offers_screen.dart';
@@ -592,7 +594,20 @@ class _StaffRolesScreenState extends State<StaffRolesScreen> {
   Future<void> _addStaffDialog() async {
     final nameCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
-    var role = 'Waiter';
+    final state = AppStateScope.of(context);
+    // The server only knows the roles of this restaurant; there is one owner
+    final roleNames = state.enableLiveSync
+        ? [
+            for (final r in state.roles)
+              if (r.id != 'role_admin') r.name,
+          ]
+        : const ['Owner', 'Manager', 'Cashier', 'Waiter', 'Kitchen'];
+    if (roleNames.isEmpty) {
+      showAppToast(context, 'Make a role first under Roles & Permissions',
+          isError: true);
+      return;
+    }
+    var role = roleNames.contains('Waiter') ? 'Waiter' : roleNames.first;
 
     final ok = await showDialog<bool>(
       context: context,
@@ -634,7 +649,7 @@ class _StaffRolesScreenState extends State<StaffRolesScreen> {
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
-                items: const ['Owner', 'Manager', 'Cashier', 'Waiter', 'Kitchen']
+                items: roleNames
                     .map((r) => DropdownMenuItem(value: r, child: Text(r)))
                     .toList(),
                 onChanged: (v) {
@@ -658,14 +673,26 @@ class _StaffRolesScreenState extends State<StaffRolesScreen> {
     );
 
     if (ok == true && nameCtrl.text.trim().isNotEmpty && mounted) {
-      await AppStateScope.of(context).createStaffAdmin(
-        name: nameCtrl.text.trim(),
-        role: role,
-        phone: phoneCtrl.text.trim(),
-      );
-      if (mounted) {
-        showAppToast(context, '${nameCtrl.text.trim()} added');
-        await _load();
+      final name = nameCtrl.text.trim();
+      try {
+        final code = await state.createStaffAdmin(
+          name: name,
+          role: role,
+          phone: phoneCtrl.text.trim(),
+        );
+        if (mounted) {
+          if (code.isEmpty) {
+            showAppToast(context, '$name added');
+          } else {
+            await showStaffSetupCode(context, name, code);
+          }
+          if (mounted) await _load();
+        }
+      } on Exception catch (e) {
+        if (mounted) {
+          showAppToast(context, '$name not added: ${AppState.errorText(e)}',
+              isError: true);
+        }
       }
     }
     nameCtrl.dispose();
@@ -716,13 +743,20 @@ class _StaffRolesScreenState extends State<StaffRolesScreen> {
                     trailing: Switch(
                       value: active,
                       onChanged: (v) async {
-                        final id = (s['id'] as num?)?.toInt() ?? 0;
+                        final id = intOrNull(s['id']) ?? 0;
                         if (id > 0) {
-                          await AppStateScope.of(context).updateStaffAdmin(
-                            id,
-                            status: v ? 'active' : 'inactive',
-                          );
-                          await _load();
+                          try {
+                            await AppStateScope.of(context).updateStaffAdmin(
+                              id,
+                              status: v ? 'active' : 'inactive',
+                            );
+                          } on Exception catch (e) {
+                            if (context.mounted) {
+                              showAppToast(context, AppState.errorText(e),
+                                  isError: true);
+                            }
+                          }
+                          if (mounted) await _load();
                         }
                       },
                     ),
@@ -794,22 +828,22 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
     final cancelled = _bookings.where((b) => b['status'] == 'Cancelled').toList();
     final totalEstimated = active.fold<double>(
       0,
-      (s, b) => s + ((b['package_amount'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['package_amount']) ?? 0.0),
     );
     final advanceCollected = active.fold<double>(
       0,
-      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
     );
     final totalCollected = active.fold<double>(0, (s, b) {
-      final pkg = (b['package_amount'] as num?)?.toDouble() ?? 0.0;
-      final adv = (b['advance_paid'] as num?)?.toDouble() ?? 0.0;
+      final pkg = doubleOrNull(b['package_amount']) ?? 0.0;
+      final adv = doubleOrNull(b['advance_paid']) ?? 0.0;
       return s + (b['status'] == 'Completed' ? pkg : adv);
     });
     final pendingAmt = (totalEstimated - totalCollected).clamp(0.0, totalEstimated);
     final confirmedCount = active.where((b) => b['status'] == 'Confirmed').length;
     final refundedAmt = cancelled.fold<double>(
       0,
-      (s, b) => s + ((b['advance_paid'] as num?)?.toDouble() ?? 0.0),
+      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
     );
 
     final kpiCards = [
@@ -968,8 +1002,8 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
               Color? dotColor;
               if (dayList.isNotEmpty) {
                 final b = dayList.first;
-                final pkg = (b['package_amount'] as num?)?.toDouble() ?? 0.0;
-                final adv = (b['advance_paid'] as num?)?.toDouble() ?? 0.0;
+                final pkg = doubleOrNull(b['package_amount']) ?? 0.0;
+                final adv = doubleOrNull(b['advance_paid']) ?? 0.0;
                 if (b['status'] == 'Completed' || (pkg > 0 && adv >= pkg)) {
                   dotColor = const Color(0xFF16A34A);
                 } else if (adv > 0) {
@@ -1109,7 +1143,7 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
                         ],
                       ),
                       Text(
-                        'Guests: ${b['guest_count']} • Package: ₹${((b['package_amount'] as num?) ?? 0).toStringAsFixed(0)} • Advance: ₹${((b['advance_paid'] as num?) ?? 0).toStringAsFixed(0)}',
+                        'Guests: ${b['guest_count']} • Package: ₹${(doubleOrNull(b['package_amount']) ?? 0).toStringAsFixed(0)} • Advance: ₹${(doubleOrNull(b['advance_paid']) ?? 0).toStringAsFixed(0)}',
                         style: const TextStyle(
                           fontSize: 12.5,
                           color: Color(0xFF4B5563),
@@ -1123,12 +1157,15 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
                             .map(
                               (s) => OutlinedButton(
                                 onPressed: () async {
-                                  await AppStateScope.of(context)
-                                      .updateBanquetStatusAdmin(
-                                    b['id'].toString(),
-                                    s,
+                                  await savedOrToast(
+                                    context,
+                                    () => AppStateScope.of(context)
+                                        .updateBanquetStatusAdmin(
+                                      b['id'].toString(),
+                                      s,
+                                    ),
                                   );
-                                  await _load();
+                                  if (mounted) await _load();
                                 },
                                 child: Text(s),
                               ),

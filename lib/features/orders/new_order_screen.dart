@@ -42,6 +42,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   final Set<int> _favoriteIds = {};
   final List<KotBatch> _kotBatches = [];
   final List<OrderLineItem> _newItems = [];
+
+  /// The order as it was loaded into the cart; what is missing from the cart later was removed here.
+  List<OrderLineItem> _loadedItems = const [];
   bool _lockKotBatches = false;
   bool _savedAlready = false;
   String _savedSignature = '';
@@ -132,6 +135,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
           o.orderType != OrderType.dineIn) {
         return false;
       }
+      // Two zones can both have a "Table 1"
+      if ((o.tableId ?? 0) > 0 && table.id > 0) return o.tableId == table.id;
       final oKey = _normTableKey(o.tableName);
       if (oKey.isEmpty) return false;
       return oKey == tFull ||
@@ -148,12 +153,164 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
   HeldCartOrder? _findHeldOrderForTable(AppState state, TableOption table) {
     for (final h in state.heldCartOrders) {
-      if ((table.id > 0 && h.tableId == table.id) ||
-          h.tableName.toLowerCase() == table.name.toLowerCase()) {
+      if (table.id > 0 && h.tableId > 0
+          ? h.tableId == table.id
+          : h.tableName.toLowerCase() == table.name.toLowerCase()) {
         return h;
       }
     }
     return null;
+  }
+
+  /// The running order of a table with its items, from the server when there is one. `ok` is false when it could not
+  /// be loaded; the reason is on the screen then.
+  Future<({bool ok, OrderRecord? order})> _loadTableOrder(
+    AppState state,
+    TableOption table,
+  ) async {
+    final known = _resolveActiveOrderForTable(state, table);
+    if (!state.enableLiveSync ||
+        (known == null && !table.isOccupied) ||
+        (known != null && known.id.startsWith('LOCAL-'))) {
+      return (ok: true, order: known);
+    }
+    String? problem;
+    try {
+      if (state.isApiConnected) {
+        var order = await state.fetchLiveTableOrder(table);
+        if (order == null && known != null) {
+          order =
+              await state.loadOrder(known.id, tableName: table.name) ?? known;
+        }
+        final closed = order != null &&
+            (order.bucket == BillBucket.settled || order.isCancelled);
+        return (ok: true, order: closed ? null : order);
+      }
+      if (known != null && known.items.isNotEmpty) {
+        return (ok: true, order: known);
+      }
+      problem = 'No connection to the server';
+    } on Exception catch (e) {
+      problem = AppState.errorText(e);
+    }
+    if (mounted) {
+      showAppToast(context, 'Order of ${table.shortName} not loaded: $problem',
+          isError: true, duration: const Duration(seconds: 4));
+    }
+    return (ok: false, order: null);
+  }
+
+  /// Puts an order in the cart, or empties the cart for a new one.
+  void _fillCart(OrderRecord? order, {bool isPrinted = false}) {
+    _editingOrderId = order?.id;
+    _editingBillNumber = order?.billNumber;
+    _hasDiscount = (order?.discount ?? 0) > 0;
+    _discountAmount = order?.discount ?? 0;
+    _discountIsPercent = false;
+    _isComplimentary = order?.isComplimentary ?? false;
+    _hasLoyalty = order?.isLoyalty ?? false;
+    _hasBogo = false;
+    _selectedBogoOfferId = null;
+    _splitEntries = const [];
+    _guestCount = 1;
+    _lockKotBatches = isPrinted;
+    _savedAlready = false;
+    _savedSignature = '';
+    _fillItems(order, isPrinted: isPrinted);
+    _customerNameCtrl.text =
+        order != null && order.customerName != 'Walk-in Guest'
+            ? order.customerName
+            : '';
+    _customerPhoneCtrl.text = order?.customerPhone ?? '';
+  }
+
+  /// The tickets that are in the kitchen, and below them what is not sent yet.
+  void _fillItems(
+    OrderRecord? order, {
+    bool isPrinted = false,
+    List<OrderLineItem> unsent = const [],
+  }) {
+    _loadedItems = order?.items ?? const [];
+    _kotBatches.clear();
+    _newItems.clear();
+    if (order != null) {
+      final sentRows = {
+        for (final b in order.kotBatches)
+          for (final i in b.items)
+            if (i.orderItemId != null) i.orderItemId,
+      };
+      if (order.kotBatches.isNotEmpty) {
+        for (final b in order.kotBatches) {
+          _kotBatches.add(
+            KotBatch(
+              kotNumber: b.kotNumber,
+              createdAt: b.createdAt,
+              status: b.status,
+              items: List<OrderLineItem>.from(b.items),
+            ),
+          );
+        }
+        if (sentRows.isNotEmpty) {
+          _newItems.addAll(
+              order.items.where((i) => !sentRows.contains(i.orderItemId)));
+        } else {
+          // Compute any un-KOTted draft items saved on the bill after the last KOT.
+          final kotCounts = <String, int>{};
+          for (final b in order.kotBatches) {
+            for (final it in b.items) {
+              kotCounts[it.variantKey] =
+                  (kotCounts[it.variantKey] ?? 0) + it.quantity;
+            }
+          }
+          for (final it in order.items) {
+            final sent = kotCounts[it.variantKey] ?? 0;
+            if (it.quantity > sent) {
+              _newItems.add(it.copyWith(quantity: it.quantity - sent));
+              kotCounts[it.variantKey] = 0;
+            } else if (sent > 0) {
+              kotCounts[it.variantKey] = sent - it.quantity;
+            }
+          }
+        }
+      } else if (order.items.isNotEmpty && (order.isKotSent || isPrinted)) {
+        _kotBatches.add(
+          KotBatch(
+            kotNumber: order.kotNumber.isEmpty ? 'KOT #1' : order.kotNumber,
+            createdAt: order.createdAt,
+            items: List<OrderLineItem>.from(order.items),
+          ),
+        );
+      } else {
+        _newItems.addAll(order.items);
+      }
+    }
+    _newItems.addAll(unsent);
+  }
+
+  /// After a change was sent: shows the order as the server has it now, and keeps the lines it does not have.
+  void _reloadCart(AppState state) {
+    if (!state.enableLiveSync || !state.isApiConnected || !mounted) return;
+    final id = state.serverIdOf(_editingOrderId ?? '');
+    final order = state.allOrders.where((o) => o.id == id).firstOrNull;
+    if (order == null ||
+        order.items.isEmpty ||
+        order.items.any((i) => i.orderItemId == null)) {
+      return;
+    }
+    final before = {for (final i in _loadedItems) i.orderItemId};
+    final unsent = _newItems.where((i) => i.orderItemId == null).toList();
+    for (final saved
+        in order.items.where((i) => !before.contains(i.orderItemId))) {
+      final at = unsent.indexWhere((u) =>
+          u.itemId == saved.itemId &&
+          u.variantId == saved.variantId &&
+          u.quantity == saved.quantity);
+      if (at >= 0) unsent.removeAt(at);
+    }
+    setState(() {
+      _editingOrderId = id;
+      _fillItems(order, isPrinted: _lockKotBatches, unsent: unsent);
+    });
   }
 
   Future<void> _resumeHeldCartOrder(AppState state, HeldCartOrder held) async {
@@ -163,64 +320,44 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       return;
     }
     final matchedTable = tables.firstWhere(
-      (t) =>
-          (held.tableId > 0 && t.id == held.tableId) ||
-          t.name.toLowerCase() == held.tableName.toLowerCase(),
-      orElse: () => tables.first,
+      (t) => held.tableId > 0 && t.id == held.tableId,
+      orElse: () => tables.firstWhere(
+        (t) => t.name.toLowerCase() == held.tableName.toLowerCase(),
+        orElse: () => tables.first,
+      ),
     );
     if (!mounted) return;
-    final existing = _resolveActiveOrderForTable(state, matchedTable);
+    final loaded = await _loadTableOrder(state, matchedTable);
+    if (!loaded.ok || !mounted) return;
+    try {
+      held = await state.loadHeldCart(held);
+    } on Exception catch (e) {
+      if (mounted) {
+        showAppToast(
+            context, 'Held items not loaded: ${AppState.errorText(e)}',
+            isError: true);
+      }
+      return;
+    }
+    if (!mounted) return;
     setState(() {
       _activeResumedHeld = held;
       _inOrderWorkspace = true;
       _orderType = OrderType.dineIn;
       _selectedTable = matchedTable;
-      _editingOrderId = existing?.id;
-      _editingBillNumber = existing?.billNumber;
-      _hasDiscount = (existing?.discount ?? 0) > 0;
-      _discountAmount = existing?.discount ?? 0;
-      _isComplimentary = existing?.isComplimentary ?? false;
-      _hasLoyalty = existing?.isLoyalty ?? false;
-      _lockKotBatches = matchedTable.status == 'bill_requested';
-      _kotBatches.clear();
-      _newItems.clear();
-      if (existing != null) {
-        if (existing.kotBatches.isNotEmpty) {
-          for (final b in existing.kotBatches) {
-            _kotBatches.add(
-              KotBatch(
-                kotNumber: b.kotNumber,
-                createdAt: b.createdAt,
-                status: b.status,
-                items: List<OrderLineItem>.from(b.items),
-              ),
-            );
-          }
-        } else if (existing.isKotSent) {
-          _kotBatches.add(
-            KotBatch(
-              kotNumber: existing.kotNumber,
-              createdAt: existing.createdAt,
-              status: existing.kitchenStatus.name,
-              items: List<OrderLineItem>.from(existing.items),
-            ),
-          );
-        } else {
-          _newItems.addAll(existing.items);
-        }
-      }
+      _fillCart(loaded.order,
+          isPrinted: matchedTable.status == 'bill_requested');
       _newItems.addAll(held.items);
-      _savedAlready = false;
-      _savedSignature = '';
+      if (loaded.order == null) {
+        _guestCount = held.guestCount < 1 ? 1 : held.guestCount;
+      }
     });
   }
 
   Future<void> _viewTableOrder(AppState state, TableOption table) async {
-    var existing = _resolveActiveOrderForTable(state, table);
-    if (existing == null && state.enableLiveSync && table.isOccupied) {
-      existing = await state.fetchLiveTableOrder(table);
-      if (!mounted) return;
-    }
+    final loaded = await _loadTableOrder(state, table);
+    if (!loaded.ok || !mounted) return;
+    final existing = loaded.order;
     if (existing != null) {
       showOrderDetailSheet(context, existing);
     } else {
@@ -229,23 +366,16 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   }
 
   Future<void> _printTableBill(AppState state, TableOption table) async {
-    var existing = _resolveActiveOrderForTable(state, table);
-    if (existing == null && state.enableLiveSync) {
-      existing = await state.fetchLiveTableOrder(table);
-      if (!mounted) return;
-    }
-    if (existing == null && state.enableLiveSync) {
-      await state.syncFromApi(silent: true);
-      if (!mounted) return;
-      existing = _resolveActiveOrderForTable(state, table);
-    }
+    final loaded = await _loadTableOrder(state, table);
+    if (!loaded.ok || !mounted) return;
+    final existing = loaded.order;
     if (existing == null) {
       showAppToast(context, 'No active order found on ${table.shortName}');
       return;
     }
     final resolvedOrder = existing;
     if (table.status != 'bill_requested') {
-      await state.updateBillItems(
+      final refused = await state.updateBillItems(
         resolvedOrder.id,
         resolvedOrder.items,
         discountAmount: resolvedOrder.discount,
@@ -253,6 +383,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         isLoyalty: resolvedOrder.isLoyalty,
         action: 'save_print',
       );
+      if (refused != null) return;
     }
     if (!mounted) return;
     final freshest = state.allOrders.firstWhere(
@@ -267,11 +398,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   }
 
   Future<void> _settleTableBill(AppState state, TableOption table) async {
-    var existing = _resolveActiveOrderForTable(state, table);
-    if (existing == null && state.enableLiveSync && table.isOccupied) {
-      existing = await state.fetchLiveTableOrder(table);
-      if (!mounted) return;
-    }
+    final loaded = await _loadTableOrder(state, table);
+    if (!loaded.ok || !mounted) return;
+    final existing = loaded.order;
     if (existing == null) {
       await _openTable(state, table);
       return;
@@ -283,11 +412,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     if (_openingTable) return;
     _openingTable = true;
     try {
-      var existing = _resolveActiveOrderForTable(state, table);
-      if (existing == null && state.enableLiveSync && table.isOccupied) {
-        existing = await state.fetchLiveTableOrder(table);
-        if (!mounted) return;
-      }
+      final loaded = await _loadTableOrder(state, table);
+      if (!loaded.ok || !mounted) return;
+      final existing = loaded.order;
 
       if (existing == null && !table.isOccupied) {
         final held = _findHeldOrderForTable(state, table);
@@ -323,68 +450,11 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         _inOrderWorkspace = true;
         _orderType = OrderType.dineIn;
         _selectedTable = table;
-        _editingOrderId = existing?.id;
-        _editingBillNumber = existing?.billNumber;
-        _hasDiscount = (existing?.discount ?? 0) > 0;
-        _discountAmount = existing?.discount ?? 0;
-        _isComplimentary = existing?.isComplimentary ?? false;
-        _hasLoyalty = existing?.isLoyalty ?? false;
-        _lockKotBatches = isPrintedTable;
-        _kotBatches.clear();
-        _newItems.clear();
-
-        if (existing != null) {
-          if (existing.kotBatches.isNotEmpty) {
-            for (final b in existing.kotBatches) {
-              _kotBatches.add(
-                KotBatch(
-                  kotNumber: b.kotNumber,
-                  createdAt: b.createdAt,
-                  status: b.status,
-                  items: List<OrderLineItem>.from(b.items),
-                ),
-              );
-            }
-            // Compute any un-KOTted draft items saved on the bill after the last KOT.
-            final kotCounts = <String, int>{};
-            for (final b in existing.kotBatches) {
-              for (final it in b.items) {
-                kotCounts[it.variantKey] =
-                    (kotCounts[it.variantKey] ?? 0) + it.quantity;
-              }
-            }
-            for (final it in existing.items) {
-              final sent = kotCounts[it.variantKey] ?? 0;
-              if (it.quantity > sent) {
-                _newItems.add(it.copyWith(quantity: it.quantity - sent));
-                kotCounts[it.variantKey] = 0;
-              } else if (sent > 0) {
-                kotCounts[it.variantKey] = sent - it.quantity;
-              }
-            }
-          } else if (existing.items.isNotEmpty &&
-              (existing.isKotSent || isPrintedTable)) {
-            _kotBatches.add(
-              KotBatch(
-                kotNumber: 'KOT #1',
-                createdAt: existing.createdAt,
-                items: List<OrderLineItem>.from(existing.items),
-              ),
-            );
-          } else {
-            _newItems.addAll(existing.items);
-          }
-        }
-
+        _fillCart(existing, isPrinted: isPrintedTable);
         _savedAlready = table.status == 'saved' ||
             table.status == 'unsent_kot' ||
             isPrintedTable;
         _savedSignature = _savedAlready ? _cartSignature() : '';
-        _customerNameCtrl.text =
-            existing != null && existing.customerName != 'Walk-in Guest'
-                ? existing.customerName
-                : '';
-        _customerPhoneCtrl.text = existing?.customerPhone ?? '';
       });
     } finally {
       _openingTable = false;
@@ -396,19 +466,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       _inOrderWorkspace = true;
       _orderType = type;
       _selectedTable = null;
-      _editingOrderId = null;
-      _editingBillNumber = null;
-      _hasDiscount = false;
-      _discountAmount = 0;
-      _isComplimentary = false;
-      _hasLoyalty = false;
-      _lockKotBatches = false;
-      _kotBatches.clear();
-      _newItems.clear();
-      _savedAlready = false;
-      _savedSignature = '';
-      _customerNameCtrl.clear();
-      _customerPhoneCtrl.clear();
+      _fillCart(null);
     });
   }
 
@@ -425,7 +483,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
   /// Newly added items always go into [_newItems] so sent KOT batches remain intact.
   Future<void> _addMenuItem(MenuItemOption item) async {
-    if (item.variants.isEmpty && item.addonIds.isEmpty) {
+    if (item.variants.isEmpty &&
+        item.addonIds.isEmpty &&
+        item.addons.isEmpty) {
       setState(() {
         final plainKey = OrderLineItem.plainKey(item.name);
         final idx = _newItems.indexWhere((c) => c.variantKey == plainKey);
@@ -455,6 +515,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         quantity: 1,
         unitPrice: picked.price,
         modifications: picked.modifications,
+        variantId: picked.variantId,
+        addons: picked.addons,
       );
       final idx =
           _newItems.indexWhere((c) => c.variantKey == candidate.variantKey);
@@ -491,6 +553,27 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     }
   }
 
+  void _whenCartIsEmpty() {
+    if (_allCartItems.isNotEmpty) return;
+    final state = AppStateScope.of(context);
+    if (_activeResumedHeld != null) {
+      final heldId = _activeResumedHeld!.id;
+      _activeResumedHeld = null;
+      state.discardHeldCartOrder(heldId);
+    }
+    final orderId = _editingOrderId;
+    if (orderId != null && state.enableLiveSync) {
+      // An empty cart cannot be saved, so the order would keep its items on the server
+      final removed = _loadedItems;
+      setState(() {
+        _editingOrderId = null;
+        _editingBillNumber = null;
+        _loadedItems = const [];
+      });
+      state.updateBillItems(orderId, const [], previousItems: removed);
+    }
+  }
+
   void _updateNewItemQty(
     int index,
     int delta, {
@@ -505,22 +588,14 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         _newItems[index] = _newItems[index].copyWith(quantity: next);
       }
     });
-    if (_activeResumedHeld != null && _allCartItems.isEmpty) {
-      final heldId = _activeResumedHeld!.id;
-      _activeResumedHeld = null;
-      AppStateScope.of(context).discardHeldCartOrder(heldId);
-    }
+    _whenCartIsEmpty();
     onLocalStateChanged?.call();
   }
 
   void _removeNewItem(int index, {VoidCallback? onLocalStateChanged}) {
     if (index < 0 || index >= _newItems.length) return;
     setState(() => _newItems.removeAt(index));
-    if (_activeResumedHeld != null && _allCartItems.isEmpty) {
-      final heldId = _activeResumedHeld!.id;
-      _activeResumedHeld = null;
-      AppStateScope.of(context).discardHeldCartOrder(heldId);
-    }
+    _whenCartIsEmpty();
     onLocalStateChanged?.call();
   }
 
@@ -599,10 +674,13 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     onLocalStateChanged?.call();
 
     final remainingAll = _allCartItems;
-    if (_editingOrderId != null && remainingAll.isNotEmpty) {
-      await state.updateBillItems(
+    String? refused;
+    if (_editingOrderId != null &&
+        (remainingAll.isNotEmpty || state.enableLiveSync)) {
+      refused = await state.updateBillItems(
         _editingOrderId!,
         remainingAll,
+        previousItems: _loadedItems,
         discountAmount: _effectiveDiscount,
         isComplimentary: _isComplimentary,
         isLoyalty: _hasLoyalty,
@@ -616,7 +694,19 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         events: [ev],
       );
     }
-    if (mounted) {
+    if (!mounted) return;
+    if (refused == null && remainingAll.isEmpty) {
+      // The order is closed with its last item: the next item starts a new one
+      setState(() {
+        _editingOrderId = null;
+        _editingBillNumber = null;
+        _loadedItems = const [];
+      });
+    } else {
+      _reloadCart(state);
+    }
+    onLocalStateChanged?.call();
+    if (refused == null) {
       showAppToast(context, '${item.name} reduced ($reason)');
     }
   }
@@ -642,7 +732,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     final state = AppStateScope.of(context);
     final menuNamesById = {for (final m in state.menuItems) m.id: m.name};
     for (final rule in state.bogoOffers) {
-      if (rule.id == _selectedBogoOfferId && rule.enabled) {
+      if (rule.id == _selectedBogoOfferId && rule.enabled && rule.runningNow) {
         return rule.evaluateForCart(_allCartItems, menuNamesById).discount;
       }
     }
@@ -757,7 +847,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       }
     } catch (e) {
       if (mounted) {
-        showAppToast(context, 'Merge failed: $e', isError: true);
+        showAppToast(context, 'Merge failed: ${AppState.errorText(e)}', isError: true);
       }
     }
   }
@@ -784,7 +874,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       }
     } catch (e) {
       if (mounted) {
-        showAppToast(context, 'Shift failed: $e', isError: true);
+        showAppToast(context, 'Shift failed: ${AppState.errorText(e)}', isError: true);
       }
     }
   }
@@ -800,13 +890,20 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
     final res = await showAddTableDialog(context, zones);
     if (res != null && mounted) {
-      final t = await state.addTable(
-        zone: res.zone,
-        tableName: res.name,
-        capacity: res.capacity,
-      );
-      if (mounted) {
-        showAppToast(context, 'Added ${t.name} (QR generated)');
+      try {
+        final t = await state.addTable(
+          zone: res.zone,
+          tableName: res.name,
+          capacity: res.capacity,
+        );
+        if (mounted) {
+          showAppToast(context, 'Added ${t.name} (QR generated)');
+        }
+      } on Exception catch (e) {
+        if (mounted) {
+          showAppToast(context, 'Table not added: ${AppState.errorText(e)}',
+              isError: true);
+        }
       }
     }
   }
@@ -856,17 +953,42 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         ? enteredName
         : (_hasLoyalty ? 'Loyalty Member' : 'Walk-in Guest');
 
+    // The cart stays as it is, so nothing has to be typed again
+    void notSaved(Object e) {
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      onLocalStateChanged?.call();
+      showAppToast(context, AppState.errorText(e),
+          isError: true, duration: const Duration(seconds: 4));
+    }
+
+    // Lines the server does not have yet
+    final newLines =
+        _newItems.where((i) => i.orderItemId == null).toList();
+
     if (action == 'hold') {
+      if (state.enableLiveSync && newLines.isEmpty) {
+        notSaved(const ApiException(400,
+            'These items are already saved on the table. Only new items can be put on hold.'));
+        return;
+      }
+      try {
+        await state.holdCartOrder(
+          tableId: tableId,
+          tableName: tableName,
+          guestCount: _guestCount,
+          items: state.enableLiveSync
+              ? newLines
+              : (_newItems.isNotEmpty ? _newItems : itemsSnapshot),
+        );
+      } on Exception catch (e) {
+        notSaved(e);
+        return;
+      }
       if (_activeResumedHeld != null) {
         await state.resumeHeldCartOrder(_activeResumedHeld!.id);
         _activeResumedHeld = null;
       }
-      await state.holdCartOrder(
-        tableId: tableId,
-        tableName: tableName,
-        guestCount: 1,
-        items: _newItems.isNotEmpty ? _newItems : itemsSnapshot,
-      );
       if (!mounted) return;
       onCloseSheet?.call();
       setState(() {
@@ -919,12 +1041,17 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
             ]
           : const <OrderAuditEvent>[];
 
-      await state.updateBillItems(
+      final refused = await state.updateBillItems(
         _editingOrderId!,
         itemsSnapshot,
-        kotItems: (action == 'kot' || action == 'kot_print')
-            ? newKotSnapshot
-            : const [],
+        previousItems: _loadedItems,
+        kotItems: state.enableLiveSync
+            ? newLines
+            : ((action == 'kot' || action == 'kot_print')
+                ? newKotSnapshot
+                : const []),
+        customerName: enteredName.isNotEmpty ? enteredName : null,
+        customerPhone: enteredPhone.isNotEmpty ? enteredPhone : null,
         discountAmount: _effectiveDiscount,
         isComplimentary: _isComplimentary,
         isLoyalty: _hasLoyalty,
@@ -934,30 +1061,44 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
             .map((e) => {'amount': e.amount, 'method': e.method})
             .toList(),
       );
+      if (refused != null) {
+        if (!mounted) return;
+        setState(() => _submitting = false);
+        _reloadCart(state);
+        onLocalStateChanged?.call();
+        return;
+      }
+      final savedId = state.serverIdOf(_editingOrderId ?? '');
       for (final o in state.allOrders) {
-        if (o.id == _editingOrderId) {
+        if (o.id == savedId) {
           resultingOrder = o;
           break;
         }
       }
     } else {
-      resultingOrder = await state.placeOrder(
-        tableName: tableName,
-        tableId: tableId,
-        customerName: custName,
-        customerPhone: enteredPhone.isNotEmpty ? enteredPhone : null,
-        orderType: _orderType,
-        items: itemsSnapshot,
-        discountAmount: _effectiveDiscount,
-        isComplimentary: _isComplimentary,
-        isLoyalty: _hasLoyalty,
-        action: action,
-        paymentMethod:
-            _orderType != OrderType.dineIn ? _directPaymentMethod : null,
-        splitPayments: _splitEntries
-            .map((e) => {'amount': e.amount, 'method': e.method})
-            .toList(),
-      );
+      try {
+        resultingOrder = await state.placeOrder(
+          tableName: tableName,
+          tableId: tableId,
+          customerName: custName,
+          customerPhone: enteredPhone.isNotEmpty ? enteredPhone : null,
+          orderType: _orderType,
+          items: itemsSnapshot,
+          discountAmount: _effectiveDiscount,
+          isComplimentary: _isComplimentary,
+          isLoyalty: _hasLoyalty,
+          guestCount: _guestCount,
+          action: action,
+          paymentMethod:
+              _orderType != OrderType.dineIn ? _directPaymentMethod : null,
+          splitPayments: _splitEntries
+              .map((e) => {'amount': e.amount, 'method': e.method})
+              .toList(),
+        );
+      } on Exception catch (e) {
+        notSaved(e);
+        return;
+      }
     }
 
     if (!mounted) return;
@@ -991,6 +1132,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       _editingBillNumber = null;
       _inOrderWorkspace = false;
       _hasDiscount = false;
+      _discountIsPercent = false;
       _discountAmount = 0;
       _isComplimentary = false;
       _hasLoyalty = false;
@@ -1057,9 +1199,13 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         );
       }
       if (!mounted) return;
+      final channelName = ebillChannel == 'sms' ? 'SMS' : 'WhatsApp';
+      final reason = (apiRes['message'] ?? '').toString();
       final hint = apiRes['whatsapp_configured'] == false
           ? 'PDF created — set WhatsApp API keys on server for auto-send'
-          : 'E-Bill PDF link opened via ${ebillChannel == 'sms' ? 'SMS' : 'WhatsApp'}';
+          : (state.enableLiveSync && reason.isNotEmpty
+              ? 'Opened via $channelName. Not sent by the server: $reason'
+              : 'E-Bill PDF link opened via $channelName');
       showAppToast(context, hint);
       return;
     }

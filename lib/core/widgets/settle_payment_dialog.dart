@@ -22,14 +22,16 @@ Future<bool> showSettlePaymentDialog(
   );
 
   if (confirmed == null) return false;
-  if (confirmed.extraDisc > 0) {
-    await state.updateBillItems(
-      order.id,
-      order.items,
-      discountAmount: order.discount + confirmed.extraDisc,
-    );
-  }
-  state.settleOrder(order.id, paymentMethod: confirmed.method);
+  // The dialog takes the discount off the total, the bill takes it off before the tax
+  final extra = order.total > 0
+      ? confirmed.extraDisc * (order.subtotal - order.discount) / order.total
+      : 0.0;
+  final refused = await state.settleOrder(
+    order.id,
+    paymentMethod: confirmed.method,
+    discountAmount: extra > 0 ? order.discount + extra : null,
+  );
+  if (refused != null) return false;
   showAppToastWithOverlay(
     overlay,
     '${order.billNumber} settled via ${confirmed.method.label}',

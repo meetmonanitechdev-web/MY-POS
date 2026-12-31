@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../core/data/rbac_models.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/widgets/code_dialog.dart';
 
 enum _AuthFlowMode { login, register, staffSetup }
 
@@ -54,7 +55,7 @@ class _LoginScreenState extends State<LoginScreen> {
           );
       _loginStep = 2;
       _pinCode = '';
-      _error = null;
+      _error = state.sessionEndedMessage;
     } else if (_isLockedSession && state.rememberedPhone.isEmpty) {
       // Logout cleared rememberedPhone: unlock back to phone step
       _isLockedSession = false;
@@ -115,7 +116,17 @@ class _LoginScreenState extends State<LoginScreen> {
       _loading = true;
       _error = null;
     });
-    final user = await state.identifyUserRemoteOrLocal(digits);
+    final PosStaffUser? user;
+    try {
+      user = await state.identifyUserRemoteOrLocal(digits);
+    } on Exception catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = AppState.errorText(e);
+      });
+      return;
+    }
     if (!mounted) return;
     if (user == null) {
       setState(() {
@@ -146,16 +157,46 @@ class _LoginScreenState extends State<LoginScreen> {
     final err = await state.loginWithPhoneAndPin(
       phone: _phoneCtrl.text,
       pin: _pinCode,
+      askCode: () => _ask(
+        'New device',
+        'Enter the code of your authenticator app. It is needed once on a new device.',
+        6,
+      ),
+      confirmNewPin: () => _ask(
+        'New PIN',
+        'Your PIN was reset. The PIN you just typed becomes your new one: enter it again.',
+        4,
+      ),
     );
     if (!mounted) return;
     setState(() {
       _loading = false;
       _error = err;
+      if (err != null) _pinCode = '';
     });
   }
 
+  Future<String?> _ask(String title, String message, int length,
+          {String copyText = ''}) async =>
+      mounted
+          ? showCodeDialog(
+              context,
+              title: title,
+              message: message,
+              length: length,
+              obscure: length == 4,
+              copyText: copyText,
+            )
+          : null;
+
   Future<void> _handleRegistrationNext() async {
     final state = AppStateScope.of(context);
+    if (_regStep == 1 && state.enableLiveSync) {
+      final err = await state.registerNewUser(
+          businessName: '', name: '', phone: '', pin: '');
+      if (mounted) setState(() => _error = err);
+      return;
+    }
     if (_regStep == 1) {
       final biz = _bizNameCtrl.text.trim();
       final name = _regNameCtrl.text.trim();
@@ -234,6 +275,12 @@ class _LoginScreenState extends State<LoginScreen> {
       phone: digits,
       setupCode: _setupCodeCtrl.text,
       newPin: newPin,
+      askCode: (key) => _ask(
+        'Authenticator app',
+        'Add this key to an authenticator app (for example Google Authenticator), then enter the 6 digits it shows.',
+        6,
+        copyText: key,
+      ),
     );
     if (!mounted) return;
     if (err != null) {

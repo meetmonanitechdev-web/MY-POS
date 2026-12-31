@@ -38,12 +38,10 @@ class _ItemWiseSalesReportPageState extends State<ItemWiseSalesReportPage> {
     final state = AppStateScope.of(context);
     final start = DateTime(_fromDate.year, _fromDate.month, _fromDate.day);
     final end = DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59);
-    final orders = state.allOrders.where((o) {
-      if (o.isCancelled || o.isComplimentary) return false;
-      if (o.createdAt.isBefore(start) || o.createdAt.isAfter(end)) return false;
-      if (_orderType != null && o.orderType != _orderType) return false;
-      return true;
-    }).toList();
+    final orders = state
+        .reportSales(start, end)
+        .where((o) => _orderType == null || o.orderType == _orderType)
+        .toList();
 
     final map = <String, ({int qty, int orders, double revenue})>{};
     for (final o in orders) {
@@ -264,16 +262,13 @@ class _PaymentBreakdownReportPageState
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
     final (start, end) = _range;
-    final valid = state.allOrders.where((o) {
-      if (o.isCancelled || o.isComplimentary) return false;
-      return !o.createdAt.isBefore(start) && !o.createdAt.isAfter(end);
-    }).toList();
+    final valid = state.reportSales(start, end);
 
     final map = <PaymentMethodType, ({int count, double amount})>{
       for (final m in PaymentMethodType.values)
         m: (
-          count: valid.where((o) => o.paymentMethod == m).length,
-          amount: valid.where((o) => o.paymentMethod == m).fold<double>(0, (s, o) => s + o.total),
+          count: valid.where((o) => o.paidBy.containsKey(m)).length,
+          amount: valid.fold<double>(0, (s, o) => s + (o.paidBy[m] ?? 0)),
         ),
     };
     final activeMethods = PaymentMethodType.values
@@ -502,10 +497,7 @@ class _HourlyDistributionReportPageState
     final state = AppStateScope.of(context);
     final start = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day);
     final end = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
-    final valid = state.allOrders.where((o) {
-      if (o.isCancelled || o.isComplimentary) return false;
-      return !o.createdAt.isBefore(start) && !o.createdAt.isAfter(end);
-    }).toList();
+    final valid = state.reportSales(start, end);
 
     final hourly = <int, ({int orders, int items, double revenue})>{};
     for (final o in valid) {
@@ -700,11 +692,16 @@ class _ItemModificationsReportPageState
     final state = AppStateScope.of(context);
     final start = DateTime(_fromDate.year, _fromDate.month, _fromDate.day);
     final end = DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59);
+    // A change after both the KOT and the bill is in both lists
+    final seen = <String>{};
     final allEvents = [
-      ...state.modifiedOrdersSummary.events,
-      ...state.cancelledKotSummary.events,
+      ...state.reportChanges(start, end, cancelledKot: false),
+      ...state.reportChanges(start, end, cancelledKot: true),
     ].where((e) {
-      if (e.createdAt.isBefore(start) || e.createdAt.isAfter(end)) return false;
+      if (!seen.add('${e.orderRef}|${e.itemName}|${e.createdAt}|'
+          '${e.oldQty}|${e.newQty}')) {
+        return false;
+      }
       if (_typeFilter == 'Deleted' && e.newQty > 0) return false;
       if (_typeFilter == 'Modified' && e.newQty <= 0) return false;
       return true;
@@ -894,15 +891,21 @@ class _AuditSummaryReportPageState extends State<AuditSummaryReportPage> {
     final state = AppStateScope.of(context);
     final start = DateTime(_fromDate.year, _fromDate.month, _fromDate.day);
     final end = DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59);
-    final src = widget.isCancelledKot
-        ? state.cancelledKotSummary.events
-        : state.modifiedOrdersSummary.events;
-    final events = src
-        .where((e) => !e.createdAt.isBefore(start) && !e.createdAt.isAfter(end))
+    final events = state
+        .reportChanges(start, end, cancelledKot: widget.isCancelledKot)
+        .where((e) => switch (_changeType) {
+              'Removed' => e.newQty <= 0,
+              'Decreased' => e.newQty > 0 && e.newQty < e.oldQty,
+              _ => true,
+            })
         .toList();
 
     final orderRefs = events.map((e) => e.orderRef).toSet().length;
-    final removedAmt = events.fold<double>(0, (s, e) => s + e.removedAmount);
+    // An item that was added has a removed amount below zero
+    final removedAmt = events.fold<double>(
+        0, (s, e) => s + (e.removedAmount > 0 ? e.removedAmount : 0));
+    final addedAmt = events.fold<double>(
+        0, (s, e) => s - (e.removedAmount < 0 ? e.removedAmount : 0));
 
     return Scaffold(
       appBar: AppBar(
@@ -957,7 +960,7 @@ class _AuditSummaryReportPageState extends State<AuditSummaryReportPage> {
             ),
             ('Total Changes', '${events.length}', 'Line changes', const Color(0xFFF8FAFC), const Color(0xFF334155)),
             ('Amount Removed', '-₹${removedAmt.toStringAsFixed(2)}', 'Items removed', const Color(0xFFFEF2F2), const Color(0xFFDC2626)),
-            ('Amount Added', '+₹0.00', 'Items added', const Color(0xFFF0FDF4), const Color(0xFF16A34A)),
+            ('Amount Added', '+₹${addedAmt.toStringAsFixed(2)}', 'Items added', const Color(0xFFF0FDF4), const Color(0xFF16A34A)),
           ]),
           const SizedBox(height: 14),
           _ReportCardShell(
@@ -982,12 +985,16 @@ class _AuditSummaryReportPageState extends State<AuditSummaryReportPage> {
                           DataCell(Text(e.billNumber)),
                           DataCell(Text(e.tableName)),
                           DataCell(Text('${e.itemName} (${e.oldQty}->${e.newQty})')),
-                          DataCell(Text(state.currentUserName)),
+                          DataCell(Text(state.enableLiveSync
+                              ? e.changedBy
+                              : state.currentUserName)),
                           DataCell(
                             Text(
-                              '-₹${e.removedAmount.toStringAsFixed(2)}',
-                              style: const TextStyle(
-                                color: Color(0xFFDC2626),
+                              '${e.removedAmount < 0 ? '+' : '-'}₹${e.removedAmount.abs().toStringAsFixed(2)}',
+                              style: TextStyle(
+                                color: e.removedAmount < 0
+                                    ? const Color(0xFF16A34A)
+                                    : const Color(0xFFDC2626),
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
@@ -1028,10 +1035,7 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
     final state = AppStateScope.of(context);
     final start = DateTime(_fromDate.year, _fromDate.month, _fromDate.day);
     final end = DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59);
-    final valid = state.allOrders.where((o) {
-      if (o.isCancelled || o.isComplimentary) return false;
-      return !o.createdAt.isBefore(start) && !o.createdAt.isAfter(end);
-    }).toList();
+    final valid = state.reportSales(start, end);
 
     final totalOrders = valid.length;
     final totalRev = valid.fold<double>(0, (s, o) => s + o.total);

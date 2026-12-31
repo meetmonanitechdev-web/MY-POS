@@ -47,6 +47,8 @@ class _LiveRestroAppState extends State<LiveRestroApp> {
       child: ListenableBuilder(
         listenable: _appState,
         builder: (context, _) => MaterialApp(
+          // Logging out also closes the pages that are open on top
+          key: ValueKey(_appState.isAuthenticated),
           title: 'LiveRestro POS',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.lightTheme(),

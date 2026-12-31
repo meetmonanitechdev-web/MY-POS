@@ -145,7 +145,12 @@ class _AddMenuItemPageState extends State<AddMenuItemPage> {
       if (mounted) Navigator.of(context).pop(true);
     } catch (e) {
       if (mounted) {
-        showAppToast(context, 'Failed to save item: $e', isError: true);
+        showAppToast(
+          context,
+          'Failed to save item: ${AppState.errorText(e)}',
+          isError: true,
+          duration: const Duration(milliseconds: 4500),
+        );
       }
     } finally {
       if (mounted) setState(() => _saving = false);

@@ -1028,7 +1028,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     List<OrderRecord> _filteredOrders({
       bool Function(OrderRecord)? extra,
     }) {
-      return state.allOrders.where((o) {
+      return state.filteredDashboardOrders.where((o) {
         if (extra != null && !extra(o)) return false;
         return true;
       }).toList();
@@ -1261,7 +1261,7 @@ class _DashboardScreenState extends State<DashboardScreen>
           onTap: () => _showMetricOrdersModal(
             state,
             title: '${method.label} Orders',
-            orders: state.allOrders
+            orders: state.filteredDashboardOrders
                 .where((o) =>
                     !o.isCancelled &&
                     !o.isComplimentary &&

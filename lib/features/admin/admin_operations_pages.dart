@@ -1094,9 +1094,11 @@ class _AuditLogsPageState extends State<AuditLogsPage> {
             children: [
               FilledButton.icon(
                 style: FilledButton.styleFrom(backgroundColor: AppTheme.brandPlum),
-                onPressed: () {
-                  setState(() {});
-                  showAppToast(context, 'Audit logs refreshed');
+                onPressed: () async {
+                  await state.syncPriority2LiveModules();
+                  if (context.mounted) {
+                    showAppToast(context, 'Audit logs refreshed');
+                  }
                 },
                 icon: const Icon(Icons.refresh, size: 17),
                 label: const Text('Refresh'),
@@ -1478,7 +1480,11 @@ class _LogsAndAuditsPageState extends State<LogsAndAuditsPage> {
                           DataCell(Text('₹${o.total.toStringAsFixed(2)}',
                               style: const TextStyle(
                                   fontWeight: FontWeight.w700, fontSize: 12))),
-                          DataCell(Text(state.currentUserName,
+                          // The server's order list does not say who made an order
+                          DataCell(Text(
+                              state.enableLiveSync
+                                  ? '—'
+                                  : state.currentUserName,
                               style: const TextStyle(fontSize: 12))),
                           DataCell(Container(
                             padding: const EdgeInsets.symmetric(
@@ -1654,27 +1660,13 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
       footer: state.restaurantFooter,
       upiId: _upiCtrl.text,
     );
-    state.restaurantEmail = _emailCtrl.text.trim();
+    state.setRestaurantEmail(_emailCtrl.text.trim());
     state.restaurantLatitude = _latCtrl.text.trim();
     state.restaurantLongitude = _lngCtrl.text.trim();
     final sgst = (double.tryParse(_sgstCtrl.text.trim()) ?? 0) / 100.0;
     final cgst = (double.tryParse(_cgstCtrl.text.trim()) ?? 0) / 100.0;
     state.setCgstSgst(cgst: cgst, sgst: sgst);
-    unawaited(state.updateCompanySettingsLive({
-      'gst_inclusive_pricing': state.gstInclusivePricing ? 1 : 0,
-      'service_charge_enabled': state.serviceChargeEnabled ? 1 : 0,
-      'service_charge_percent': state.serviceChargePercent,
-      'timezone': state.timezone,
-      'opening_time': state.openingTime,
-      'closing_time': state.closingTime,
-      'latitude': state.restaurantLatitude,
-      'longitude': state.restaurantLongitude,
-      'geofence_radius_meters': state.geofenceRadiusMeters,
-      'restrict_staff_on_site': state.restrictStaffOnSite ? 1 : 0,
-      'notify_email_orders': state.notifyEmailOrders ? 1 : 0,
-      'notify_low_inventory': state.notifyLowInventory ? 1 : 0,
-      'notify_daily_sales': state.notifyDailySales ? 1 : 0,
-    }).catchError((_) {}));
+    unawaited(state.saveBillingSettingsLive());
     state.notifyAdminSettingsChanged();
     if (mounted) {
       showAppToast(context, 'Admin settings saved');

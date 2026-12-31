@@ -71,7 +71,8 @@ class _NewBanquetBookingPageState extends State<NewBanquetBookingPage> {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     setState(() => _saving = true);
     try {
-      await AppStateScope.of(context).createBanquetAdmin(
+      final advanceProblem =
+          await AppStateScope.of(context).createBanquetAdmin(
         customerName: _nameCtrl.text.trim(),
         phone: _phoneCtrl.text.trim(),
         eventDate: _isoDate(_eventDate),
@@ -83,11 +84,25 @@ class _NewBanquetBookingPageState extends State<NewBanquetBookingPage> {
         advancePaid: double.tryParse(_advCtrl.text.trim()) ?? 0,
       );
       if (!mounted) return;
-      showAppToast(context, 'Banquet booking saved');
+      if (advanceProblem == null) {
+        showAppToast(context, 'Banquet booking saved');
+      } else {
+        showAppToast(
+          context,
+          'Booking saved, but not its advance: $advanceProblem',
+          isError: true,
+          duration: const Duration(milliseconds: 4500),
+        );
+      }
       Navigator.of(context).pop(true);
     } catch (e) {
       if (mounted) {
-        showAppToast(context, 'Failed to save booking: $e', isError: true);
+        showAppToast(
+          context,
+          'Failed to save booking: ${AppState.errorText(e)}',
+          isError: true,
+          duration: const Duration(milliseconds: 4500),
+        );
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -162,6 +177,9 @@ class _NewBanquetBookingPageState extends State<NewBanquetBookingPage> {
                         prefixIcon: Icon(Icons.phone_outlined),
                         border: OutlineInputBorder(),
                       ),
+                      validator: (v) => (v ?? '').trim().length != 10
+                          ? 'Enter a 10-digit mobile number'
+                          : null,
                     ),
                     const SizedBox(height: 12),
                     InkWell(

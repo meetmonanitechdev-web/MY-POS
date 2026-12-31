@@ -130,8 +130,8 @@ class BogoOffersScreen extends StatelessWidget {
                           children: [
                             TextButton.icon(
                               onPressed: () async {
-                                await state.deleteBogoOffer(rule.id);
-                                if (context.mounted) {
+                                final ok = await state.deleteBogoOffer(rule.id);
+                                if (ok && context.mounted) {
                                   showAppToast(context, 'Offer deleted');
                                 }
                               },
@@ -344,8 +344,8 @@ class BogoOffersScreen extends StatelessWidget {
     nameCtrl.dispose();
 
     if (saved != null) {
-      await state.upsertBogoOffer(saved);
-      if (context.mounted) {
+      final ok = await state.upsertBogoOffer(saved);
+      if (ok && context.mounted) {
         showAppToast(context, '${saved.name} saved (${saved.itemIds.length} items)');
       }
     }

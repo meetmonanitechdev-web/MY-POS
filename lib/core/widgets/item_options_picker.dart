@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 import '../api/live_restro_api.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import 'app_toast.dart';
 
 typedef SelectedItemOptions = ({
   String name,
   double price,
   List<String> modifications,
+  int? variantId,
+  List<Map<String, dynamic>> addons,
 });
 
 /// Prompts the user to pick a Variant and/or Add-ons when [item] has
@@ -16,17 +19,24 @@ Future<SelectedItemOptions?> showItemOptionsPicker(
   MenuItemOption item,
 ) async {
   final state = AppStateScope.of(context);
-  var allAddons = state.menuAddons;
-  if (item.addonIds.isNotEmpty && allAddons.isEmpty && state.isApiConnected) {
-    try {
-      allAddons = await state.fetchMenuAddonsAdmin();
-    } catch (_) {}
+  var itemAddons = item.addons;
+  try {
+    itemAddons = await state.addonsOf(item);
+  } on Exception catch (e) {
+    if (context.mounted) {
+      showAppToast(context, 'Add-ons not loaded: ${AppState.errorText(e)}',
+          isError: true);
+    }
   }
-  final itemAddons =
-      allAddons.where((a) => item.addonIds.contains(a.id)).toList();
 
   if (item.variants.isEmpty && itemAddons.isEmpty) {
-    return (name: item.name, price: item.price, modifications: const <String>[]);
+    return (
+      name: item.name,
+      price: item.price,
+      modifications: const <String>[],
+      variantId: null,
+      addons: const <Map<String, dynamic>>[],
+    );
   }
   if (!context.mounted) return null;
 
@@ -150,8 +160,10 @@ Future<SelectedItemOptions?> showItemOptionsPicker(
                 foregroundColor: Colors.white,
               ),
               onPressed: () {
-                final mods = itemAddons
+                final chosen = itemAddons
                     .where((a) => selectedAddonIds.contains(a.id))
+                    .toList();
+                final mods = chosen
                     .map((a) => '${a.name} (+₹${a.price.toStringAsFixed(0)})')
                     .toList();
                 final finalName = selectedVariant != null
@@ -159,7 +171,20 @@ Future<SelectedItemOptions?> showItemOptionsPicker(
                     : item.name;
                 Navigator.pop(
                   ctx,
-                  (name: finalName, price: finalPrice, modifications: mods),
+                  (
+                    name: finalName,
+                    price: finalPrice,
+                    modifications: mods,
+                    variantId: int.tryParse(selectedVariant?.id ?? ''),
+                    addons: [
+                      for (final a in chosen)
+                        {
+                          'addon_id': int.tryParse(a.id),
+                          'addon_name': a.name,
+                          'addon_price': a.price,
+                        },
+                    ],
+                  ),
                 );
               },
               child: Text('Add • ₹${finalPrice.toStringAsFixed(0)}'),

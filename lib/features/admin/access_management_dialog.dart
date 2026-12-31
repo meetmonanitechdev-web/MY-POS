@@ -42,7 +42,18 @@ class _AccessManagementDialogState extends State<_AccessManagementDialog> {
       setState(() => _error = 'Enter 4-digit PIN');
       return false;
     }
-    final ok = await widget.state.verifyAdminPinLive(_pin);
+    final bool ok;
+    try {
+      ok = await widget.state.verifyAdminPinLive(_pin);
+    } on Exception catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = AppState.errorText(e);
+          _pin = '';
+        });
+      }
+      return false;
+    }
     if (!mounted) return ok;
     if (ok) {
       Navigator.of(context).pop(true);

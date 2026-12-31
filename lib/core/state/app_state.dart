@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../api/live_restro_api.dart';
@@ -43,7 +44,18 @@ class AppState extends ChangeNotifier {
         _tables = enableLiveSync ? const [] : fallbackTables,
         _lastUpdated = DateTime.now() {
     _assignDailyTokens();
+    _api.onApprovalNeeded = _askManager;
+    _api.onSessionEnded = _endSession;
+    if (enableLiveSync) {
+      auditActionLogs.clear();
+      restaurantEmail = '';
+      currentUserName = '';
+      currentUserRoleId = 'role_user';
+      currentUserRole = '';
+      if (api == null) _staffUsers.clear();
+    }
     if (!_hasCustomApi) {
+      if (enableLiveSync) selectedOutletId = 0; // the login tells the outlet
       _api.onTokensUpdated = (token, refresh) {
         unawaited(PrefsStorage.setString('auth_token', token));
         unawaited(PrefsStorage.setString('refresh_token', refresh));
@@ -65,7 +77,7 @@ class AppState extends ChangeNotifier {
     if (!enableLiveSync || _disposed) return;
     _pollTimer = Timer.periodic(
       Duration(seconds: seconds.clamp(3, 60)),
-      (_) => syncFromApi(silent: true),
+      (_) => syncFromApi(silent: true, poll: true),
     );
   }
 
@@ -342,12 +354,19 @@ class AppState extends ChangeNotifier {
       );
   List<PosStaffUser> get allStaffUsers => List.unmodifiable(_staffUsers);
 
-  PosRole get activeRole => _roles.firstWhere(
+  /// The role of the login with the permissions the server gave it.
+  PosRole? _sessionRole;
+
+  PosRole get activeRole =>
+      _sessionRole ??
+      _roles.firstWhere(
         (r) => r.id == currentUserRoleId,
-        orElse: () => _roles.first,
+        orElse: () => const PosRole(
+            id: '', name: 'User', description: '', permissions: {}),
       );
 
   bool hasPermission(AppPermission perm) {
+    if (_sessionRole != null) return _sessionRole!.has(perm);
     final roleLow = currentUserRole.toLowerCase();
     if (currentUserRoleId == 'role_admin' ||
         roleLow.contains('admin') ||
@@ -396,6 +415,7 @@ class AppState extends ChangeNotifier {
   bool isAuthenticated = true;
   bool initialAdminDashboard = false;
   String rememberedPhone = '';
+  String currentUserId = '';
   String currentUserName = 'Meet Monani';
   String currentUserRole = 'Admin';
 
@@ -433,9 +453,9 @@ class AppState extends ChangeNotifier {
   List<QrOrder> _pendingQrOrders;
   List<HeldCartOrder> _heldCartOrders = const [];
   List<BogoOfferRule> _bogoOffers = const [];
-  Map<int, int> _liveKotIdByOrderId = const {};
 
   void _resetOutletScopedCache() {
+    _reports.clear();
     _liveDashboard = null;
     _orders = <OrderRecord>[];
     _pendingQrOrders = <QrOrder>[];
@@ -444,7 +464,6 @@ class AppState extends ChangeNotifier {
     _menuItems = const [];
     _menuAddons = const [];
     _bogoOffers = const [];
-    _liveKotIdByOrderId = const {};
     _lastCatalogSync = null;
     _knownOrderIds.clear();
     _pendingKitchenAnnouncements.clear();
@@ -473,6 +492,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _assignDailyTokens() {
+    if (enableLiveSync) return; // the server numbers the tokens
     final byDay = <DateTime, List<int>>{};
     for (var i = 0; i < _orders.length; i++) {
       final o = _orders[i];
@@ -561,42 +581,12 @@ class AppState extends ChangeNotifier {
 
   Future<void> syncTableQrTokens() async {
     if (!enableLiveSync || !isApiConnected) return;
-    final cleanApi = apiBaseUrl.trim().replaceAll(RegExp(r'/$'), '');
-    if (cleanApi.isEmpty) return;
-    final base = cleanApi.endsWith('/api/v1') ? cleanApi : '$cleanApi/api/v1';
     try {
-      final uri = Uri.parse('$base/qr-codes/customer-menu/all').replace(
-        queryParameters: {
-          'baseUrl': publicQrBaseUrl,
-          if (selectedOutletId > 0) 'outlet_id': '$selectedOutletId',
-        },
-      );
-      final res = await http.get(uri, headers: {
-        if (authToken.isNotEmpty) 'Authorization': 'Bearer $authToken',
-      }).timeout(const Duration(seconds: 5));
-      if (res.statusCode != 200) return;
-      final body = jsonDecode(res.body);
-      final zones = (body is Map && body['data'] is Map)
-          ? (body['data'] as Map)['zones']
-          : null;
-      if (zones is Map) {
-        final next = <int, String>{};
-        for (final z in zones.values) {
-          if (z is Map && z['tables'] is List) {
-            for (final t in z['tables'] as List) {
-              if (t is Map) {
-                final tid = (t['table_id'] as num?)?.toInt();
-                final tok = (t['token'] ?? '').toString().trim();
-                if (tid != null && tok.isNotEmpty) {
-                  next[tid] = tok;
-                }
-              }
-            }
-          }
-        }
-        cacheTableQrTokens(next);
-      }
-    } catch (_) {}
+      cacheTableQrTokens(await _api.fetchTableQrTokens(publicQrBaseUrl,
+          outletId: selectedOutletId));
+    } catch (_) {
+      // The codes of the last time still work
+    }
   }
 
   /// Generates an opaque token-only QR ordering URL so users cannot tamper with table IDs.
@@ -648,25 +638,19 @@ class AppState extends ChangeNotifier {
       status: 'Success',
       value: active ? 'Active' : 'Inactive',
     );
-    if (enableLiveSync && isApiConnected) {
-      unawaited(_api
-          .updateLoyaltyProgram(
-            outletId: selectedOutletId,
-            body: {
-              'is_active': active ? 1 : 0,
-              'program_name': loyaltyProgramName,
-              'description': loyaltyProgramDesc,
-              'points_per_rupee': pointsPerRupee,
-              'min_order_amount': minOrderAmount,
-              'points_redemption_value': redeemPoints,
-              'redemption_rupee_value': redeemValue,
-              'min_points_to_redeem': minRedeemPoints,
-              'allow_partial_redemption': allowPartial ? 1 : 0,
-              if (expiryDays != null) 'points_expiry_days': expiryDays,
-            },
-          )
-          .catchError((_) => <String, dynamic>{}));
-    }
+    _push(() => _api.updateLoyaltyProgram({
+          'is_enabled': active,
+          'program_name': loyaltyProgramName,
+          'program_description': loyaltyProgramDesc,
+          'points_earn_per_rupee': pointsPerRupee,
+          'min_order_amount': minOrderAmount,
+          // Rupees for one point
+          'points_redeem_value':
+              redeemPoints > 0 ? redeemValue / redeemPoints : redeemValue,
+          'min_points_to_redeem': minRedeemPoints,
+          'allow_partial_redemption': allowPartial,
+          'points_expiry_days': expiryDays,
+        }));
     notifyListeners();
   }
 
@@ -680,16 +664,20 @@ class AppState extends ChangeNotifier {
     'Maintenance & Repairs',
   ];
   final List<ExpenseRecord> expenses = <ExpenseRecord>[];
+  final Map<String, int> _expenseCategoryIds = {};
 
   void addExpenseCategory(String name) {
     final clean = name.trim();
     if (clean.isEmpty || expenseCategories.contains(clean)) return;
     expenseCategories.add(clean);
+    _push(() => _api.expenseCategoryId(clean));
     notifyListeners();
   }
 
   void removeExpenseCategory(String name) {
     expenseCategories.remove(name);
+    final id = _expenseCategoryIds[name];
+    if (id != null) _push(() => _api.deleteExpenseCategory(id));
     notifyListeners();
   }
 
@@ -701,21 +689,13 @@ class AppState extends ChangeNotifier {
       status: 'Success',
       value: '₹${exp.amount.toStringAsFixed(0)}',
     );
-    if (enableLiveSync && isApiConnected) {
-      unawaited(_api
-          .createExpense(
-            outletId: selectedOutletId,
-            body: {
-              'category': exp.category,
-              'amount': exp.amount,
-              'vendor_name': exp.vendor,
-              'expense_date': exp.dateLabel,
-              'notes': exp.notes,
-              'status': exp.status,
-            },
-          )
-          .catchError((_) => <String, dynamic>{}));
-    }
+    _push(() => _api.createExpense(
+          category: exp.category,
+          amount: exp.amount,
+          vendor: exp.vendor,
+          date: exp.dateLabel,
+          notes: exp.notes,
+        ));
     notifyListeners();
   }
 
@@ -729,342 +709,288 @@ class AppState extends ChangeNotifier {
         status: 'Success',
         value: nextStatus,
       );
-      if (enableLiveSync && isApiConnected && !id.startsWith('exp_')) {
-        unawaited(_api
-            .updateExpense(id, {'status': nextStatus})
-            .catchError((_) => <String, dynamic>{}));
-      }
+      _push(() => _api.setExpenseStatus(id, nextStatus));
       notifyListeners();
     }
   }
 
   void deleteExpense(String id) {
     expenses.removeWhere((e) => e.id == id);
-    if (enableLiveSync && isApiConnected && !id.startsWith('exp_')) {
-      unawaited(_api.deleteExpense(id).catchError((_) {}));
-    }
+    _push(() => _api.deleteExpense(id));
     notifyListeners();
   }
 
-  // ---- Priority 2 & 3 Live API Sync Helpers (API_LIST.md exact routes) ----
-  List<Map<String, dynamic>> liveCombos = const [];
+  // ---- Talking to the server ----
+
+  /// Asks a manager for their PIN; set by the screen that is open.
+  Future<String?> Function(String message)? askManagerPin;
+
+  Future<String?> _askManager(String permissionCode, String message) async {
+    final pin = await askManagerPin?.call(message);
+    if (pin == null || pin.isEmpty) return null;
+    return _api.verifyStepUpPin(
+      pin: pin,
+      action: permissionCode,
+      permissionCode: permissionCode,
+      reason: message,
+    );
+  }
+
+  bool liveNoticeIsError = false;
+
+  /// Shows a message on whatever screen is open.
+  void _tell(String message, {bool isError = false}) {
+    latestLiveNotice = message;
+    liveNoticeIsError = isError;
+    liveNoticeSeq++;
+    notifyListeners();
+  }
+
+  static String _reasonOf(Object e) => switch (e) {
+        ApiException() => e.message,
+        TimeoutException() => 'The server did not answer in time',
+        http.ClientException() => 'No connection to the server',
+        _ => e.toString().replaceFirst('Exception: ', ''),
+      };
+
+  /// True when the server never answered, broke down, is too busy, or wants a new login: the same request may be
+  /// sent again later. Anything else is its decision, which another try does not change.
+  static bool _mayRetry(Object e) =>
+      e is! ApiException ||
+      e.statusCode >= 500 ||
+      const {401, 408, 429}.contains(e.statusCode) ||
+      e.code == 'REQUEST_IN_PROGRESS';
+
+  Future<void> _lastPush = Future.value();
+
+  /// Saves an admin change on the server, one after the other. A refusal is shown, and either way the server's own
+  /// data is loaded again, so the screen never keeps something the server does not have. True when it was saved.
+  Future<bool> _push(Future<void> Function() save) {
+    if (!enableLiveSync) return Future.value(true);
+    if (!isApiConnected) {
+      _tell('No connection to the server. This was not saved.', isError: true);
+      return Future.value(false);
+    }
+    final done = _lastPush.then((_) async {
+      var saved = true;
+      try {
+        await save();
+      } catch (e) {
+        saved = false;
+        _tell(_reasonOf(e), isError: true);
+      }
+      await syncPriority2LiveModules();
+      await syncFromApi(silent: true, forceFullCatalog: true);
+      return saved;
+    });
+    _lastPush = done;
+    return done;
+  }
+
+  // ---- Lists of the admin pages ----
   List<Map<String, dynamic>> livePrinters = const [];
   List<Map<String, dynamic>> liveZones = const [];
-  List<Map<String, dynamic>> liveLoyaltyCustomers = const [];
-  Map<String, dynamic> liveReportsSummary = const {};
-  Map<String, dynamic> liveExpenseSummary = const {};
-  Map<String, dynamic> liveAuditStats = const {};
-  Map<String, dynamic> liveLoyaltyStats = const {};
-  Map<String, dynamic> liveDashboardRevenue = const {};
-  Map<String, dynamic> livePaymentBreakdown = const {};
-  Map<String, dynamic> liveModifiedOrdersReport = const {};
-  Map<String, dynamic> liveCancelledKotsReport = const {};
-
-  Future<void> syncLiveReports({String? startDate, String? endDate}) async {
-    if (!enableLiveSync || !isApiConnected) return;
-    await Future.wait([
-      _api
-          .fetchDashboardRevenue(
-            outletId: selectedOutletId,
-            startDate: startDate,
-            endDate: endDate,
-          )
-          .then((m) => liveDashboardRevenue = m)
-          .catchError((_) => liveDashboardRevenue),
-      _api
-          .fetchPaymentBreakdownReport(
-            outletId: selectedOutletId,
-            startDate: startDate,
-            endDate: endDate,
-          )
-          .then((m) => livePaymentBreakdown = m)
-          .catchError((_) => livePaymentBreakdown),
-      _api
-          .fetchModifiedOrdersReport(outletId: selectedOutletId)
-          .then((m) => liveModifiedOrdersReport = m)
-          .catchError((_) => liveModifiedOrdersReport),
-      _api
-          .fetchCancelledKotsReport(outletId: selectedOutletId)
-          .then((m) => liveCancelledKotsReport = m)
-          .catchError((_) => liveCancelledKotsReport),
-    ]);
-    notifyListeners();
-  }
 
   Future<void> syncPriority2LiveModules() async {
     if (!enableLiveSync || !isApiConnected) return;
+    final outletId = selectedOutletId;
+    // Each list on its own: a login without one permission still gets the others
+    Future<void> load<T>(Future<T> Function() fetch, void Function(T) use) async {
+      try {
+        final result = await fetch();
+        if (!_disposed && outletId == selectedOutletId) use(result);
+      } on Exception {
+        // Not allowed for this role, or no connection: the last list stays
+      }
+    }
+
+    Map<String, dynamic> dataOf(Map<String, dynamic> res) => res['data'] is Map
+        ? Map<String, dynamic>.from(res['data'] as Map)
+        : res;
+
     await Future.wait([
-      _api
-          .fetchCombos(outletId: selectedOutletId)
-          .then((l) => liveCombos = l)
-          .catchError((_) => liveCombos),
-      _api
-          .fetchPrinters(outletId: selectedOutletId)
-          .then((l) => livePrinters = l)
-          .catchError((_) => livePrinters),
-      _api
-          .fetchZones(outletId: selectedOutletId)
-          .then((l) => liveZones = l)
-          .catchError((_) => liveZones),
-      _api
-          .fetchExpenseCategories(outletId: selectedOutletId)
-          .then((rows) {
-            for (final r in rows) {
-              final cname = (r['name'] ?? r['category_name'] ?? '').toString().trim();
-              if (cname.isNotEmpty && !expenseCategories.contains(cname)) {
-                expenseCategories.add(cname);
-              }
-            }
-          })
-          .catchError((_) {}),
-      _api
-          .fetchExpenseReportSummary(outletId: selectedOutletId)
-          .then((m) => liveExpenseSummary = m)
-          .catchError((_) => liveExpenseSummary),
-      _api
-          .fetchAuditLogStats(outletId: selectedOutletId)
-          .then((m) => liveAuditStats = m)
-          .catchError((_) => liveAuditStats),
-      _api
-          .fetchLoyaltyCustomers(outletId: selectedOutletId)
-          .then((l) => liveLoyaltyCustomers = l)
-          .catchError((_) => liveLoyaltyCustomers),
-      _api
-          .fetchLoyaltyStats(outletId: selectedOutletId)
-          .then((m) => liveLoyaltyStats = m)
-          .catchError((_) => liveLoyaltyStats),
-      if (selectedOutletId > 0)
-        _api
-            .fetchCompanyDetails(selectedOutletId)
-            .then((res) {
-              final d = res['data'] is Map
-                  ? Map<String, dynamic>.from(res['data'] as Map)
-                  : res;
-              final rest = d['restaurant'] is Map
-                  ? Map<String, dynamic>.from(d['restaurant'] as Map)
-                  : d;
-              final name = (rest['RestroName'] ?? rest['restaurant_name'] ?? '').toString().trim();
-              final addr = (rest['RestroAddress'] ?? rest['address'] ?? '').toString().trim();
-              final ph = (rest['RestroPhone'] ?? rest['phone_number'] ?? '').toString().trim();
-              final gst = (rest['gstin'] ?? '').toString().trim();
-              final fssai = (rest['fssai_number'] ?? '').toString().trim();
-              if (name.isNotEmpty && customRestaurantName.isEmpty) customRestaurantName = name;
-              if (addr.isNotEmpty && restaurantAddress.isEmpty) restaurantAddress = addr;
-              if (ph.isNotEmpty && restaurantPhone.isEmpty) restaurantPhone = ph;
-              if (gst.isNotEmpty && restaurantGstin.isEmpty) restaurantGstin = gst;
-              if (fssai.isNotEmpty && restaurantFssai.isEmpty) restaurantFssai = fssai;
-            })
-            .catchError((_) {}),
-      if (selectedOutletId > 0)
-        _api
-            .fetchCompanySettings(selectedOutletId)
-            .then((res) {
-              final s = res['data'] is Map
-                  ? Map<String, dynamic>.from(res['data'] as Map)
-                  : res;
-              final open = (s['opening_time'] ?? '').toString().trim();
-              final close = (s['closing_time'] ?? '').toString().trim();
-              if (open.isNotEmpty) openingTime = open;
-              if (close.isNotEmpty) closingTime = close;
-              if (s['is_online'] is bool) isOnline = s['is_online'] as bool;
-            })
-            .catchError((_) {}),
-      if (selectedOutletId > 0)
-        _api
-            .fetchTaxSettings(selectedOutletId)
-            .then((res) {
-              final t = res['data'] is Map
-                  ? Map<String, dynamic>.from(res['data'] as Map)
-                  : res;
-              final c = double.tryParse('${t['cgst_percent'] ?? ''}');
-              final sg = double.tryParse('${t['sgst_percent'] ?? ''}');
-              if (c != null && sg != null) {
-                cgstRate = (c / 100.0).clamp(0.0, 0.15);
-                sgstRate = (sg / 100.0).clamp(0.0, 0.15);
-                taxRate = (cgstRate + sgstRate).clamp(0.0, 0.30);
-              }
-            })
-            .catchError((_) {}),
-      syncLiveReports(),
-      _api
-          .fetchCombos(outletId: selectedOutletId)
-          .then((l) => liveCombos = l)
-          .catchError((_) => liveCombos),
-      _api
-          .fetchPrinters(outletId: selectedOutletId)
-          .then((l) => livePrinters = l)
-          .catchError((_) => livePrinters),
-      _api
-          .fetchLoyaltyProgram(outletId: selectedOutletId)
-          .then((res) {
-            final p = (res['data'] is Map && (res['data'] as Map)['program'] is Map)
-                ? Map<String, dynamic>.from((res['data'] as Map)['program'] as Map)
-                : (res['program'] is Map
-                    ? Map<String, dynamic>.from(res['program'] as Map)
-                    : const <String, dynamic>{});
-            if (p.isNotEmpty) {
-              loyaltyProgramActive =
-                  p['is_active'] == true || p['is_active'] == 1;
-              if (p['program_name'] != null) {
-                loyaltyProgramName = p['program_name'].toString();
-              }
-              if (p['description'] != null) {
-                loyaltyProgramDesc = p['description'].toString();
-              }
-            }
-          })
-          .catchError((_) {}),
-      _api
-          .fetchAuditLogs(outletId: selectedOutletId)
-          .then((rows) {
-            if (rows.isNotEmpty) {
-              auditActionLogs
-                ..clear()
-                ..addAll(rows.take(100).map((r) => AuditActionRecord(
-                      id: '${r['id'] ?? r['log_id'] ?? ''}',
-                      userName: '${r['user_name'] ?? r['actor_name'] ?? 'User'}',
-                      userId: '${r['user_id'] ?? r['actor_id'] ?? ''}',
-                      action: '${r['action'] ?? 'action'}',
-                      resource: '${r['resource'] ?? r['entity_type'] ?? ''}',
-                      status: '${r['status'] ?? 'Success'}',
-                      value: '${r['value'] ?? '—'}',
-                      timestamp: DateTime.tryParse(
-                              '${r['created_at'] ?? ''}'.replaceFirst(' ', 'T')) ??
-                          DateTime.now(),
-                    )));
-            }
-          })
-          .catchError((_) {}),
-      _api
-          .fetchExpenses(outletId: selectedOutletId)
-          .then((rows) {
-            if (rows.isNotEmpty) {
-              expenses
-                ..clear()
-                ..addAll(rows.map((r) => ExpenseRecord(
-                      id: '${r['id'] ?? r['expense_id'] ?? ''}',
-                      category: '${r['category'] ?? r['category_name'] ?? 'General'}',
-                      amount: double.tryParse('${r['amount'] ?? 0}') ?? 0.0,
-                      vendor: '${r['vendor_name'] ?? r['vendor'] ?? ''}',
-                      dateLabel: '${r['expense_date'] ?? r['created_at'] ?? ''}'
-                          .split('T')
-                          .first
-                          .split(' ')
-                          .first,
-                      notes: '${r['notes'] ?? ''}',
-                      status: '${r['status'] ?? 'Draft'}',
-                    )));
-            }
-          })
-          .catchError((_) {}),
-      _api
-          .fetchDashboardKpis(outletId: selectedOutletId)
-          .then((m) => liveReportsSummary = m)
-          .catchError((_) => liveReportsSummary),
-      _api
-          .fetchRoles(outletId: selectedOutletId)
-          .then((rows) {
-            if (rows.isEmpty) return;
-            var changed = false;
-            for (final r in rows) {
-              final rName = (r['name'] ?? '').toString().trim();
-              if (rName.isEmpty) continue;
-              final isOwner = r['is_owner'] == true ||
-                  r['is_owner'] == 1 ||
-                  rName.toLowerCase() == 'owner' ||
-                  rName.toLowerCase() == 'admin';
-              final rId = isOwner ? 'role_admin' : 'srv_role_${r['id'] ?? rName}';
-              if (!_roles.any((x) =>
-                  x.id == rId || x.name.toLowerCase() == rName.toLowerCase())) {
-                _roles.add(PosRole(
-                  id: rId,
-                  name: rName,
-                  description: (r['description'] ?? '').toString(),
-                  isSystem: r['is_default'] == 1 || r['is_default'] == true,
-                  permissions: isOwner
-                      ? AppPermission.values.toSet()
-                      : PosRole.defaultRoles().last.permissions,
-                ));
-                changed = true;
-              }
-            }
-            if (changed) {
-              unawaited(PrefsStorage.setString(
-                'rbac_roles_json',
-                jsonEncode(_roles.map((e) => e.toJson()).toList()),
-              ));
-            }
-          })
-          .catchError((_) {}),
-      _api
-          .fetchStaff(outletId: selectedOutletId)
-          .then((rows) {
-            if (rows.isEmpty) return;
-            var changed = false;
-            for (final r in rows) {
-              final rawContact =
-                  (r['Contact'] ?? r['phone_number'] ?? r['phone'] ?? '').toString();
-              var digits = rawContact.replaceAll(RegExp(r'\D'), '');
-              if (digits.length > 10) digits = digits.substring(digits.length - 10);
-              if (digits.length != 10) continue;
-              final fullName =
-                  '${r['FirstName'] ?? r['name'] ?? ''} ${r['LastName'] ?? ''}'
-                      .trim();
-              final roleStr = (r['role'] ?? r['role_name'] ?? 'staff')
-                  .toString()
-                  .toLowerCase();
-              final isAdmin =
-                  roleStr.contains('owner') || roleStr.contains('admin');
-              final roleId = isAdmin ? 'role_admin' : 'role_user';
-              final salaryVal = double.tryParse('${r['salary'] ?? 0}') ?? 0.0;
-              final isActive =
-                  (r['status'] ?? r['Status'] ?? 'active').toString().toLowerCase() ==
-                      'active';
-              final srvId = 'srv_${r['UserID'] ?? r['id'] ?? digits}';
-              final existingIdx = _staffUsers.indexWhere(
-                (u) => u.id == srvId || u.phone == digits,
-              );
-              if (existingIdx >= 0) {
-                final ex = _staffUsers[existingIdx];
-                _staffUsers[existingIdx] = ex.copyWith(
-                  name: fullName.isNotEmpty ? fullName : ex.name,
-                  roleId: isAdmin ? 'role_admin' : ex.roleId,
-                  outletId: selectedOutletId,
-                  salary: salaryVal > 0 ? salaryVal : ex.salary,
-                  assignedSection:
-                      (r['assigned_section'] ?? ex.assignedSection).toString(),
-                  joiningDate: (r['joining_date'] ?? ex.joiningDate).toString(),
-                  setupCode: (r['setup_code'] ?? ex.setupCode).toString(),
-                  isActive: isActive,
-                );
-              } else {
-                _staffUsers.add(PosStaffUser(
-                  id: srvId,
-                  name: fullName.isNotEmpty ? fullName : digits,
-                  phone: digits,
-                  roleId: roleId,
-                  pin: '',
-                  outletId: selectedOutletId,
-                  businessName: activeRestaurantName,
-                  salary: salaryVal,
-                  assignedSection: (r['assigned_section'] ?? '').toString(),
-                  joiningDate: (r['joining_date'] ?? '').toString(),
-                  setupCode: (r['setup_code'] ?? '').toString(),
-                  isActive: isActive,
-                ));
-              }
-              changed = true;
-            }
-            if (changed) {
-              unawaited(PrefsStorage.setString(
-                'rbac_users_json',
-                PosStaffUser.encodeList(_staffUsers),
-              ));
-            }
-          })
-          .catchError((_) {}),
+      load(() => _api.fetchPrinters(outletId: outletId), (l) => livePrinters = l),
+      load(() => _api.fetchZones(outletId: outletId), (l) => liveZones = l),
+      load(() => _api.fetchExpenseCategories(outletId: outletId), (rows) {
+        final ids = {
+          for (final r in rows)
+            if (intOrNull(r['id']) != null) '${r['name']}': intOrNull(r['id'])!,
+        };
+        _expenseCategoryIds
+          ..clear()
+          ..addAll(ids);
+        if (ids.isNotEmpty) {
+          expenseCategories
+            ..clear()
+            ..addAll(ids.keys);
+        }
+      }),
+      if (outletId > 0) ...[
+        load(() => _api.fetchCompanyDetails(outletId), (res) {
+          final data = dataOf(res);
+          if (data['restaurant'] is Map) {
+            _useRestaurantRow(data['restaurant'] as Map);
+          }
+        }),
+        load(() => _api.fetchTaxSettings(outletId),
+            (res) => _useTaxSettings(dataOf(res))),
+      ],
+      load(_api.fetchLoyaltyProgram, (p) {
+        if (p['program_name'] == null) return;
+        loyaltyProgramActive = p['is_enabled'] == true || p['is_enabled'] == 1;
+        loyaltyProgramName = '${p['program_name']}';
+        loyaltyProgramDesc = '${p['program_description'] ?? ''}';
+        loyaltyPointsPerRupee = doubleOrNull(p['points_earn_per_rupee']) ?? 0.1;
+        loyaltyMinOrderAmount = doubleOrNull(p['min_order_amount']) ?? 0;
+        loyaltyRedeemPoints = 100;
+        loyaltyRedeemValue = (doubleOrNull(p['points_redeem_value']) ?? 1) * 100;
+        loyaltyMinRedeemPoints = intOrNull(p['min_points_to_redeem']) ?? 0;
+        loyaltyAllowPartial = p['allow_partial_redemption'] != 0 &&
+            p['allow_partial_redemption'] != false;
+        loyaltyExpiryDays = intOrNull(p['points_expiry_days']);
+      }),
+      load(() => _api.fetchAuditLogs(outletId: outletId), (rows) {
+        auditActionLogs
+          ..clear()
+          ..addAll(rows.map(_auditRecordOf));
+      }),
+      load(() => _api.fetchExpenses(outletId: outletId), (rows) {
+        expenses
+          ..clear()
+          ..addAll(rows.map((r) => ExpenseRecord(
+                id: '${r['id'] ?? ''}',
+                category: '${r['category_name'] ?? 'General'}',
+                amount: doubleOrNull(r['amount']) ?? 0,
+                vendor: '${r['vendor'] ?? ''}',
+                dateLabel:
+                    '${r['expense_date'] ?? ''}'.split(RegExp('[T ]')).first,
+                notes: '${r['notes'] ?? ''}',
+                status: _capitalized('${r['status'] ?? 'draft'}'),
+              )));
+      }),
+      // The staff list names the roles, so those come first
+      load(() => _api.fetchRoles(outletId: outletId), _useServerRoles).then(
+          (_) => load(() => _api.fetchStaff(outletId: outletId), _useServerStaff)),
     ]);
-    notifyListeners();
+    if (!_disposed) notifyListeners();
+  }
+
+  static String _capitalized(String s) =>
+      s.isEmpty ? s : s[0].toUpperCase() + s.substring(1).toLowerCase();
+
+  void _useRestaurantRow(Map<dynamic, dynamic> row) {
+    if (_restaurantChanges.isNotEmpty) return; // somebody is typing
+    String? text(String key) {
+      final v = (row[key] ?? '').toString().trim();
+      return v.isEmpty ? null : v;
+    }
+
+    customRestaurantName = text('RestroName') ?? customRestaurantName;
+    restaurantAddress = text('RestroAddress') ?? restaurantAddress;
+    restaurantPhone = text('RestroPhone') ?? restaurantPhone;
+    restaurantEmail = text('RestroEmail') ?? restaurantEmail;
+    restaurantGstin = text('gstin_number') ?? text('GST_Number') ?? restaurantGstin;
+    restaurantFssai = text('license_number') ?? restaurantFssai;
+    merchantUpiId = text('upi_id') ?? merchantUpiId;
+    googleReviewUrl = text('google_review_url') ?? googleReviewUrl;
+    // The server has 09:00:00, the app 09:00
+    final open = text('opening_time'), close = text('closing_time');
+    if (open != null && open.length >= 5) openingTime = open.substring(0, 5);
+    if (close != null && close.length >= 5) closingTime = close.substring(0, 5);
+    unawaited(PrefsStorage.setString('opening_time', openingTime));
+    unawaited(PrefsStorage.setString('closing_time', closingTime));
+    unawaited(PrefsStorage.setString('restaurant_name', customRestaurantName));
+    _saveCurrentOutletProfileToMap();
+  }
+
+  void _useTaxSettings(Map<String, dynamic> t) {
+    var c = doubleOrNull(t['cgst_percentage']);
+    var s = doubleOrNull(t['sgst_percentage']);
+    final whole = doubleOrNull(t['tax_percentage']) ?? 0;
+    if ((c ?? 0) + (s ?? 0) <= 0 && whole > 0) c = s = whole / 2;
+    if (c != null && s != null) {
+      cgstRate = (c / 100.0).clamp(0.0, 0.15);
+      sgstRate = (s / 100.0).clamp(0.0, 0.15);
+      taxRate = (cgstRate + sgstRate).clamp(0.0, 0.30);
+      unawaited(PrefsStorage.setString('cgst_rate', '$cgstRate'));
+      unawaited(PrefsStorage.setString('sgst_rate', '$sgstRate'));
+      unawaited(PrefsStorage.setString('tax_rate', '$taxRate'));
+    }
+    bool on(String key) => t[key] == true || intOrNull(t[key]) == 1;
+    gstInclusivePricing = on('gst_inclusive');
+    serviceChargeEnabled = on('service_charge_enabled');
+    serviceChargePercent =
+        doubleOrNull(t['service_charge_percentage']) ?? serviceChargePercent;
+  }
+
+  AuditActionRecord _auditRecordOf(Map<String, dynamic> r) {
+    final name = '${r['FirstName'] ?? ''} ${r['LastName'] ?? ''}'.trim();
+    final resource =
+        '${r['resource_type'] ?? ''} ${r['resource_id'] == null ? '' : '#${r['resource_id']}'}';
+    return AuditActionRecord(
+      id: '${r['id'] ?? ''}',
+      userName: name.isEmpty ? 'User' : name,
+      userId: '${r['user_id'] ?? ''}',
+      action: '${r['action'] ?? 'action'}',
+      resource: resource.trim(),
+      status: '${r['status']}'.toLowerCase() == 'success' ? 'Success' : 'Failed',
+      value: '${r['value'] ?? r['amount'] ?? '—'}',
+      timestamp:
+          DateTime.tryParse('${r['created_at'] ?? ''}'.replaceFirst(' ', 'T'))
+                  ?.toLocal() ??
+              DateTime.now(),
+    );
+  }
+
+  /// Admin stays the app's own role for the owner; all others are the server's.
+  void _useServerRoles(List<PosRole> roles) {
+    if (roles.isEmpty) return;
+    _roles
+      ..removeWhere((r) => r.id != 'role_admin')
+      ..addAll(roles.where((r) => !r.isSystem));
+    unawaited(PrefsStorage.setString(
+      'rbac_roles_json',
+      jsonEncode(_roles.map((e) => e.toJson()).toList()),
+    ));
+  }
+
+  void _useServerStaff(List<Map<String, dynamic>> rows) {
+    if (rows.isEmpty) return;
+    final before = {for (final u in _staffUsers) u.id: u};
+    final next = <PosStaffUser>[];
+    for (final r in rows) {
+      var digits = '${r['phone'] ?? ''}'.replaceAll(RegExp(r'\D'), '');
+      if (digits.length > 10) digits = digits.substring(digits.length - 10);
+      final id = 'srv_${r['id']}';
+      final old = before[id];
+      final isOwner = '${r['role']}'.toLowerCase() == 'owner';
+      final isActive = r['status'] == 'active';
+      next.add(PosStaffUser(
+        id: id,
+        name: '${r['name']}'.isEmpty ? digits : '${r['name']}',
+        phone: digits,
+        roleId: isOwner ? 'role_admin' : 'srv_role_${r['role_id']}',
+        pin: '',
+        setupCode: '${r['setup_code'] ?? ''}',
+        businessName: activeRestaurantName,
+        outletId: selectedOutletId,
+        email: old?.email ?? '',
+        photoBase64: old?.photoBase64 ?? '',
+        assignedSection: '${r['assigned_section'] ?? ''}',
+        joiningDate: '${r['joining_date'] ?? ''}'.split(RegExp('[T ]')).first,
+        salary: doubleOrNull(r['salary']) ?? 0,
+        geofenceLogin: old?.geofenceLogin ?? false,
+        shiftRestrictions: old?.shiftRestrictions ?? false,
+        allowAllTables: old?.allowAllTables ?? true,
+        isActive: isActive,
+        isRemoved: r['status'] == 'removed',
+      ));
+    }
+    _staffUsers
+      ..clear()
+      ..addAll(next);
+    unawaited(PrefsStorage.setString(
+        'rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
   }
 
   Future<void> createLiveCombo({
@@ -1074,23 +1000,15 @@ class AppState extends ChangeNotifier {
     required List<int> itemIds,
     bool isVeg = true,
   }) async {
-    if (enableLiveSync && isApiConnected) {
+    if (enableLiveSync) {
       await _api.createCombo(
-        outletId: selectedOutletId,
-        body: {
-          'combo_name': name,
-          'name': name,
-          'combo_price': price,
-          'price': price,
-          'description': description,
-          'is_veg': isVeg ? 1 : 0,
-          'item_ids': itemIds,
-        },
+        name: name,
+        price: price,
+        description: description,
+        itemIds: itemIds,
+        isVeg: isVeg,
       );
-      liveCombos = await _api
-          .fetchCombos(outletId: selectedOutletId)
-          .catchError((_) => liveCombos);
-      notifyListeners();
+      await syncFromApi(silent: true, forceFullCatalog: true);
       return;
     }
     await createMenuItemAdmin(
@@ -1103,101 +1021,53 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  Future<void> updateLiveCombo({
-    required String comboId,
-    required Map<String, dynamic> body,
+  /// Adds a printer, or saves the one with [id]. Throws when the server refuses.
+  Future<void> savePrinterLive({
+    String? id,
+    required String name,
+    required String role,
+    required String connection,
+    required String device,
+    required bool enabled,
   }) async {
-    if (enableLiveSync && isApiConnected && comboId.isNotEmpty) {
-      await _api.updateCombo(comboId, body);
-      liveCombos = await _api
-          .fetchCombos(outletId: selectedOutletId)
-          .catchError((_) => liveCombos);
-      notifyListeners();
-    }
-  }
-
-  Future<void> deleteLiveCombo(String comboId) async {
-    if (enableLiveSync && isApiConnected && comboId.isNotEmpty) {
-      await _api.deleteCombo(comboId);
-      liveCombos = await _api
-          .fetchCombos(outletId: selectedOutletId)
-          .catchError((_) => liveCombos);
-      notifyListeners();
-    }
-  }
-
-  Future<void> createLivePrinter(Map<String, dynamic> body) async {
-    if (enableLiveSync && isApiConnected) {
-      await _api.createPrinter(outletId: selectedOutletId, body: body);
-      livePrinters = await _api
-          .fetchPrinters(outletId: selectedOutletId)
-          .catchError((_) => livePrinters);
-      notifyListeners();
-    }
-  }
-
-  Future<void> updateLivePrinter(
-    String printerId,
-    Map<String, dynamic> body,
-  ) async {
-    if (enableLiveSync && isApiConnected && printerId.isNotEmpty) {
-      await _api.updatePrinter(printerId, body);
-      livePrinters = await _api
-          .fetchPrinters(outletId: selectedOutletId)
-          .catchError((_) => livePrinters);
-      notifyListeners();
-    }
-  }
-
-  Future<void> deleteLivePrinter(String printerId) async {
-    if (enableLiveSync && isApiConnected && printerId.isNotEmpty) {
-      await _api.deletePrinter(printerId);
-      livePrinters = await _api
-          .fetchPrinters(outletId: selectedOutletId)
-          .catchError((_) => livePrinters);
-      notifyListeners();
-    }
-  }
-
-  Future<void> updateCompanySettingsLive(Map<String, dynamic> settings) async {
-    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
-      await _api.updateCompanySettings(selectedOutletId, {
-        'outlet_id': selectedOutletId,
-        ...settings,
-        'settings': settings,
-      });
-    }
+    if (!enableLiveSync) return;
+    await _api.savePrinter(
+      id: id,
+      name: name,
+      role: role,
+      connection: connection,
+      device: device,
+      enabled: enabled,
+    );
+    livePrinters = await _api.fetchPrinters(outletId: selectedOutletId);
     notifyListeners();
   }
 
-  Future<void> earnLoyaltyPointsLive({
-    required String customerPhone,
-    required double orderAmount,
-    String? orderId,
-  }) async {
-    final digits = customerPhone.replaceAll(RegExp(r'\D'), '');
-    if (!enableLiveSync || !isApiConnected || digits.isEmpty || orderAmount <= 0) {
-      return;
-    }
-    try {
-      await _api.earnLoyaltyPoints(
-        outletId: selectedOutletId,
-        body: {
-          'customer_phone': digits,
-          'order_amount': orderAmount,
-          if (orderId != null && orderId.isNotEmpty) 'order_id': orderId,
-        },
-      );
-    } catch (_) {}
+  Future<void> deletePrinterLive(String id) async {
+    await _api.deletePrinter(id);
+    livePrinters = await _api.fetchPrinters(outletId: selectedOutletId);
+    notifyListeners();
   }
 
+  Future<({bool online, List<Map<String, dynamic>> jobs})> fetchPrintServer() =>
+      _api.fetchPrintServer();
+  Future<void> cancelPrintJob(String jobId) => _api.cancelPrintJob(jobId);
+  Future<void> testPrinter(String id) => _api.testPrinter(id);
+  Future<String> fetchPrinterToken() => _api.fetchPrinterToken();
+
+  /// Saves what the settings page has besides the restaurant details and the GST rates.
+  Future<void> saveBillingSettingsLive() => _push(() async {
+        if (selectedOutletId <= 0) return;
+        await _api.updateTaxSettings(selectedOutletId, {
+          'gst_inclusive': gstInclusivePricing ? 1 : 0,
+          'service_charge_enabled': serviceChargeEnabled ? 1 : 0,
+          'service_charge_percentage': serviceChargePercent,
+        });
+      });
+
   Future<bool> verifyAdminPinLive(String pin) async {
-    if (enableLiveSync && isApiConnected) {
-      try {
-        final ok = await _api.verifyManagementPin(pin);
-        if (ok) return true;
-      } catch (_) {}
-    }
+    // Throws when the server cannot check it, so that the reason is shown and not "wrong PIN"
+    if (enableLiveSync) return _api.verifyManagementPin(pin);
     final validPins = <String>{
       for (final u in staffUsers)
         if (u.isActive &&
@@ -1210,29 +1080,28 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setStaffActiveStatus(PosStaffUser user, bool active) async {
-    upsertStaffUser(user.copyWith(isActive: active));
-    final srvId = _serverStaffIdFor(user.id);
-    if (enableLiveSync && isApiConnected && srvId != null) {
-      try {
-        if (active) {
-          await _api.enableStaff(srvId);
-        } else {
-          await _api.disableStaff(srvId);
-        }
-      } catch (_) {}
-    }
+    _storeStaffUser(user.copyWith(isActive: active, isRemoved: false));
+    final id = _serverStaffIdFor(user.id);
+    if (id == null) return;
+    await _push(() => !active
+        ? _api.disableStaff(id)
+        : (user.isRemoved ? _api.restoreStaff(id) : _api.enableStaff(id)));
   }
 
+  /// On the server a PIN is only taken away: the staff member chooses the new one at the next login.
   Future<void> resetStaffPinLive(PosStaffUser user, {String? newPin}) async {
-    if (newPin != null && newPin.trim().isNotEmpty) {
-      upsertStaffUser(user.copyWith(pin: newPin.trim()));
+    if (!enableLiveSync) {
+      if (newPin != null && newPin.trim().isNotEmpty) {
+        _storeStaffUser(user.copyWith(pin: newPin.trim()));
+      }
+      return;
     }
-    final srvId = _serverStaffIdFor(user.id);
-    if (enableLiveSync && isApiConnected && srvId != null) {
-      try {
-        await _api.resetStaffPin(srvId);
-      } catch (_) {}
-    }
+    final id = _serverStaffIdFor(user.id);
+    if (id == null) return;
+    await _push(() async {
+      await _api.resetStaffPin(id);
+      _tell('PIN reset: ${user.name} chooses a new PIN at the next login');
+    });
   }
 
   String? _serverStaffIdFor(String localId) {
@@ -1256,21 +1125,49 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  /// The server's row of a zone (zone_description, is_active), or null.
+  Map<String, dynamic>? zoneRow(String zoneName) {
+    final id = _zoneIdByName(zoneName);
+    return liveZones
+        .where((z) => id != null && '${z['zone_id'] ?? z['id']}' == id)
+        .firstOrNull;
+  }
+
+  /// Makes a zone with [tables] tables. Throws when the server refuses; what was made until then stays.
   Future<void> createZoneLive({
     required String name,
     String description = '',
+    bool isActive = true,
+    int capacity = 0,
+    int tables = 0,
+    int seats = 4,
   }) async {
-    if (enableLiveSync && isApiConnected && name.trim().isNotEmpty) {
-      try {
-        await _api.createZoneApi(
-          outletId: selectedOutletId,
-          name: name.trim(),
-          description: description.trim(),
+    if (!enableLiveSync) {
+      for (var i = 1; i <= tables; i++) {
+        await addTable(zone: name, tableName: 'Table $i', capacity: seats);
+      }
+      return;
+    }
+    try {
+      await _api.createZoneApi(
+        name: name,
+        description: description,
+        capacity: capacity,
+        isActive: isActive,
+      );
+      liveZones = await _api.fetchZones(outletId: selectedOutletId);
+      for (var i = 1; i <= tables; i++) {
+        await _api.createTable(
+          zone: name,
+          zoneId: int.tryParse(_zoneIdByName(name) ?? ''),
+          tableName: 'Table $i',
+          capacity: seats,
         );
-        liveZones = await _api
-            .fetchZones(outletId: selectedOutletId)
-            .catchError((_) => liveZones);
-      } catch (_) {}
+      }
+    } finally {
+      await syncPriority2LiveModules();
+      await syncFromApi(silent: true, forceFullCatalog: true);
+      unawaited(syncTableQrTokens());
     }
   }
 
@@ -1310,7 +1207,7 @@ class AppState extends ChangeNotifier {
       AuditActionRecord(
         id: 'aud_${DateTime.now().millisecondsSinceEpoch}',
         userName: currentUserName,
-        userId: '238',
+        userId: currentUserId,
         action: action,
         resource: resource,
         status: status,
@@ -1372,7 +1269,8 @@ class AppState extends ChangeNotifier {
     if (customRestaurantName.trim().isNotEmpty) {
       return customRestaurantName.trim();
     }
-    return _liveDashboard?.restaurantName ?? 'LiveRestro';
+    final liveName = _liveDashboard?.restaurantName ?? '';
+    return liveName.isEmpty ? 'LiveRestro' : liveName;
   }
 
   bool get hasDashboardSubFilters =>
@@ -1454,14 +1352,11 @@ class AppState extends ChangeNotifier {
       closingTime = close.trim();
       unawaited(PrefsStorage.setString('closing_time', closingTime));
     }
-    if (syncServer && enableLiveSync) {
-      unawaited(_api
-          .updateOperatingHours(
-            outletId: selectedOutletId,
-            openingTime: openingTime,
-            closingTime: closingTime,
-          )
-          .catchError((_) {}));
+    if (syncServer) {
+      _changeRestaurant({
+        'opening_time': openingTime,
+        'closing_time': closingTime,
+      });
     }
     notifyListeners();
   }
@@ -1543,6 +1438,108 @@ class AppState extends ChangeNotifier {
         return true;
       }).toList();
 
+  final Map<String, ({Object? data, DateTime at})> _reports = {};
+  final Set<String> _reportsLoading = {};
+
+  /// Data of a report page, which asks for it while it is drawn. What is missing, older than 5 minutes or from before
+  /// a change is loaded, and the page is drawn again. Null until something came.
+  T? _report<T extends Object>(
+    String name,
+    DateTime start,
+    DateTime end,
+    Future<T> Function(String startDate, String endDate) load,
+  ) {
+    String iso(DateTime d) => d.toIso8601String().substring(0, 10);
+    final from = iso(start), to = iso(end);
+    final key = '$name|$selectedOutletId|$from|$to';
+    final have = _reports[key];
+    final isFresh =
+        have != null && DateTime.now().difference(have.at).inMinutes < 5;
+    if (!isFresh && _reportsLoading.add(key)) {
+      load(from, to).then<void>((data) {
+        _reports[key] = (data: data, at: DateTime.now());
+      }).catchError((Object e) {
+        _reports[key] = (data: have?.data, at: DateTime.now());
+        if (!_disposed) _tell(_reasonOf(e), isError: true);
+      }).whenComplete(() {
+        _reportsLoading.remove(key);
+        if (!_disposed) notifyListeners();
+      });
+    }
+    return have?.data as T?;
+  }
+
+  /// From the first moment of [start]'s day to the last one of [end]'s day.
+  static bool _isInDays(DateTime t, DateTime start, DateTime end) =>
+      !t.isBefore(DateTime(start.year, start.month, start.day)) &&
+      t.isBefore(DateTime(end.year, end.month, end.day + 1));
+
+  /// Every order of a period (whole days) for the report pages.
+  List<OrderRecord> reportOrders(DateTime start, DateTime end) =>
+      (enableLiveSync
+          ? _report(
+              'orders',
+              start,
+              end,
+              (from, to) => _api.fetchReportOrders(
+                outletId: selectedOutletId,
+                startDate: from,
+                endDate: to,
+              ),
+            )
+          : null) ??
+      _orders.where((o) => _isInDays(o.createdAt, start, end)).toList();
+
+  /// The sales among [reportOrders]. For the server a bill is a sale once it is settled: no dues, no running orders.
+  List<OrderRecord> reportSales(DateTime start, DateTime end) =>
+      reportOrders(start, end)
+          .where((o) =>
+              !o.isCancelled &&
+              !o.isComplimentary &&
+              (!enableLiveSync ||
+                  (o.bucket == BillBucket.settled && o.billId != null)))
+          .toList();
+
+  /// Items changed after the bill, or after they were sent to the kitchen ([cancelledKot]).
+  List<OrderAuditEvent> reportChanges(
+    DateTime start,
+    DateTime end, {
+    required bool cancelledKot,
+  }) =>
+      (enableLiveSync
+          ? _report(
+              cancelledKot ? 'cancelled-kots' : 'modified-orders',
+              start,
+              end,
+              (from, to) => _api.fetchReportChanges(
+                outletId: selectedOutletId,
+                startDate: from,
+                endDate: to,
+                cancelledKot: cancelledKot,
+              ),
+            )
+          : null) ??
+      (cancelledKot ? cancelledKotSummary : modifiedOrdersSummary)
+          .events
+          .where((e) => _isInDays(e.createdAt, start, end))
+          .toList();
+
+  /// Rows of {name, orders_created, total_revenue}.
+  List<Map<String, dynamic>> reportStaff(DateTime start, DateTime end) =>
+      (enableLiveSync
+          ? _report(
+              'staff',
+              start,
+              end,
+              (from, to) => _api.fetchStaffPerformance(
+                outletId: selectedOutletId,
+                startDate: from,
+                endDate: to,
+              ),
+            )
+          : null) ??
+      const [];
+
   AuditSummary get modifiedOrdersSummary {
     if (_liveDashboard != null) return _liveDashboard!.modifiedOrders;
     final matching = _localAuditEvents
@@ -1593,16 +1590,30 @@ class AppState extends ChangeNotifier {
   }
 
   DateTime? _lastCatalogSync;
+  DateTime? _lastDashboardSync;
+  bool _queuedPoll = true;
+  bool _queuedCatalog = false;
 
+  /// Loads what the screens show. [poll] is the timer: it leaves the slower lists (reports, paid bills) for once a
+  /// minute, as all devices of a restaurant share 500 requests a minute.
   Future<void> syncFromApi({
     bool silent = false,
     bool forceFullCatalog = false,
+    bool poll = false,
   }) async {
+    // Nothing to load before the login
+    if (enableLiveSync && !_hasCustomApi && authToken.isEmpty) return;
     if (isSyncing) {
       _resyncQueued = true;
+      _queuedPoll = _queuedPoll && poll;
+      _queuedCatalog = _queuedCatalog || forceFullCatalog;
       return;
     }
     isSyncing = true;
+    if (!poll) {
+      // Something changed, or the user asked: an open report loads again
+      _reports.updateAll((_, r) => (data: r.data, at: DateTime(2000)));
+    }
     final startEpoch = _stateEpoch;
     if (!silent) notifyListeners();
 
@@ -1620,6 +1631,11 @@ class AppState extends ChangeNotifier {
           _lastCatalogSync == null ||
           nowSync.difference(_lastCatalogSync!).inSeconds >= 60;
 
+      final needDashboard = !poll ||
+          _liveDashboard == null ||
+          _lastDashboardSync == null ||
+          nowSync.difference(_lastDashboardSync!).inSeconds >= 60;
+
       final (rangeFrom, rangeTo) = effectiveDashboardRange;
       String fmtIsoDate(DateTime d) =>
           '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -1632,7 +1648,10 @@ class AppState extends ChangeNotifier {
       }
 
       final results = await Future.wait([
-        _api
+        if (!needDashboard)
+          Future<DashboardSnapshot?>.value(_liveDashboard)
+        else
+          _api
             .fetchDashboard(
               outletId: selectedOutletId,
               filter: selectedDateFilter,
@@ -1656,7 +1675,12 @@ class AppState extends ChangeNotifier {
               return _liveDashboard;
             }),
         _api
-            .fetchOrders(outletId: selectedOutletId)
+            .fetchOrders(
+              outletId: selectedOutletId,
+              startDate: fmtIsoDate(rangeFrom),
+              endDate: fmtIsoDate(rangeTo),
+              refreshClosed: !poll,
+            )
             .then<List<OrderRecord>>((l) {
               okCount++;
               return l;
@@ -1717,13 +1741,15 @@ class AppState extends ChangeNotifier {
                 .fetchBogoOffers(outletId: selectedOutletId)
                 .catchError((_) => _bogoOffers)
             : Future<List<BogoOfferRule>>.value(_bogoOffers),
-        _api
-            .fetchKitchenKotIds(outletId: selectedOutletId)
-            .catchError((_) => _liveKotIdByOrderId),
+        if (needFullCatalog && !_hasCustomApi)
+          _api.fetchQrOrdersOnline().catchError((_) => isOnline)
+        else
+          Future<bool>.value(isOnline),
       ]);
       if (needFullCatalog && okCount > 0) {
         _lastCatalogSync = nowSync;
       }
+      if (needDashboard && okCount > 0) _lastDashboardSync = nowSync;
       if (_disposed) return;
       if (_stateEpoch != startEpoch) {
         // Local mutations happened while sync was in-flight; discard stale snapshot & resync.
@@ -1738,7 +1764,7 @@ class AppState extends ChangeNotifier {
       final dash = results[0] as DashboardSnapshot?;
       if (dash != null) {
         _liveDashboard = dash;
-        isOnline = dash.isOnline;
+        if (_hasCustomApi) isOnline = dash.isOnline;
         if (dash.openingTime.trim().isNotEmpty) {
           openingTime = dash.openingTime.trim();
           unawaited(PrefsStorage.setString('opening_time', openingTime));
@@ -1748,7 +1774,22 @@ class AppState extends ChangeNotifier {
           unawaited(PrefsStorage.setString('closing_time', closingTime));
         }
       }
-      final fetchedOrders = results[1] as List<OrderRecord>;
+      if (!_hasCustomApi) isOnline = results[8] as bool;
+      final before = {for (final o in _orders) o.id: o};
+      final waiting = {
+        for (final m in _pendingMutations)
+          if (m.type == _MutationType.createOrder) m.localId,
+      };
+      final fetchedOrders = [
+        // Orders that are still only on this device
+        ..._orders.where((o) => waiting.contains(o.id)),
+        for (final o in results[1] as List<OrderRecord>)
+          _withKnownItems(o, before[o.id]),
+      ];
+      final newTickets = {
+        for (final k in _api.kitchenKots)
+          if (k.status == KitchenStatus.newOrder) 'KOT-${k.kotId}': k.orderId,
+      };
       if (!_seededKnownOrders) {
         for (final o in _orders) {
           _knownOrderIds.add(o.id);
@@ -1756,7 +1797,15 @@ class AppState extends ChangeNotifier {
         for (final o in fetchedOrders) {
           _knownOrderIds.add(o.id);
         }
+        _knownOrderIds.addAll(newTickets.keys);
         _seededKnownOrders = true;
+      } else if (newTickets.isNotEmpty) {
+        newTickets.forEach((ticket, orderId) {
+          if (!_knownOrderIds.add(ticket)) return;
+          final order = fetchedOrders.where((o) => o.orderId == orderId);
+          _enqueueOrSpeakKitchenAlert('New KOT'
+              '${order.isEmpty ? '' : ' for ${order.first.tableName}'}');
+        });
       } else {
         for (final o in fetchedOrders) {
           if (_knownOrderIds.add(o.id) &&
@@ -1789,10 +1838,6 @@ class AppState extends ChangeNotifier {
       _menuItems = enableLiveSync
           ? fetchedMenu
           : (fetchedMenu.isNotEmpty ? fetchedMenu : _fallbackMenu);
-      // Update KOT lookup BEFORE overlaying tables so hasKot never lags a poll cycle.
-      if (results.length > 8 && results[8] is Map<int, int>) {
-        _liveKotIdByOrderId = results[8] as Map<int, int>;
-      }
       // When tables come from GET /api/v1/orders/staff/tables (the authoritative
       // pos.liverestro.com/tables-select endpoint), trust the server's exact status,
       // order_total, elapsedMinutes, zoneActive, and mergedIntoTable directly.
@@ -1848,9 +1893,7 @@ class AppState extends ChangeNotifier {
               nowDt.difference(match.createdAt).inMinutes.clamp(0, 1440);
           final hasKot = match.isKotSent ||
               match.kotBatches.isNotEmpty ||
-              match.kotNumber.isNotEmpty ||
-              (match.orderId != null &&
-                  _liveKotIdByOrderId.containsKey(match.orderId));
+              match.kotNumber.isNotEmpty;
           final resolvedStatus = match.bucket == BillBucket.hold
               ? 'bill_requested'
               : (hasKot ? 'running_kot' : 'unsent_kot');
@@ -1878,13 +1921,16 @@ class AppState extends ChangeNotifier {
       }
       if (_api.baseUrl.toLowerCase().contains('liverestro.com')) {
         // Per API guide: poll floor plan every 5-10s to stay safely under 500 req/min shared limit.
-        _resetPollTimer(seconds: 6);
+        _resetPollTimer(seconds: 10);
       }
       _pendingQrOrders = results[4] as List<QrOrder>;
       _outlets = results[5] as List<OutletOption>;
-      _heldCartOrders = results[6] as List<HeldCartOrder>;
+      _heldCartOrders = [
+        ..._heldCartOrders.where((h) => h.id.startsWith('HELD-')),
+        ...results[6] as List<HeldCartOrder>,
+      ];
       final fetchedBogo = results[7] as List<BogoOfferRule>;
-      if (fetchedBogo.isNotEmpty || _bogoOffers.isEmpty) {
+      if (!_hasCustomApi || fetchedBogo.isNotEmpty || _bogoOffers.isEmpty) {
         _bogoOffers = fetchedBogo;
         unawaited(_saveBogoOffers());
       }
@@ -1900,121 +1946,177 @@ class AppState extends ChangeNotifier {
       if (!_disposed) {
         notifyListeners();
         if (_resyncQueued && enableLiveSync) {
+          final poll = _queuedPoll, catalog = _queuedCatalog;
           _resyncQueued = false;
-          unawaited(syncFromApi(silent: true));
+          _queuedPoll = true;
+          _queuedCatalog = false;
+          unawaited(
+              syncFromApi(silent: true, poll: poll, forceFullCatalog: catalog));
         }
       }
     }
   }
 
-  bool _isPermanentSyncError(Object e) {
-    final msg = e.toString().toLowerCase();
-    return msg.contains('400') ||
-        msg.contains('403') ||
-        msg.contains('404') ||
-        msg.contains('405') ||
-        msg.contains('422') ||
-        msg.contains('not found') ||
-        msg.contains('invalid') ||
-        msg.contains('bad request') ||
-        msg.contains('unknown column');
+  /// The lists come without items: those that were loaded before stay as long as the total did not change.
+  OrderRecord _withKnownItems(OrderRecord next, OrderRecord? prev) {
+    if (prev == null ||
+        next.items.isNotEmpty ||
+        prev.items.isEmpty ||
+        (prev.total - next.total).abs() > 1) {
+      return next;
+    }
+    return next.copyWith(items: prev.items, kotBatches: prev.kotBatches);
   }
 
+  bool _flushing = false;
+
+  /// Sends what was done without internet, in the order it was done.
   Future<void> _flushPendingMutations() async {
-    while (_pendingMutations.isNotEmpty) {
-      final m = _pendingMutations.first;
-      try {
-        switch (m.type) {
-          case _MutationType.createOrder:
-            final created = await _api.createOrder(
-              outletId: m.outletId!,
-              tableName: m.tableName!,
-              tableId: m.tableId,
-              customerName: m.customerName!,
-              customerPhone: m.customerPhone,
-              orderType: m.orderType!,
-              items: m.items!,
-              discountAmount: m.discountAmount ?? 0,
-              isComplimentary: m.isComplimentary ?? false,
-              isLoyalty: m.isLoyalty ?? false,
-              taxRate: m.taxRate ?? taxRate,
-              guestCount: m.guestCount ?? 1,
-              action: m.action ?? 'kot',
-              auditEvents: m.auditEvents ?? const [],
-            );
-            if (m.localId != null && created.id.isNotEmpty) {
-              _localToServerId[m.localId!] = created.id;
-            }
-          case _MutationType.settleBill:
-            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-            await _api.settleBill(
-              id: resolvedId,
-              paymentMethod: m.paymentMethod ?? PaymentMethodType.cash,
-            );
-          case _MutationType.holdBill:
-            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-            await _api.holdBill(id: resolvedId);
-          case _MutationType.acceptQr:
-            await _api.acceptQrOrder(m.targetId!);
-          case _MutationType.declineQr:
-            await _api.declineQrOrder(m.targetId!);
-          case _MutationType.storeStatus:
-            await _api.setStoreOnline(
-              outletId: m.outletId!,
-              isOnline: m.isOnline!,
-            );
-          case _MutationType.updateBillItems:
-            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-            await _api.updateBillItems(
-              id: resolvedId,
-              items: m.items ?? const [],
-              kotItems: m.kotItems ?? const [],
-              discountAmount: m.discountAmount,
-              isComplimentary: m.isComplimentary,
-              isLoyalty: m.isLoyalty,
-              taxRate: m.taxRate ?? taxRate,
-              action: m.action,
-              auditEvents: m.auditEvents ?? const [],
-            );
-          case _MutationType.kitchenStatus:
-            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-            await _api.updateKitchenStatus(
-              id: resolvedId,
-              status: m.kitchenStatus ?? KitchenStatus.cooking,
-            );
-          case _MutationType.addTable:
-            await _api.createTable(
-              outletId: m.outletId ?? selectedOutletId,
-              zone: m.tableZone ?? 'DINING HALL',
-              tableName: m.tableName ?? 'Table',
-              capacity: m.guestCount ?? 4,
-            );
-          case _MutationType.auditEvents:
-            final resolvedId =
-                _localToServerId[m.targetId ?? ''] ?? (m.targetId ?? '');
-            await _api.postAuditEvents(
-              outletId: m.outletId ?? selectedOutletId,
-              orderRef: resolvedId,
-              billNumber: m.customerName ?? resolvedId,
-              tableName: m.tableName ?? '',
-              events: m.auditEvents ?? const [],
-            );
+    if (_flushing) return;
+    _flushing = true;
+    try {
+      while (_pendingMutations.isNotEmpty) {
+        final m = _pendingMutations.first;
+        try {
+          await _sendQueued(m);
+        } catch (e) {
+          lastApiError = _reasonOf(e);
+          // No connection yet: the rest waits, but reading goes on
+          if (_mayRetry(e)) return;
+          _reportRefused(m, _reasonOf(e));
         }
-        _pendingMutations.removeAt(0);
+        _pendingMutations.remove(m);
         _persistOfflineQueue();
-      } catch (e) {
-        lastApiError = e.toString().replaceFirst('Exception: ', '');
-        if (_isPermanentSyncError(e)) {
-          // Drop permanently rejected/stale mutations so they never jam the queue.
-          _pendingMutations.removeAt(0);
-          _persistOfflineQueue();
-          continue;
-        }
-        // Transient network/server error: stop flushing for now, but do not block reads.
-        return;
       }
+    } finally {
+      _flushing = false;
     }
   }
+
+  Future<void> _sendQueued(_PendingMutation m) async {
+    final id = serverIdOf(m.targetId ?? '');
+    switch (m.type) {
+      case _MutationType.createOrder:
+        final created = await _api.createOrder(
+          outletId: m.outletId!,
+          tableName: m.tableName!,
+          tableId: m.tableId,
+          customerName: m.customerName!,
+          customerPhone: m.customerPhone,
+          customerAddress: m.customerAddress,
+          orderType: m.orderType!,
+          items: m.items!,
+          discountAmount: m.discountAmount ?? 0,
+          isComplimentary: m.isComplimentary ?? false,
+          guestCount: m.guestCount ?? 1,
+          action: m.action ?? 'kot',
+          paymentMethod: m.paymentMethod,
+          splitPayments: m.splitPayments ?? const [],
+          key: m.clientKey,
+        );
+        if (m.localId != null && created.id.isNotEmpty) {
+          _localToServerId[m.localId!] = created.id;
+        }
+      case _MutationType.settleBill:
+      case _MutationType.holdBill:
+        await _api.settleBill(
+          id: id,
+          paymentMethod: m.type == _MutationType.holdBill
+              ? PaymentMethodType.due
+              : m.paymentMethod ?? PaymentMethodType.cash,
+          discountAmount: m.discountAmount,
+          isComplimentary: m.isComplimentary ?? false,
+          customerName: m.customerName,
+          customerPhone: m.customerPhone,
+          splitPayments: m.splitPayments ?? const [],
+          key: m.clientKey,
+        );
+      case _MutationType.acceptQr:
+        await _api.acceptQrOrder(m.targetId!);
+      case _MutationType.declineQr:
+        await _api.declineQrOrder(m.targetId!);
+      case _MutationType.storeStatus:
+        await _api.setStoreOnline(
+          outletId: m.outletId!,
+          isOnline: m.isOnline!,
+        );
+      case _MutationType.updateBillItems:
+        await _api.updateBillItems(
+          id: id,
+          items: m.items ?? const [],
+          previousItems: m.previousItems ?? const [],
+          kotItems: m.kotItems ?? const [],
+          discountAmount: m.discountAmount,
+          previousDiscount: m.previousDiscount ?? 0,
+          isComplimentary: m.isComplimentary,
+          action: m.action,
+          tableId: m.tableId,
+          customerName: m.customerName,
+          customerPhone: m.customerPhone,
+          auditEvents: m.auditEvents ?? const [],
+          splitPayments: m.splitPayments,
+          key: m.clientKey,
+        );
+      case _MutationType.kitchenStatus:
+        await _sendKitchenStatus(
+            m.kotIds ?? const [], m.kitchenStatus ?? KitchenStatus.cooking);
+      case _MutationType.addTable:
+        await _createTable(m.tableZone ?? 'DINING HALL', m.tableName ?? 'Table',
+            m.guestCount ?? 4);
+      case _MutationType.auditEvents:
+        await _logEvents(id, m.auditEvents ?? const []);
+    }
+    final warning = _api.lastWarning;
+    _api.lastWarning = null;
+    if (warning != null) _keepError('${m.tableName ?? id}: $warning');
+  }
+
+  /// The server refused something that was done without internet. It is not sent again, so staff must read what is
+  /// missing there; it also stays under Logs & Audits > Error Logs.
+  void _reportRefused(_PendingMutation m, String reason) {
+    var what = switch (m.type) {
+      _MutationType.createOrder => 'Order',
+      _MutationType.settleBill =>
+        '${(m.paymentMethod ?? PaymentMethodType.cash).label} payment',
+      _MutationType.holdBill => 'Due bill',
+      _MutationType.acceptQr || _MutationType.declineQr => 'QR order',
+      _MutationType.storeStatus => 'Store status',
+      _MutationType.updateBillItems => 'Change of the order',
+      _MutationType.kitchenStatus => 'Kitchen status',
+      _MutationType.addTable => 'New table',
+      _MutationType.auditEvents => 'Reason of a removed item',
+    };
+    what = '$what ${m.tableName ?? serverIdOf(m.targetId ?? '')}'.trim();
+    final items = m.type == _MutationType.createOrder ? m.items : m.kotItems;
+    if (items != null && items.isNotEmpty) {
+      final sum = items.fold<double>(0, (s, i) => s + i.lineTotal);
+      what += ' (${items.map((i) => '${i.quantity}x ${i.name}').join(', ')}, '
+          'Rs ${sum.toStringAsFixed(2)})';
+    }
+    if (m.type == _MutationType.createOrder) {
+      // Nothing can follow an order that does not exist
+      for (final next in _pendingMutations.where((n) => n.targetId == m.localId)) {
+        if (next.type == _MutationType.settleBill) {
+          what += ', paid by ${next.paymentMethod?.label ?? 'Cash'}';
+        }
+      }
+      _pendingMutations.removeWhere((n) => n.targetId == m.localId);
+    }
+    _keepError('Not saved on the server: $what. $reason');
+  }
+
+  void _keepError(String message) {
+    systemErrorLogs.insert(0, '${_nowLabel()}  $message');
+    if (systemErrorLogs.length > 100) systemErrorLogs.removeLast();
+    if (!_hasCustomApi) {
+      unawaited(
+          PrefsStorage.setString('error_logs', jsonEncode(systemErrorLogs)));
+    }
+    _tell(message, isError: true);
+  }
+
+  static String _nowLabel() =>
+      DateTime.now().toString().substring(0, 16); // 2026-12-31 18:05
 
   void clearPendingSyncQueue() {
     _pendingMutations.clear();
@@ -2060,7 +2162,7 @@ class AppState extends ChangeNotifier {
           (event) {
             if (_disposed) return;
             isLiveStreamConnected = true;
-            final rev = (event['revision'] as num?)?.toInt() ?? 0;
+            final rev = intOrNull(event['revision']) ?? 0;
             final reason = (event['reason'] ?? '').toString();
             final message = (event['message'] ?? '').toString();
 
@@ -2090,7 +2192,7 @@ class AppState extends ChangeNotifier {
               _resetPollTimer(
                 seconds: _api.serverPollIntervalSeconds < 15
                     ? _api.serverPollIntervalSeconds
-                    : 5,
+                    : 10,
               );
               return;
             }
@@ -2172,6 +2274,9 @@ class AppState extends ChangeNotifier {
         PrefsStorage.getString('outlet_profiles_json'),
         PrefsStorage.getString('user_photos_json'),
         PrefsStorage.getString('table_qr_tokens_json'),
+        PrefsStorage.getString('device_id'),
+        PrefsStorage.getString('google_review_url'),
+        PrefsStorage.getString('error_logs'),
       ]);
       if (_disposed) return;
 
@@ -2202,6 +2307,17 @@ class AppState extends ChangeNotifier {
         unawaited(PrefsStorage.setString('local_server_ids', '{}'));
         unawaited(PrefsStorage.setString('live_queue_reset_v3', 'true'));
       }
+      // The server remembers a device by this name after its first login
+      _api.deviceId = prefs[42] ?? '';
+      if (_api.deviceId.isEmpty) {
+        final rnd = Random.secure();
+        _api.deviceId = 'pos-app-${[
+          for (var i = 0; i < 16; i++)
+            rnd.nextInt(256).toRadixString(16).padLeft(2, '0'),
+        ].join()}';
+        unawaited(PrefsStorage.setString('device_id', _api.deviceId));
+      }
+      if ((prefs[43] ?? '').isNotEmpty) googleReviewUrl = prefs[43]!;
       final savedToken = prefs[1];
       final savedRefresh = prefs[2];
       if (savedToken != null && savedToken.isNotEmpty) {
@@ -2290,12 +2406,7 @@ class AppState extends ChangeNotifier {
           if (parsed.isNotEmpty) {
             _staffUsers
               ..clear()
-              ..addAll(parsed);
-            for (final def in PosStaffUser.defaultUsers()) {
-              if (!_staffUsers.any((u) => u.id == def.id)) {
-                _staffUsers.add(def);
-              }
-            }
+              ..addAll(parsed.where((u) => u.id.startsWith('srv_')));
           }
         } catch (_) {}
       }
@@ -2342,86 +2453,13 @@ class AppState extends ChangeNotifier {
           });
         } catch (_) {}
       }
-      // Untangle legacy multi-outlet users that were all saved under outletId 79.
-      var nextAutoOutlet = _staffUsers.fold<int>(
-        79,
-        (mx, u) => u.outletId > mx ? u.outletId : mx,
+      final remembered =
+          rememberedPhone.isEmpty ? null : findUserByPhone(rememberedPhone);
+      _applyOutletProfile(
+        selectedOutletId,
+        fallbackName: remembered?.businessName,
       );
-      _outletProfiles.keys.forEach((oid) {
-        if (oid > nextAutoOutlet) nextAutoOutlet = oid;
-      });
-      var fixedUsers = false;
-      for (var i = 0; i < _staffUsers.length; i++) {
-        final u = _staffUsers[i];
-        if (u.id != 'user_admin' &&
-            u.id != 'user_staff' &&
-            u.roleId == 'role_admin' &&
-            u.outletId == 79 &&
-            u.businessName.trim().isNotEmpty &&
-            u.businessName.trim().toLowerCase() != 'liverestro' &&
-            u.businessName.trim().toLowerCase() != 'meet ki coffee') {
-          nextAutoOutlet += 1;
-          _staffUsers[i] = u.copyWith(outletId: nextAutoOutlet);
-          _outletProfiles.putIfAbsent(
-            nextAutoOutlet,
-            () => {
-              'name': u.businessName.trim(),
-              'phone': u.phone,
-            },
-          );
-          fixedUsers = true;
-        }
-      }
-      if (fixedUsers) {
-        unawaited(PrefsStorage.setString(
-            'rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
-        _saveOutletProfiles();
-      }
-      // Seed outlet 79 profile from legacy keys only if not already stored.
-      if (!_outletProfiles.containsKey(79) &&
-          (customRestaurantName.isNotEmpty ||
-              restaurantAddress.isNotEmpty ||
-              restaurantPhone.isNotEmpty ||
-              paymentQrBase64.isNotEmpty)) {
-        final adminMatchesLegacy =
-            _staffUsers.any((u) => u.id == 'user_admin');
-        if (adminMatchesLegacy) {
-          final othersWithSameName = _staffUsers.any(
-            (u) =>
-                u.id != 'user_admin' &&
-                u.outletId != 79 &&
-                u.businessName.trim().toLowerCase() ==
-                    customRestaurantName.trim().toLowerCase(),
-          );
-          _outletProfiles[79] = {
-            'name': othersWithSameName ? 'Meet Ki Coffee' : customRestaurantName,
-            'address': restaurantAddress,
-            'phone': restaurantPhone,
-            'gstin': restaurantGstin,
-            'fssai': restaurantFssai,
-            'tagline': restaurantTagline,
-            'footer': restaurantFooter,
-            'qrBase64': paymentQrBase64,
-            'qrEscPosBase64': paymentQrEscPosBase64,
-            'upiId': merchantUpiId,
-          };
-          _saveOutletProfiles();
-        }
-      }
-      if (rememberedPhone.isNotEmpty) {
-        final remUser = findUserByPhone(rememberedPhone);
-        if (remUser != null) {
-          selectedOutletId = remUser.outletId;
-          _applyOutletProfile(
-            remUser.outletId,
-            fallbackName: remUser.businessName,
-            fallbackPhone: remUser.phone,
-          );
-          currentUserPhotoBase64 = userPhotoForPhone(rememberedPhone);
-        }
-      } else {
-        _applyOutletProfile(selectedOutletId);
-      }
+      currentUserPhotoBase64 = userPhotoForPhone(rememberedPhone);
       _syncActiveOutletQrMap();
       if (prefs[8] != null) {
         printerDriverMode = PrinterDriverMode.values.firstWhere(
@@ -2464,6 +2502,12 @@ class AppState extends ChangeNotifier {
           decoded.forEach((k, v) {
             if (v != null) _localToServerId[k] = v.toString();
           });
+        } catch (_) {}
+      }
+      if ((prefs[44] ?? '').isNotEmpty) {
+        try {
+          systemErrorLogs.addAll(
+              (jsonDecode(prefs[44]!) as List<dynamic>).map((e) => '$e'));
         } catch (_) {}
       }
       final savedBogo = prefs[21];
@@ -2563,15 +2607,21 @@ class AppState extends ChangeNotifier {
     isOnline = value ?? !isOnline;
     notifyListeners();
     if (enableLiveSync) {
+      final wanted = isOnline;
       _api
-          .setStoreOnline(outletId: selectedOutletId, isOnline: isOnline)
+          .setStoreOnline(outletId: selectedOutletId, isOnline: wanted)
           .then((_) => syncFromApi(silent: true))
-          .catchError((_) {
+          .catchError((Object e) {
+        if (!_mayRetry(e)) {
+          isOnline = !wanted;
+          _tell(_reasonOf(e), isError: true);
+          return;
+        }
         _enqueueMutation(
           _PendingMutation(
             type: _MutationType.storeStatus,
             outletId: selectedOutletId,
-            isOnline: isOnline,
+            isOnline: wanted,
           ),
         );
       });
@@ -2657,6 +2707,20 @@ class AppState extends ChangeNotifier {
     String? qrEscPosBase64,
     String? upiId,
   }) {
+    void changed(String key, String? next, String now) {
+      if (next != null && next.trim() != now) {
+        _changeRestaurant({key: next.trim()});
+      }
+    }
+
+    if ((name ?? '').trim().isNotEmpty) {
+      changed('RestroName', name, activeRestaurantName);
+    }
+    changed('RestroAddress', address, restaurantAddress);
+    changed('RestroPhone', phone, restaurantPhone);
+    changed('gstin_number', gstin, restaurantGstin);
+    changed('license_number', fssai, restaurantFssai);
+    changed('upi_id', upiId, merchantUpiId);
     if (name != null) {
       customRestaurantName = name.trim();
       unawaited(PrefsStorage.setString('restaurant_name', customRestaurantName));
@@ -2703,18 +2767,31 @@ class AppState extends ChangeNotifier {
       unawaited(PrefsStorage.setString('merchant_upi_id', merchantUpiId));
     }
     _saveCurrentOutletProfileToMap();
-    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
-      unawaited(_api
-          .updateCompanyDetails(selectedOutletId, {
-            if (name != null) 'RestroName': customRestaurantName,
-            if (address != null) 'RestroAddress': restaurantAddress,
-            if (phone != null) 'RestroPhone': restaurantPhone,
-            if (gstin != null) 'gstin': restaurantGstin,
-            if (fssai != null) 'fssai_number': restaurantFssai,
-          })
-          .catchError((_) => <String, dynamic>{}));
-    }
     notifyListeners();
+  }
+
+  void setRestaurantEmail(String email) {
+    final clean = email.trim();
+    if (clean == restaurantEmail) return;
+    restaurantEmail = clean;
+    _changeRestaurant({'RestroEmail': clean});
+  }
+
+  final Map<String, dynamic> _restaurantChanges = {};
+  Timer? _restaurantTimer;
+
+  /// Restaurant details go to the server together, a moment after the last change: some fields call this on every key.
+  void _changeRestaurant(Map<String, dynamic> changes) {
+    if (!enableLiveSync) return;
+    _restaurantChanges.addAll(changes);
+    _restaurantTimer?.cancel();
+    _restaurantTimer = Timer(const Duration(seconds: 2), () {
+      final all = Map<String, dynamic>.from(_restaurantChanges);
+      final outletId = selectedOutletId;
+      _restaurantChanges.clear();
+      if (_disposed || outletId <= 0) return;
+      _push(() => _api.updateCompanyDetails(outletId, all));
+    });
   }
 
   void setTaxRate(double rate) {
@@ -2730,16 +2807,20 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('cgst_rate', cgstRate.toString()));
     unawaited(PrefsStorage.setString('sgst_rate', sgstRate.toString()));
     unawaited(PrefsStorage.setString('tax_rate', clamped.toString()));
-    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
-      unawaited(_api
-          .updateTaxSettings(
-            restaurantId: selectedOutletId,
-            cgstPercent: cgstRate * 100.0,
-            sgstPercent: sgstRate * 100.0,
-          )
-          .catchError((_) {}));
-    }
+    _pushTaxRates();
     notifyListeners();
+  }
+
+  void _pushTaxRates() {
+    final cgst = cgstRate * 100.0, sgst = sgstRate * 100.0;
+    final outletId = selectedOutletId;
+    if (outletId <= 0) return;
+    _push(() => _api.updateTaxSettings(outletId, {
+          'tax_type': 'split',
+          'cgst_percentage': cgst,
+          'sgst_percentage': sgst,
+          'tax_percentage': cgst + sgst,
+        }));
   }
 
   void setCgstSgst({double? cgst, double? sgst}) {
@@ -2755,15 +2836,7 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('cgst_rate', cgstRate.toString()));
     unawaited(PrefsStorage.setString('sgst_rate', sgstRate.toString()));
     unawaited(PrefsStorage.setString('tax_rate', taxRate.toString()));
-    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
-      unawaited(_api
-          .updateTaxSettings(
-            restaurantId: selectedOutletId,
-            cgstPercent: cgstRate * 100.0,
-            sgstPercent: sgstRate * 100.0,
-          )
-          .catchError((_) {}));
-    }
+    _pushTaxRates();
     notifyListeners();
   }
 
@@ -2831,48 +2904,26 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Prints on the restaurant's own printer through the server; returns null, or why it did not work.
   Future<String?> dispatchBackendPrint({
     required String jobType,
     required OrderRecord order,
-    required List<OrderLineItem> items,
-    String? kotNumberOverride,
-    String? modeOverride,
   }) async {
-    final backendMode = modeOverride ??
-        (printerDriverMode == PrinterDriverMode.escposTcp
-            ? 'escpos_tcp'
-            : printerDriverMode == PrinterDriverMode.windowsSpooler
-                ? 'windows_spooler'
-                : 'silent_archive');
+    final orderId = order.orderId ?? 0;
+    if (orderId <= 0) return 'This order is not on the server yet';
     try {
-      final resp = await _api.printReceipt(
-        mode: backendMode,
-        jobType: jobType,
-        restaurantName: activeRestaurantName,
-        paperWidth: printerPaperWidthMm,
-        host: printerHost,
-        port: printerPort,
-        printerName: printerWindowsName,
-        order: {
-          'bill_number': order.billNumber,
-          'kot_number': kotNumberOverride ?? order.displayKot,
-          'table_name': order.tableName,
-          'customer_name': order.customerName,
-          'created_at': order.createdAt.toString().substring(0, 19),
-          'subtotal': order.subtotal,
-          'discount': order.discount,
-          'tax': order.tax,
-          'total': order.total,
-          'payment_method': order.paymentMethod.label,
-          'merchant_upi_id': merchantUpiId,
-          'auto_cut': printerAutoCut,
-        },
-        items: items,
-      );
-      if (resp['ok'] == true) return null;
-      return (resp['error'] ?? 'Print failed').toString();
-    } catch (e) {
-      return 'Printer unreachable: $e';
+      if (jobType == 'kot') {
+        await _api.printKot(orderId);
+      } else {
+        await _api.printBill(
+          orderId: orderId,
+          billId: order.billId,
+          isSettled: order.bucket == BillBucket.settled,
+        );
+      }
+      return null;
+    } on Exception catch (e) {
+      return _reasonOf(e);
     }
   }
 
@@ -2963,8 +3014,25 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// The server ended the login: back to the PIN screen. Orders waiting for the internet stay on this device.
+  /// Shown on the login screen when the server ended the session.
+  String? sessionEndedMessage;
+
+  void _endSession(String message) {
+    _api.authToken = '';
+    _api.refreshToken = '';
+    _api.onTokensUpdated?.call('', '');
+    if (!isAuthenticated) return;
+    isAuthenticated = false;
+    lastApiError = message;
+    sessionEndedMessage = message;
+    _stopLiveStream();
+    notifyListeners();
+  }
+
   void logout() {
     isAuthenticated = false;
+    _sessionRole = null;
     initialAdminDashboard = false;
     rememberedPhone = '';
     unawaited(PrefsStorage.setString('remembered_phone', ''));
@@ -2991,19 +3059,7 @@ class AppState extends ChangeNotifier {
     if (enableLiveSync) {
       try {
         final res = await _api.login(identifier: cleanId, pin: cleanPin);
-        final user = (res['user'] as Map<String, dynamic>?) ?? const {};
-        currentUserName = (user['name'] ?? cleanId).toString();
-        currentUserRole = (user['role'] ?? 'User').toString();
-        currentUserRoleId =
-            (currentUserRole.toLowerCase().contains('admin') ||
-                    currentUserRole.toLowerCase() == 'owner')
-                ? 'role_admin'
-                : 'role_user';
-        final outletId = (user['outlet_id'] as num?)?.toInt();
-        if (outletId != null && outletId > 0) {
-          selectedOutletId = outletId;
-        }
-        initialAdminDashboard = isAdminUser;
+        _useLogin(res['user'] as Map<String, dynamic>, cleanId);
         isAuthenticated = true;
         _lastSeenRevision = 0;
         _seededKnownOrders = false;
@@ -3016,8 +3072,7 @@ class AppState extends ChangeNotifier {
         startLiveStream();
         return null;
       } catch (e) {
-        final msg = e.toString().replaceFirst('Exception: ', '');
-        return msg;
+        return _reasonOf(e);
       }
     }
 
@@ -3040,6 +3095,31 @@ class AppState extends ChangeNotifier {
     return 'Incorrect phone number or PIN';
   }
 
+  /// Name, role, permissions and outlet of a login answer.
+  void _useLogin(Map<String, dynamic> user, String fallbackName) {
+    final name = (user['name'] ?? '').toString();
+    final isOwner = user['is_owner'] == true;
+    currentUserId = '${user['id'] ?? ''}';
+    currentUserName = name.isEmpty ? fallbackName : name;
+    currentUserRole = isOwner ? 'Owner' : (user['role'] ?? 'Staff').toString();
+    currentUserRoleId = isOwner ? 'role_admin' : 'session';
+    _sessionRole = PosRole(
+      id: currentUserRoleId,
+      name: currentUserRole,
+      description: '',
+      permissions: isOwner
+          ? AppPermission.values.toSet()
+          : AppPermission.fromServerCodes([
+              for (final p in user['permissions'] as List? ?? const []) '$p',
+            ]),
+    );
+    final outletId = intOrNull(user['outlet_id']) ?? 0;
+    if (outletId > 0) selectedOutletId = outletId;
+    unawaited(
+        PrefsStorage.setString('selected_outlet_id', '$selectedOutletId'));
+    initialAdminDashboard = isAdminUser;
+  }
+
   PosStaffUser? findUserByPhone(String phone) {
     final digits = phone.replaceAll(RegExp(r'\D'), '');
     if (digits.length != 10) return null;
@@ -3049,86 +3129,110 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  // What the server said about the phone number of the login
+  String _identifiedPhone = '';
+  String _identifyToken = '';
+  bool _deviceTrusted = false;
+  bool _needsNewPin = false;
+
+  /// Looks up who logs in; null when there is no account. Throws when the server cannot be asked.
   Future<PosStaffUser?> identifyUserRemoteOrLocal(String phone) async {
-    final local = findUserByPhone(phone);
-    if (local != null) return local;
+    if (!enableLiveSync) return findUserByPhone(phone);
     final digits = phone.replaceAll(RegExp(r'\D'), '');
-    if (digits.length != 10 || !enableLiveSync) return null;
-    try {
-      final res = await _api.identifyPhone(digits);
-      if (res['ok'] == true && res['user'] is Map) {
-        final u = Map<String, dynamic>.from(res['user'] as Map);
-        final roleName = (u['role'] ?? 'User').toString().toLowerCase();
-        final isAdmin = roleName.contains('admin') || roleName == 'owner';
-        final role = _roles.firstWhere(
-          (r) =>
-              r.name.toLowerCase() == roleName ||
-              r.id == (isAdmin ? 'role_admin' : 'role_user'),
-          orElse: () => _roles.last,
-        );
-        return PosStaffUser(
-          id: 'srv_${u['id'] ?? digits}',
-          name: (u['name'] ?? digits).toString(),
-          phone: digits,
-          roleId: role.id,
-          pin: '',
-          outletId: (u['outlet_id'] as num?)?.toInt() ?? 79,
-          businessName: (u['business_name'] ?? '').toString(),
-          photoBase64: userPhotoForPhone(digits),
-        );
-      }
-    } catch (_) {}
-    return null;
+    if (digits.length != 10) return null;
+    final res = await _api.identifyPhone(digits);
+    if (res['ok'] != true || res['user'] is! Map) return null;
+    _identifiedPhone = digits;
+    _identifyToken = '${res['identify_token'] ?? ''}';
+    // A test server without these fields takes the PIN at once
+    _deviceTrusted = res['is_trusted_device'] != false;
+    _needsNewPin = res['requires_new_pin'] == true;
+    final u = Map<String, dynamic>.from(res['user'] as Map);
+    final role = (u['role'] ?? '').toString().toLowerCase();
+    return PosStaffUser(
+      id: 'srv_${u['id'] ?? digits}',
+      name: (u['name'] ?? digits).toString(),
+      phone: digits,
+      roleId: role == 'owner' || role == 'admin' ? 'role_admin' : 'role_user',
+      pin: '',
+      outletId: selectedOutletId,
+      businessName: (u['business_name'] ?? '').toString(),
+      photoBase64: userPhotoForPhone(digits),
+    );
   }
 
+  /// [askCode] asks for the 6 digits of the authenticator app, which the server wants once on a new device;
+  /// [confirmNewPin] asks for the PIN again when a manager has reset it and this one becomes the new one.
+  /// Returns null after the login, or what went wrong.
   Future<String?> loginWithPhoneAndPin({
     required String phone,
     required String pin,
+    Future<String?> Function()? askCode,
+    Future<String?> Function()? confirmNewPin,
   }) async {
     final digits = phone.replaceAll(RegExp(r'\D'), '');
     if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
     final cleanPin = pin.trim();
     if (cleanPin.length != 4) return 'Enter your 4-digit security PIN';
-    final user = await identifyUserRemoteOrLocal(digits);
-    if (user == null) return 'No active account found for $digits';
 
-    if (user.id.startsWith('srv_') ||
-        (enableLiveSync &&
-            _api.baseUrl.toLowerCase().contains('liverestro.com'))) {
+    if (enableLiveSync) {
       try {
-        final res = await _api.login(identifier: digits, pin: cleanPin);
-        final uObj = (res['user'] as Map<String, dynamic>?) ?? const {};
-        currentUserName = (uObj['name'] ?? user.name).toString();
+        // Always asked again: the answer is only good for 15 minutes
+        if (await identifyUserRemoteOrLocal(digits) == null) {
+          return 'No active account found for $digits';
+        }
+        if (_needsNewPin) {
+          final again = await confirmNewPin?.call();
+          if (again == null) return 'Your PIN was reset. Choose a new one.';
+          if (again != cleanPin) return 'PINs do not match. Please try again.';
+          await _api.setNewPin(identifyToken: _identifyToken, newPin: cleanPin);
+        }
+        final Map<String, dynamic> res;
+        if (_deviceTrusted) {
+          res = await _api.login(
+            identifier: _identifiedPhone,
+            pin: cleanPin,
+            identifyToken: _identifyToken,
+          );
+        } else {
+          final code = await askCode?.call();
+          if (code == null || code.isEmpty) {
+            return 'This device is new: the code of your authenticator app is needed once.';
+          }
+          final step =
+              await _api.loginWithTotp(identifyToken: _identifyToken, totpCode: code);
+          final data = step['data'] is Map ? step['data'] as Map : step;
+          res = await _api.loginPinNewDevice(
+            totpSessionToken: '${data['totp_session_token'] ?? ''}',
+            pin: cleanPin,
+          );
+        }
+        final user = res['user'] as Map<String, dynamic>;
+        _useLogin(user, digits);
         currentUserPhone = digits;
         currentUserPhotoBase64 = userPhotoForPhone(digits);
-        final roleName = (uObj['role'] ?? 'User').toString().toLowerCase();
-        final isAdmin = roleName.contains('admin') || roleName == 'owner';
-        currentUserRoleId = isAdmin ? 'role_admin' : 'role_user';
-        currentUserRole = isAdmin ? 'Admin' : 'User';
-        final oid = (uObj['outlet_id'] as num?)?.toInt() ?? user.outletId;
-        final bizName = (uObj['business_name'] ?? user.businessName).toString();
-        selectedOutletId = oid > 0 ? oid : 79;
         _resetOutletScopedCache();
         _applyOutletProfile(
           selectedOutletId,
-          fallbackName: bizName,
-          fallbackPhone: digits,
+          fallbackName: (user['business_name'] ?? '').toString(),
         );
         _syncActiveOutletQrMap();
-        initialAdminDashboard = isAdminUser;
         rememberedPhone = digits;
         unawaited(PrefsStorage.setString('remembered_phone', digits));
         isAuthenticated = true;
+        sessionEndedMessage = null;
         notifyListeners();
         await syncFromApi();
         unawaited(syncPriority2LiveModules());
         startLiveStream();
         return null;
       } catch (e) {
-        return e.toString().replaceFirst('Exception: ', '');
+        return _reasonOf(e);
       }
     }
 
+    final user = findUserByPhone(digits);
+    if (user == null) return 'No active account found for $digits';
     if (user.pin.trim().isEmpty || cleanPin != user.pin.trim()) {
       return 'Incorrect PIN';
     }
@@ -3156,10 +3260,6 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('remembered_phone', digits));
     isAuthenticated = true;
     notifyListeners();
-    if (enableLiveSync) {
-      unawaited(syncFromApi());
-      startLiveStream();
-    }
     return null;
   }
 
@@ -3169,6 +3269,10 @@ class AppState extends ChangeNotifier {
     required String phone,
     required String pin,
   }) async {
+    // The server registers a restaurant in four steps (email, SMS code, PIN, authenticator app)
+    if (enableLiveSync) {
+      return 'New restaurants register on $publicQrBaseUrl. Then log in here with your phone number.';
+    }
     final digits = phone.replaceAll(RegExp(r'\D'), '');
     if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
     if (findUserByPhone(digits) != null) {
@@ -3176,68 +3280,31 @@ class AppState extends ChangeNotifier {
     }
     final cleanBiz = businessName.trim();
     final cleanName = name.trim();
-    final cleanPin = pin.trim();
 
-    int newOutletId = _staffUsers.fold<int>(
+    var newOutletId = _staffUsers.fold<int>(
           79,
           (mx, u) => u.outletId > mx ? u.outletId : mx,
         ) +
         1;
-    _outletProfiles.keys.forEach((oid) {
+    for (final oid in _outletProfiles.keys) {
       if (oid >= newOutletId) newOutletId = oid + 1;
-    });
-    String newUserId = 'user_${DateTime.now().millisecondsSinceEpoch}';
-
-    if (enableLiveSync && isApiConnected) {
-      try {
-        final res = await _api.registerAccount(
-          businessName: cleanBiz,
-          name: cleanName,
-          phone: digits,
-          pin: cleanPin,
-        );
-        final uObj = (res['user'] as Map<String, dynamic>?) ?? const {};
-        final srvOid = (uObj['outlet_id'] as num?)?.toInt();
-        if (srvOid != null && srvOid > 0) newOutletId = srvOid;
-        if (uObj['id'] != null) newUserId = 'srv_${uObj['id']}';
-      } catch (e) {
-        final msg = e.toString().replaceFirst('Exception: ', '');
-        if (msg.toLowerCase().contains('already registered')) {
-          return msg;
-        }
-      }
     }
 
     // Preserve the previously active outlet's profile before switching!
     _saveCurrentOutletProfileToMap();
 
     final newUser = PosStaffUser(
-      id: newUserId,
+      id: 'user_${DateTime.now().millisecondsSinceEpoch}',
       name: cleanName,
       phone: digits,
       roleId: 'role_admin',
-      pin: cleanPin,
+      pin: pin.trim(),
       businessName: cleanBiz,
       outletId: newOutletId,
     );
     _staffUsers.add(newUser);
     unawaited(
         PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
-
-    // Store the new outlet's profile strictly under its OWN outletId (never touching outlet 79!).
-    _outletProfiles[newOutletId] = {
-      'name': cleanBiz,
-      'phone': digits,
-      'address': '',
-      'gstin': '',
-      'fssai': '',
-      'tagline': '',
-      'footer': 'Thank You! Visit Again!',
-      'qrBase64': '',
-      'qrEscPosBase64': '',
-      'upiId': '',
-    };
-    _saveOutletProfiles();
 
     selectedOutletId = newOutletId;
     _resetOutletScopedCache();
@@ -3255,35 +3322,54 @@ class AppState extends ChangeNotifier {
     unawaited(PrefsStorage.setString('remembered_phone', digits));
     isAuthenticated = true;
     notifyListeners();
-    if (enableLiveSync) {
-      unawaited(syncFromApi());
-      startLiveStream();
-    }
     return null;
   }
 
+  /// First login of a new staff member with the code from the owner. [askCode] shows the key for the authenticator
+  /// app and asks for its 6 digits.
   Future<String?> setupStaffWithCode({
     required String phone,
     required String setupCode,
     required String newPin,
+    Future<String?> Function(String authenticatorKey)? askCode,
   }) async {
     final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (enableLiveSync) {
+      try {
+        final found = await _api.staffSetupIdentify(
+            setupCode: setupCode.trim(), phone: digits);
+        final data = found['data'] is Map ? found['data'] as Map : found;
+        final enroll = await _api.staffSetupEnrollTotp('${data['setup_token']}');
+        final code = await askCode?.call('${enroll['totp_secret'] ?? ''}');
+        if (code == null || code.isEmpty) {
+          return 'The code of your authenticator app is needed to finish.';
+        }
+        await _api.staffSetupComplete(
+          totpToken: '${enroll['totp_token'] ?? ''}',
+          totpCode: code,
+          pin: newPin.trim(),
+        );
+        return null;
+      } catch (e) {
+        return _reasonOf(e);
+      }
+    }
     final idx = _staffUsers.indexWhere((u) => u.isActive && !u.isRemoved && u.phone == digits);
     if (idx < 0) return 'No staff invite found for $digits';
     final u = _staffUsers[idx];
     if (u.setupCode.trim().isEmpty || u.setupCode != setupCode.trim()) {
       return 'Invalid staff setup code';
     }
-    _staffUsers[idx] = u.copyWith(pin: newPin.trim());
-    unawaited(
-        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
-    notifyListeners();
+    _storeStaffUser(u.copyWith(pin: newPin.trim()));
     return null;
   }
 
+  static int? _serverRoleId(String roleId) => roleId.startsWith('srv_role_')
+      ? int.tryParse(roleId.substring('srv_role_'.length))
+      : null;
+
   void upsertRole(PosRole role) {
     final idx = _roles.indexWhere((r) => r.id == role.id);
-    final isNew = idx < 0;
     if (idx >= 0) {
       _roles[idx] = role;
     } else {
@@ -3293,27 +3379,13 @@ class AppState extends ChangeNotifier {
       'rbac_roles_json',
       jsonEncode(_roles.map((r) => r.toJson()).toList()),
     ));
-    if (enableLiveSync) {
-      final permNames = role.permissions.map((p) => p.name).toList();
-      if (isNew) {
-        unawaited(_api
-            .createRole(
-              outletId: selectedOutletId,
-              name: role.name,
-              description: role.description,
-              permissions: permNames,
-            )
-            .catchError((_) => <String, dynamic>{}));
-      } else {
-        unawaited(_api
-            .updateRole(
-              role.id,
-              name: role.name,
-              description: role.description,
-              permissions: permNames,
-            )
-            .catchError((_) => <String, dynamic>{}));
-      }
+    if (role.id != 'role_admin') {
+      _push(() => _api.saveRole(
+            _serverRoleId(role.id)?.toString(),
+            name: role.name,
+            description: role.description,
+            permissionCodes: role.codesToSave(),
+          ));
     }
     notifyListeners();
   }
@@ -3324,13 +3396,26 @@ class AppState extends ChangeNotifier {
       'rbac_roles_json',
       jsonEncode(_roles.map((r) => r.toJson()).toList()),
     ));
-    if (enableLiveSync) {
-      unawaited(_api.deleteRoleApi(roleId).catchError((_) {}));
-    }
+    final serverId = _serverRoleId(roleId);
+    if (serverId != null) _push(() => _api.deleteRoleApi('$serverId'));
     notifyListeners();
   }
 
-  void upsertStaffUser(PosStaffUser user) {
+  void _storeStaffUser(PosStaffUser user) {
+    final idx = _staffUsers.indexWhere((u) => u.id == user.id);
+    if (idx >= 0) {
+      _staffUsers[idx] = user;
+    } else {
+      _staffUsers.add(user);
+    }
+    unawaited(
+        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+    notifyListeners();
+  }
+
+  /// Adds or saves a staff member. `setupCode` is what a new one needs for the first login.
+  Future<({bool saved, String setupCode})> upsertStaffUser(
+      PosStaffUser user) async {
     final scoped = user.outletId <= 0 || user.outletId == 79 && selectedOutletId != 79
         ? user.copyWith(
             outletId: selectedOutletId,
@@ -3339,36 +3424,56 @@ class AppState extends ChangeNotifier {
                 : user.businessName,
           )
         : user;
-    final idx = _staffUsers.indexWhere((u) => u.id == scoped.id);
-    final isNew = idx < 0;
-    if (idx >= 0) {
-      _staffUsers[idx] = scoped;
-    } else {
-      _staffUsers.add(scoped);
+    _storeStaffUser(scoped);
+    if (!enableLiveSync) return (saved: true, setupCode: '');
+
+    final serverId = _serverStaffIdFor(scoped.id);
+    if (scoped.isRemoved && serverId != null) {
+      return (
+        saved: await _push(() => _api.removeStaff(serverId)),
+        setupCode: '',
+      );
     }
-    unawaited(
-        PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
-    if (enableLiveSync && isNew) {
-      final roleName = _roles
-          .firstWhere((r) => r.id == scoped.roleId, orElse: () => _roles.first)
-          .name;
-      unawaited(_api
-          .createStaff(
-            outletId: selectedOutletId,
-            name: scoped.name,
-            role: roleName,
-            phone: scoped.phone,
-          )
-          .catchError((_) {}));
-    }
-    notifyListeners();
+    var code = '';
+    final saved = await _push(() async {
+      final roleId = _serverRoleId(scoped.roleId);
+      if (roleId == null && scoped.roleId != 'role_admin') {
+        throw const ApiException(400, 'Choose a role for this staff member first.');
+      }
+      if (serverId != null) {
+        await _api.updateStaff(
+          int.parse(serverId),
+          name: scoped.name,
+          roleId: roleId,
+          assignedSection: scoped.assignedSection,
+          salary: scoped.salary,
+          joiningDate: scoped.joiningDate,
+        );
+        return;
+      }
+      if (roleId == null) {
+        throw const ApiException(
+            400, 'A second owner cannot be added. Choose another role.');
+      }
+      code = await _api.createStaff(
+        name: scoped.name,
+        phone: scoped.phone,
+        roleId: roleId,
+        assignedSection: scoped.assignedSection,
+        salary: scoped.salary,
+        joiningDate: scoped.joiningDate,
+      );
+    });
+    return (saved: saved, setupCode: code);
   }
 
   void deleteStaffUser(String userId) {
     if (userId == 'user_admin') return;
+    final serverId = _serverStaffIdFor(userId);
     _staffUsers.removeWhere((u) => u.id == userId);
     unawaited(
         PrefsStorage.setString('rbac_users_json', PosStaffUser.encodeList(_staffUsers)));
+    if (serverId != null) _push(() => _api.removeStaff(serverId));
     notifyListeners();
   }
 
@@ -3378,6 +3483,43 @@ class AppState extends ChangeNotifier {
     if (enableLiveSync) {
       unawaited(syncFromApi(forceFullCatalog: true));
     }
+  }
+
+  /// An order made without internet gets its real id when it is sent; a screen may still hold the first one.
+  String serverIdOf(String id) => _localToServerId[id] ?? id;
+
+  bool _isOnServer(String id) => !id.startsWith('LOCAL-');
+
+  /// Sends a change now. Without an answer it waits in the queue; a refusal is shown, returned as text, and the
+  /// server's data loaded again.
+  Future<String?> _sendOrQueue(
+    Future<void> Function() send,
+    _PendingMutation later,
+  ) async {
+    if (!enableLiveSync) return null;
+    final id = later.targetId ?? '';
+    if (!isApiConnected ||
+        !_isOnServer(id) ||
+        (id.isNotEmpty && _pendingMutations.any((m) => m.targetId == id))) {
+      _enqueueMutation(later);
+      return null;
+    }
+    String? refused;
+    try {
+      await send();
+      final warning = _api.lastWarning;
+      _api.lastWarning = null;
+      if (warning != null) _tell(warning, isError: true);
+    } catch (e) {
+      if (_mayRetry(e)) {
+        _enqueueMutation(later);
+        return null;
+      }
+      refused = _reasonOf(e);
+      _tell(refused, isError: true);
+    }
+    await syncFromApi(silent: true);
+    return refused;
   }
 
   void acceptQrOrder(String id) {
@@ -3397,7 +3539,7 @@ class AppState extends ChangeNotifier {
         bucket: BillBucket.recent,
         statusLabel: 'Preparing',
         paymentMethod: PaymentMethodType.upi,
-        itemsCount: 3,
+        itemsCount: 1,
         subtotal: qr.amount,
         discount: 0,
         tax: qr.amount * taxRate,
@@ -3424,14 +3566,10 @@ class AppState extends ChangeNotifier {
 
     if (enableLiveSync) {
       if (isApiConnected) {
-        _api
-            .acceptQrOrder(id)
-            .then((_) => syncFromApi(silent: true))
-            .catchError((_) {
-          _enqueueMutation(
-            _PendingMutation(type: _MutationType.acceptQr, targetId: id),
-          );
-        });
+        _sendOrQueue(
+          () => _api.acceptQrOrder(id),
+          _PendingMutation(type: _MutationType.acceptQr, targetId: id),
+        );
       } else {
         _enqueueMutation(
           _PendingMutation(type: _MutationType.acceptQr, targetId: id),
@@ -3447,14 +3585,10 @@ class AppState extends ChangeNotifier {
 
     if (enableLiveSync) {
       if (isApiConnected) {
-        _api
-            .declineQrOrder(id)
-            .then((_) => syncFromApi(silent: true))
-            .catchError((_) {
-          _enqueueMutation(
-            _PendingMutation(type: _MutationType.declineQr, targetId: id),
-          );
-        });
+        _sendOrQueue(
+          () => _api.declineQrOrder(id),
+          _PendingMutation(type: _MutationType.declineQr, targetId: id),
+        );
       } else {
         _enqueueMutation(
           _PendingMutation(type: _MutationType.declineQr, targetId: id),
@@ -3492,65 +3626,67 @@ class AppState extends ChangeNotifier {
     _tables = nextList;
   }
 
-  void settleOrder(
+  /// Takes the payment of an order (due: writes it on the customer's name). Returns null, or why it was refused.
+  Future<String?> settleOrder(
     String id, {
     PaymentMethodType? paymentMethod,
-  }) {
+    double? discountAmount,
+    String? customerName,
+    String? customerPhone,
+    List<Map<String, dynamic>>? splitPayments,
+  }) async {
+    id = serverIdOf(id);
     _stateEpoch++;
     final chosenMethod = paymentMethod ?? PaymentMethodType.cash;
+    final isDue = chosenMethod == PaymentMethodType.due;
     final index = _orders.indexWhere((o) => o.id == id);
-    if (index >= 0) {
-      final settledOrder = _orders[index].copyWith(
-        bucket: BillBucket.settled,
-        statusLabel: 'Settled',
-        paymentMethod: paymentMethod ?? _orders[index].paymentMethod,
+    final before = index >= 0 ? _orders[index] : null;
+    if (before != null) {
+      _orders[index] = before.copyWith(
+        bucket: isDue ? BillBucket.hold : BillBucket.settled,
+        statusLabel: isDue ? 'Due' : 'Settled',
+        paymentMethod: chosenMethod,
+        discount: discountAmount,
+        splitPayments: splitPayments,
       );
-      _orders[index] = settledOrder;
       _syncTableLocal(
-        tableName: settledOrder.tableName,
+        tableName: before.tableName,
+        tableId: before.tableId,
         status: 'available',
         runningBill: 0.0,
       );
       _lastUpdated = DateTime.now();
       notifyListeners();
-      // Per API guide #15: POST /bills/{id}/payment already awards loyalty points.
-      // Only call /loyalty/earn separately after Takeaway/Delivery Save & Print.
     }
-
-    if (enableLiveSync) {
-      if (isApiConnected && !_localToServerId.containsKey(id) && !id.startsWith('LOCAL-')) {
-        final tblId = index >= 0 ? _orders[index].tableId : null;
-        _api
-            .settleBill(
-              id: id,
-              paymentMethod: chosenMethod,
-              tableId: tblId,
-            )
-            .then((_) => syncFromApi(silent: true))
-            .catchError((Object e) {
-          lastApiError = e.toString().replaceFirst('Exception: ', '');
-          if (_isPermanentSyncError(e)) {
-            notifyListeners();
-            return;
-          }
-          _enqueueMutation(
-            _PendingMutation(
-              type: _MutationType.settleBill,
-              targetId: id,
-              paymentMethod: chosenMethod,
-            ),
-          );
-        });
-      } else {
-        _enqueueMutation(
-          _PendingMutation(
-            type: _MutationType.settleBill,
-            targetId: id,
-            paymentMethod: chosenMethod,
-          ),
-        );
-      }
-    }
+    final splits = splitPayments ?? before?.splitPayments ?? const [];
+    final name = customerName ?? before?.customerName;
+    final phone = customerPhone ?? before?.customerPhone;
+    final free = before?.isComplimentary ?? false;
+    final key = _api.newRequestKey();
+    return _sendOrQueue(
+      () => _api.settleBill(
+        id: id,
+        paymentMethod: chosenMethod,
+        discountAmount: discountAmount,
+        isComplimentary: free,
+        customerName: name,
+        customerPhone: phone,
+        splitPayments: splits,
+        key: key,
+      ),
+      _PendingMutation(
+        type: _MutationType.settleBill,
+        targetId: id,
+        tableName: before?.tableName,
+        paymentMethod: chosenMethod,
+        discountAmount: discountAmount,
+        isComplimentary: free,
+        customerName: name,
+        customerPhone: phone,
+        splitPayments: splits,
+        clientKey: key,
+      ),
+    );
   }
 
   /// Places cart items on hold WITHOUT reserving or occupying the table.
@@ -3579,51 +3715,56 @@ class AppState extends ChangeNotifier {
     _lastUpdated = DateTime.now();
     notifyListeners();
 
-    if (enableLiveSync && isApiConnected) {
+    if (enableLiveSync) {
       try {
-        final created = await _api.createHeldOrder(
-          outletId: selectedOutletId,
-          tableId: tableId,
-          tableName: tableName,
+        await _api.createHeldOrder(
+          tableId: tableId ?? 0,
           guestCount: guestCount,
-          heldBy: currentUserName,
           items: items,
         );
-        if (created != null) {
-          _heldCartOrders = _heldCartOrders
-              .map((h) => h.id == localId ? created : h)
-              .toList();
-          notifyListeners();
-          return created;
-        }
-      } catch (_) {}
+        _heldCartOrders = await _api.fetchHeldOrders(outletId: selectedOutletId);
+        notifyListeners();
+      } on ApiException {
+        _heldCartOrders =
+            _heldCartOrders.where((h) => h.id != localId).toList();
+        notifyListeners();
+        rethrow; // the cart is still on the screen: nothing is lost
+      } on Exception {
+        // shortcut: without internet the cart is held on this device only, until the app is closed; queue it if asked
+      }
     }
     return held;
   }
 
-  Future<void> resumeHeldCartOrder(String id) async {
+  /// A cart on hold with its items; the server's list comes without them.
+  Future<HeldCartOrder> loadHeldCart(HeldCartOrder held) async {
+    if (held.items.isNotEmpty || held.id.startsWith('HELD-') || !enableLiveSync) {
+      return held;
+    }
+    return _api.fetchHeldOrder(held.id);
+  }
+
+  static String errorText(Object e) => _reasonOf(e);
+
+  Future<void> resumeHeldCartOrder(String id) =>
+      _changeHeld(id, () => _api.resumeHeldOrder(id));
+
+  Future<void> _changeHeld(String id, Future<void> Function() send) async {
     _stateEpoch++;
     _heldCartOrders = _heldCartOrders.where((h) => h.id != id).toList();
     _lastUpdated = DateTime.now();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && !id.startsWith('HELD-')) {
-      try {
-        await _api.resumeHeldOrder(id);
-      } catch (_) {}
+    if (!enableLiveSync || id.startsWith('HELD-')) return;
+    try {
+      await send();
+    } on Exception catch (e) {
+      _tell(_reasonOf(e), isError: true);
+      await syncFromApi(silent: true);
     }
   }
 
-  Future<void> discardHeldCartOrder(String id) async {
-    _stateEpoch++;
-    _heldCartOrders = _heldCartOrders.where((h) => h.id != id).toList();
-    _lastUpdated = DateTime.now();
-    notifyListeners();
-    if (enableLiveSync && isApiConnected && !id.startsWith('HELD-')) {
-      try {
-        await _api.discardHeldOrder(id);
-      } catch (_) {}
-    }
-  }
+  Future<void> discardHeldCartOrder(String id) =>
+      _changeHeld(id, () => _api.discardHeldOrder(id));
 
   Future<void> moveHeldCartOrder(String id, TableOption targetTable) async {
     _stateEpoch++;
@@ -3636,20 +3777,23 @@ class AppState extends ChangeNotifier {
         .toList();
     _lastUpdated = DateTime.now();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && !id.startsWith('HELD-')) {
+    if (enableLiveSync && !id.startsWith('HELD-')) {
       try {
-        await _api.moveHeldOrder(
-          id,
-          targetTableId: targetTable.id,
-          targetTableName: targetTable.name,
-        );
-      } catch (_) {}
+        await _api.moveHeldOrder(id, targetTableId: targetTable.id);
+      } on Exception catch (e) {
+        _tell(_reasonOf(e), isError: true);
+        await syncFromApi(silent: true);
+      }
     }
   }
 
-  void holdOrder(String id) {
+  void holdOrder(String id, {String? customerName, String? customerPhone}) {
+    id = serverIdOf(id);
     _stateEpoch++;
     final index = _orders.indexWhere((o) => o.id == id);
+    final before = index >= 0 ? _orders[index] : null;
+    final name = customerName ?? before?.customerName;
+    final phone = customerPhone ?? before?.customerPhone;
     if (index >= 0) {
       final heldOrder = _orders[index].copyWith(
         bucket: BillBucket.hold,
@@ -3673,22 +3817,21 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
 
-    if (enableLiveSync) {
-      if (isApiConnected && !_localToServerId.containsKey(id) && !id.startsWith('LOCAL-')) {
-        _api
-            .holdBill(id: id)
-            .then((_) => syncFromApi(silent: true))
-            .catchError((_) {
-          _enqueueMutation(
-            _PendingMutation(type: _MutationType.holdBill, targetId: id),
-          );
-        });
-      } else {
-        _enqueueMutation(
-          _PendingMutation(type: _MutationType.holdBill, targetId: id),
-        );
-      }
-    }
+    _sendOrQueue(
+      () => _api.settleBill(
+        id: id,
+        paymentMethod: PaymentMethodType.due,
+        customerName: name,
+        customerPhone: phone,
+      ),
+      _PendingMutation(
+        type: _MutationType.holdBill,
+        targetId: id,
+        tableName: before?.tableName,
+        customerName: name,
+        customerPhone: phone,
+      ),
+    );
   }
 
   String _tableStatusForAction(
@@ -3724,38 +3867,30 @@ class AppState extends ChangeNotifier {
     _lastUpdated = DateTime.now();
     notifyListeners();
 
-    if (enableLiveSync) {
-      if (isApiConnected &&
-          !_localToServerId.containsKey(orderRef) &&
-          !orderRef.startsWith('LOCAL-')) {
-        try {
-          await _api.postAuditEvents(
-            outletId: selectedOutletId,
-            orderRef: orderRef,
-            billNumber: billNumber,
-            tableName: tableName,
-            events: events,
-          );
-          await syncFromApi(silent: true);
-          return;
-        } catch (_) {}
-      }
-      _enqueueMutation(
-        _PendingMutation(
-          type: _MutationType.auditEvents,
-          targetId: orderRef,
-          outletId: selectedOutletId,
-          customerName: billNumber,
-          tableName: tableName,
-          auditEvents: events,
-        ),
-      );
-    }
+    await _sendOrQueue(
+      () => _logEvents(orderRef, events),
+      _PendingMutation(
+        type: _MutationType.auditEvents,
+        targetId: orderRef,
+        outletId: selectedOutletId,
+        customerName: billNumber,
+        tableName: tableName,
+        auditEvents: events,
+      ),
+    );
   }
 
-  Future<void> updateBillItems(
+  Future<void> _logEvents(String id, List<OrderAuditEvent> events) async {
+    final orderId = int.tryParse(id.replaceFirst('ORD-', ''));
+    if (orderId != null) await _api.logOrderEvents(orderId, events);
+  }
+
+  /// Saves a changed cart. [kotItems] are its new lines, for every [action]; [previousItems] what the cart was
+  /// loaded with. Returns null, or why the server refused.
+  Future<String?> updateBillItems(
     String id,
     List<OrderLineItem> updatedItems, {
+    List<OrderLineItem>? previousItems,
     List<OrderLineItem> kotItems = const [],
     double? discountAmount,
     bool? isComplimentary,
@@ -3763,7 +3898,10 @@ class AppState extends ChangeNotifier {
     String? action,
     List<OrderAuditEvent> auditEvents = const [],
     List<Map<String, dynamic>> splitPayments = const [],
+    String? customerName,
+    String? customerPhone,
   }) async {
+    id = serverIdOf(id);
     _stateEpoch++;
     if (auditEvents.isNotEmpty) {
       _localAuditEvents.insertAll(0, auditEvents);
@@ -3782,6 +3920,7 @@ class AppState extends ChangeNotifier {
         (action == 'kot' || action == 'kot_print') && cleanKotItems.isNotEmpty;
 
     final index = _orders.indexWhere((o) => o.id == id);
+    final before = index >= 0 ? _orders[index] : null;
     if (index >= 0) {
       final prev = _orders[index];
       var updatedBatches = prev.kotBatches;
@@ -3834,6 +3973,8 @@ class AppState extends ChangeNotifier {
         tax: newTax,
         isComplimentary: isComplimentary ?? prev.isComplimentary,
         isLoyalty: isLoyalty ?? prev.isLoyalty,
+        customerName: customerName,
+        customerPhone: customerPhone,
         isKotSent: kotFlag ?? prev.isKotSent,
         splitPayments:
             splitPayments.isNotEmpty ? splitPayments : prev.splitPayments,
@@ -3853,7 +3994,7 @@ class AppState extends ChangeNotifier {
                     : prev.statusLabel)),
       );
       _orders[index] = updatedOrder;
-      if (isNewKotDispatch) {
+      if (isNewKotDispatch && !(enableLiveSync && isApiConnected)) {
         _enqueueOrSpeakKitchenAlert(
           'New KOT for ${updatedOrder.tableName}',
         );
@@ -3879,54 +4020,142 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
 
-    if (enableLiveSync) {
-      if (isApiConnected &&
-          !_localToServerId.containsKey(id) &&
-          !id.startsWith('LOCAL-')) {
-        final orderTableId = index >= 0 ? _orders[index].tableId : null;
-        try {
-          await _api.updateBillItems(
-            id: id,
-            items: cleanItems,
-            kotItems: cleanKotItems,
-            discountAmount: discountAmount,
-            isComplimentary: isComplimentary,
-            isLoyalty: isLoyalty,
-            taxRate: taxRate,
-            action: action,
-            tableId: orderTableId,
-            auditEvents: auditEvents,
-          );
-          await syncFromApi(silent: true);
-          return;
-        } catch (e) {
-          lastApiError = e.toString().replaceFirst('Exception: ', '');
-          // Only queue offline for genuine network/timeout failures, NOT server 4xx/5xx rejections.
-          if (_isPermanentSyncError(e)) {
-            notifyListeners();
-            return;
-          }
-        }
-      }
-      _enqueueMutation(
-        _PendingMutation(
-          type: _MutationType.updateBillItems,
-          targetId: id,
+    if (!enableLiveSync) return null;
+    final inQueue = _editQueuedOrder(id, cleanItems, {
+      if (discountAmount != null) 'discount_amount': discountAmount,
+      if (isComplimentary != null) 'is_complimentary': isComplimentary,
+      if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
+      if (customerName != null) 'customer_name': customerName,
+      if (customerPhone != null) 'customer_phone': customerPhone,
+    });
+    if (inQueue &&
+        (cleanItems.isEmpty || (action != 'save_print' && action != 'ebill'))) {
+      return null;
+    }
+    final known = previousItems ?? before?.items ?? const <OrderLineItem>[];
+    final splits = splitPayments.isEmpty && (before?.splitPayments ?? const []).isEmpty
+        ? null
+        : splitPayments;
+    final key = _api.newRequestKey();
+    final refused = await _sendOrQueue(
+      () async {
+        await _api.updateBillItems(
+          id: id,
           items: cleanItems,
+          previousItems: known,
           kotItems: cleanKotItems,
           discountAmount: discountAmount,
+          previousDiscount: before?.discount ?? 0,
           isComplimentary: isComplimentary,
-          isLoyalty: isLoyalty,
-          taxRate: taxRate,
           action: action,
+          tableId: before?.tableId,
+          customerName: customerName ?? before?.customerName,
+          customerPhone: customerPhone ?? before?.customerPhone,
           auditEvents: auditEvents,
-        ),
-      );
+          splitPayments: splits,
+          key: key,
+        );
+        try {
+          await loadOrder(id, tableName: before?.tableName);
+        } on Exception {
+          // It is saved: the next refresh shows it
+        }
+      },
+      _PendingMutation(
+        type: _MutationType.updateBillItems,
+        targetId: id,
+        tableName: before?.tableName,
+        items: cleanItems,
+        previousItems: known,
+        kotItems: inQueue ? const [] : cleanKotItems,
+        discountAmount: discountAmount,
+        previousDiscount: before?.discount ?? 0,
+        isComplimentary: isComplimentary,
+        action: action,
+        tableId: before?.tableId,
+        customerName: customerName ?? before?.customerName,
+        customerPhone: customerPhone ?? before?.customerPhone,
+        auditEvents: auditEvents,
+        splitPayments: splits,
+        clientKey: key,
+      ),
+    );
+    if (refused != null) {
+      // Part of the change may be saved: the server's order counts
+      try {
+        await loadOrder(id, tableName: before?.tableName);
+      } on Exception {
+        if (index >= 0 && before != null) {
+          final at = _orders.indexWhere((o) => o.id == id);
+          if (at >= 0) _orders[at] = before;
+        }
+      }
     }
+    return refused;
+  }
+
+  /// Changes an order that still waits for the internet; an emptied one is not sent at all.
+  bool _editQueuedOrder(
+    String id,
+    List<OrderLineItem> items,
+    Map<String, dynamic> changes,
+  ) {
+    final at = _pendingMutations.indexWhere(
+        (m) => m.type == _MutationType.createOrder && m.localId == id);
+    // The first of the queue may be on its way to the server right now
+    if (at < 0 || (at == 0 && _flushing)) return false;
+    if (items.isEmpty) {
+      _pendingMutations.removeWhere((m) => m.localId == id || m.targetId == id);
+      _orders.removeWhere((o) => o.id == id);
+    } else {
+      _pendingMutations[at] = _pendingMutations[at].withChanges({
+        ...changes,
+        'items': [for (final i in items) i.toJson()],
+      });
+    }
+    _persistOfflineQueue();
+    notifyListeners();
+    return true;
+  }
+
+  /// Loads an order with its items and keeps it; null when the server has no such order.
+  Future<OrderRecord?> loadOrder(String id, {String? tableName}) async {
+    id = serverIdOf(id);
+    if (!enableLiveSync || !_isOnServer(id)) return null;
+    final rec = await _api.fetchOrderById(id, tableName: tableName);
+    return rec == null ? null : _keepOrder(rec);
+  }
+
+  OrderRecord _keepOrder(OrderRecord rec) {
+    final idx = _orders.indexWhere(
+      (o) =>
+          o.id == rec.id ||
+          ((rec.orderId ?? 0) > 0 && o.orderId == rec.orderId),
+    );
+    if (idx < 0) {
+      _orders.insert(0, rec);
+      notifyListeners();
+      return rec;
+    }
+    // The kitchen display knows the state of the tickets, the paid list how it was paid
+    final old = _orders[idx];
+    final kept = rec.copyWith(
+      kitchenStatus: old.kitchenStatus,
+      dailyTokenNumber: old.dailyTokenNumber,
+      kotNumber: rec.kotNumber.isEmpty ? old.kotNumber : null,
+      kotItems: rec.kotItems.isEmpty ? old.kotItems : null,
+      isKotSent: rec.isKotSent || old.isKotSent,
+      bucket: old.bucket == BillBucket.settled ? old.bucket : null,
+      paymentMethod: old.bucket == BillBucket.settled ? old.paymentMethod : null,
+    );
+    _orders[idx] = kept;
+    notifyListeners();
+    return kept;
   }
 
   void updateKitchenStatus(String id, KitchenStatus nextStatus) {
     final index = _orders.indexWhere((o) => o.id == id);
+    final before = index >= 0 ? _orders[index] : null;
     if (index >= 0) {
       final statusStr = switch (nextStatus) {
         KitchenStatus.newOrder => 'Open',
@@ -3942,38 +4171,48 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
 
-    if (enableLiveSync) {
-      if (isApiConnected &&
-          !_localToServerId.containsKey(id) &&
-          !id.startsWith('LOCAL-')) {
-        // Resolve the real live `kot_id` from GET /api/v1/kitchen/display when available.
-        final matchedOrder = index >= 0 ? _orders[index] : null;
-        final liveKotId = matchedOrder?.orderId != null
-            ? _liveKotIdByOrderId[matchedOrder!.orderId!]
-            : null;
-        final apiTargetId = liveKotId != null ? '$liveKotId' : id;
-        _api
-            .updateKitchenStatus(id: apiTargetId, status: nextStatus)
-            .then((_) => syncFromApi(silent: true))
-            .catchError((_) {
-          _enqueueMutation(
-            _PendingMutation(
-              type: _MutationType.kitchenStatus,
-              targetId: apiTargetId,
-              kitchenStatus: nextStatus,
-            ),
-          );
-        });
-      } else {
-        _enqueueMutation(
-          _PendingMutation(
-            type: _MutationType.kitchenStatus,
-            targetId: id,
-            kitchenStatus: nextStatus,
-          ),
-        );
+    // The card stands for the tickets of the order that are in the same state
+    final tickets = [
+      for (final k in _api.kitchenKots)
+        if (k.orderId == before?.orderId && k.status == before?.kitchenStatus)
+          k.kotId,
+    ];
+    if (tickets.isEmpty) return;
+    _sendOrQueue(
+      () => _sendKitchenStatus(tickets, nextStatus),
+      _PendingMutation(
+        type: _MutationType.kitchenStatus,
+        kotIds: tickets,
+        kitchenStatus: nextStatus,
+      ),
+    );
+  }
+
+  Future<void> _sendKitchenStatus(List<int> kotIds, KitchenStatus status) async {
+    for (final kotId in kotIds) {
+      await _api.updateKitchenStatus(kotId: kotId, status: status);
+    }
+  }
+
+  /// Adds a table on the server, and its zone when that is new.
+  Future<TableOption> _createTable(String zone, String name, int capacity) async {
+    int? zoneId;
+    if (!_hasCustomApi) {
+      int? find() => int.tryParse(_zoneIdByName(zone) ?? '');
+      liveZones = await _api.fetchZones(outletId: selectedOutletId);
+      zoneId = find();
+      if (zoneId == null) {
+        await _api.createZoneApi(name: zone);
+        liveZones = await _api.fetchZones(outletId: selectedOutletId);
+        zoneId = find();
       }
     }
+    return _api.createTable(
+      zone: zone,
+      zoneId: zoneId,
+      tableName: name,
+      capacity: capacity,
+    );
   }
 
   Future<TableOption> addTable({
@@ -3985,16 +4224,12 @@ class AppState extends ChangeNotifier {
     final cleanName = tableName.trim();
     if (enableLiveSync && isApiConnected) {
       try {
-        final created = await _api.createTable(
-          outletId: selectedOutletId,
-          zone: cleanZone,
-          tableName: cleanName,
-          capacity: capacity,
-        );
+        final created = await _createTable(cleanZone, cleanName, capacity);
         await syncFromApi(silent: true);
         unawaited(syncTableQrTokens());
         return created;
-      } catch (_) {
+      } catch (e) {
+        if (!_mayRetry(e)) rethrow;
         // Fallback to local insert + sync queue below
       }
     }
@@ -4026,12 +4261,7 @@ class AppState extends ChangeNotifier {
   void removeTableById(int tableId) {
     _tables = _tables.where((t) => t.id != tableId).toList();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && tableId > 0) {
-      unawaited(_api
-          .deleteTableApi(tableId)
-          .then((_) => syncFromApi(silent: true))
-          .catchError((_) {}));
-    }
+    _push(() => _api.deleteTableApi(tableId));
   }
 
   void updateTable({
@@ -4043,6 +4273,8 @@ class AppState extends ChangeNotifier {
   }) {
     final cleanName = tableName.trim();
     if (cleanName.isEmpty) return;
+    final at = _tables.indexWhere((t) => t.id == tableId);
+    final old = at >= 0 ? _tables[at] : null;
     _tables = _tables.map((t) {
       if (t.id != tableId) return t;
       final z = (zone != null && zone.trim().isNotEmpty)
@@ -4053,6 +4285,7 @@ class AppState extends ChangeNotifier {
         name: '$z - $cleanName',
         shortName: cleanName,
         zone: z,
+        zoneId: t.zoneId,
         capacity: capacity.clamp(1, 50),
         status: status ?? t.status,
         runningBill: t.runningBill,
@@ -4061,70 +4294,29 @@ class AppState extends ChangeNotifier {
       );
     }).toList();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && tableId > 0) {
-      unawaited(_api
-          .updateTableApi(
-            tableId: tableId,
-            tableName: cleanName,
-            capacity: capacity.clamp(1, 50),
-            zone: zone?.trim(),
-            status: status,
-          )
-          .then((_) => syncFromApi(silent: true))
-          .catchError((_) {}));
-    }
+    if (old == null) return;
+    // "Ac Hall - Table 1" shows as "Table 1": the part before it stays
+    final serverName = old.name.endsWith(old.shortName)
+        ? old.name.substring(0, old.name.length - old.shortName.length) + cleanName
+        : cleanName;
+    _push(() => _api.updateTableApi(
+          tableId: tableId,
+          tableName: serverName,
+          capacity: capacity.clamp(1, 50),
+          zoneId: int.tryParse(_zoneIdByName(zone ?? '') ?? ''),
+          status: status == old.status ? null : status,
+        ));
   }
 
-  /// Fetches the live open order for a table directly via `GET /api/v1/orders/table/{tableId}`
-  /// (with fallback to `GET /api/v1/orders/{orderId}`), so older orders from previous
-  /// business days (e.g. `14h 42m`) always open, print, and settle properly.
+  /// The running order of a table with its items; null when the table is free. Throws when it cannot be loaded.
   Future<OrderRecord?> fetchLiveTableOrder(TableOption table) async {
     if (!enableLiveSync || !isApiConnected) return null;
-    OrderRecord? rec = await _api.fetchTableOrder(table.id);
-    if (rec == null && (table.activeOrderId ?? '').isNotEmpty) {
-      rec = await _api.fetchOrderById(table.activeOrderId!);
-    }
-    if (rec == null) return null;
-    final enriched = (rec.tableName.isEmpty ||
-            rec.tableName == 'Counter' ||
-            rec.tableName == 'Table')
-        ? rec.copyWith(tableName: table.name)
-        : rec;
-    final idx = _orders.indexWhere(
-      (o) =>
-          o.id == enriched.id ||
-          (enriched.orderId != null &&
-              enriched.orderId! > 0 &&
-              o.orderId == enriched.orderId),
-    );
-    if (idx >= 0) {
-      _orders[idx] = enriched;
-    } else {
-      _orders.insert(0, enriched);
-    }
-    notifyListeners();
-    return enriched;
-  }
-
-  Future<void> splitTableOrder({
-    required int tableId,
-    required List<Map<String, dynamic>> items,
-  }) async {
-    if (enableLiveSync && isApiConnected && tableId > 0) {
-      String? oid;
-      for (final t in _tables) {
-        if (t.id == tableId && (t.activeOrderId ?? '').isNotEmpty) {
-          oid = t.activeOrderId;
-          break;
-        }
-      }
-      await _api.splitTable(
-        tableId: tableId,
-        items: items,
-        orderId: oid,
-      );
-      await syncFromApi(silent: true);
-    }
+    final rec = await _api.fetchTableOrder(table.id, tableName: table.name) ??
+        ((table.activeOrderId ?? '').isEmpty
+            ? null
+            : await _api.fetchOrderById(table.activeOrderId!,
+                tableName: table.name));
+    return rec == null ? null : _keepOrder(rec);
   }
 
   void renameZone(
@@ -4151,21 +4343,21 @@ class AppState extends ChangeNotifier {
       return t;
     }).toList();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && zoneId != null) {
-      unawaited(_api
-          .updateZoneApi(
-            zoneId: zoneId,
-            name: cleanNew,
-            description: description,
-            isActive: isActive,
-          )
-          .then((_) async {
-            liveZones = await _api
-                .fetchZones(outletId: selectedOutletId)
-                .catchError((_) => liveZones);
-          })
-          .catchError((_) {}));
-    }
+    if (zoneId == null) return;
+    // The screen shows zones in capitals: the same name in capitals is not a new name
+    final now = liveZones
+        .where((z) => '${z['id'] ?? z['zone_id']}' == zoneId)
+        .map((z) => '${z['zone_name'] ?? ''}')
+        .firstOrNull;
+    final name = now != null && now.toLowerCase() == cleanNew.toLowerCase()
+        ? now
+        : cleanNew;
+    _push(() => _api.updateZoneApi(
+          zoneId: zoneId,
+          name: name,
+          description: description,
+          isActive: isActive,
+        ));
   }
 
   void deleteZone(String zoneName) {
@@ -4176,20 +4368,12 @@ class AppState extends ChangeNotifier {
             zoneName.toLowerCase())
         .toList();
     notifyListeners();
-    if (enableLiveSync && isApiConnected && zoneId != null) {
-      unawaited(_api
-          .deleteZoneApi(zoneId)
-          .then((_) async {
-            liveZones = await _api
-                .fetchZones(outletId: selectedOutletId)
-                .catchError((_) => liveZones);
-          })
-          .catchError((_) {}));
-    }
+    if (zoneId != null) _push(() => _api.deleteZoneApi(zoneId));
   }
 
   Future<void> setGoogleReviewUrl(String url) async {
     googleReviewUrl = url.trim();
+    _changeRestaurant({'google_review_url': googleReviewUrl});
     notifyListeners();
     await PrefsStorage.setString('google_review_url', googleReviewUrl);
   }
@@ -4199,7 +4383,8 @@ class AppState extends ChangeNotifier {
     await PrefsStorage.setString('bogo_offers_json', encoded);
   }
 
-  Future<void> upsertBogoOffer(BogoOfferRule rule) async {
+  /// True when it was saved; a refusal is shown.
+  Future<bool> upsertBogoOffer(BogoOfferRule rule) async {
     final idx = _bogoOffers.indexWhere((r) => r.id == rule.id);
     final next = List<BogoOfferRule>.from(_bogoOffers);
     if (idx >= 0) {
@@ -4210,22 +4395,14 @@ class AppState extends ChangeNotifier {
     _bogoOffers = next;
     notifyListeners();
     await _saveBogoOffers();
-    if (enableLiveSync && isApiConnected) {
-      try {
-        await _api.upsertBogoOffer(selectedOutletId, rule);
-      } catch (_) {}
-    }
+    return _push(() => _api.upsertBogoOffer(rule));
   }
 
-  Future<void> deleteBogoOffer(String id) async {
+  Future<bool> deleteBogoOffer(String id) async {
     _bogoOffers = _bogoOffers.where((r) => r.id != id).toList();
     notifyListeners();
     await _saveBogoOffers();
-    if (enableLiveSync && isApiConnected) {
-      try {
-        await _api.deleteBogoOffer(id);
-      } catch (_) {}
-    }
+    return _push(() => _api.deleteBogoOffer(id));
   }
 
   Future<void> syncNow() async {
@@ -4241,10 +4418,12 @@ class AppState extends ChangeNotifier {
   }
 
   Future<List<MenuItemOption>> fetchAllMenuItemsAdmin() async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       try {
         return await _api.fetchAllMenuItems(outletId: selectedOutletId);
-      } catch (_) {}
+      } on Exception catch (e) {
+        _tell(_reasonOf(e), isError: true);
+      }
     }
     return menuItems;
   }
@@ -4266,9 +4445,8 @@ class AppState extends ChangeNotifier {
     List<MenuVariantOption> variants = const [],
     List<String> addonIds = const [],
   }) async {
-    if (isApiConnected) {
-      final created = await _api.createMenuItem(
-        outletId: selectedOutletId,
+    if (enableLiveSync) {
+      await _api.createMenuItem(
         name: name,
         price: price,
         category: category,
@@ -4277,7 +4455,6 @@ class AppState extends ChangeNotifier {
         costPrice: costPrice,
         prepTime: prepTime,
         itemCode: itemCode,
-        foodType: foodType,
         pricingMode: pricingMode,
         description: description,
         isFavorite: isFavorite,
@@ -4285,11 +4462,7 @@ class AppState extends ChangeNotifier {
         variants: variants,
         addonIds: addonIds,
       );
-      if (isAvailable) {
-        _menuItems = [..._menuItems, created];
-        notifyListeners();
-      }
-      await syncFromApi(silent: true);
+      await syncFromApi(silent: true, forceFullCatalog: true);
       return;
     }
     _menuItems = [
@@ -4334,7 +4507,7 @@ class AppState extends ChangeNotifier {
     List<MenuVariantOption>? variants,
     List<String>? addonIds,
   }) async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       await _api.updateMenuItem(
         id: id,
         name: name,
@@ -4345,7 +4518,6 @@ class AppState extends ChangeNotifier {
         costPrice: costPrice,
         prepTime: prepTime,
         itemCode: itemCode,
-        foodType: foodType,
         pricingMode: pricingMode,
         description: description,
         isFavorite: isFavorite,
@@ -4353,7 +4525,7 @@ class AppState extends ChangeNotifier {
         variants: variants,
         addonIds: addonIds,
       );
-      await syncFromApi(silent: true);
+      await syncFromApi(silent: true, forceFullCatalog: true);
       return;
     }
     _menuItems = menuItems
@@ -4382,10 +4554,27 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Saves new sizes of several dishes; the menu is loaded once at the end.
+  Future<void> setSizesAdmin(Map<int, List<MenuVariantOption>> sizes) async {
+    if (!enableLiveSync) {
+      for (final e in sizes.entries) {
+        await updateMenuItemAdmin(id: e.key, variants: e.value);
+      }
+      return;
+    }
+    try {
+      for (final e in sizes.entries) {
+        await _api.updateMenuItem(id: e.key, variants: e.value);
+      }
+    } finally {
+      await syncFromApi(silent: true, forceFullCatalog: true);
+    }
+  }
+
   Future<void> deleteMenuItemAdmin(int id) async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       await _api.deleteMenuItem(id);
-      await syncFromApi(silent: true);
+      await syncFromApi(silent: true, forceFullCatalog: true);
       return;
     }
     _menuItems = menuItems.where((m) => m.id != id).toList();
@@ -4393,7 +4582,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<List<MenuAddonOption>> fetchMenuAddonsAdmin() async {
-    if (!isApiConnected) return _menuAddons;
+    if (!enableLiveSync) return _menuAddons;
     final list = await _api.fetchMenuAddons(outletId: selectedOutletId);
     _menuAddons = list;
     return list;
@@ -4405,9 +4594,8 @@ class AppState extends ChangeNotifier {
     required double price,
     double cost = 0.0,
   }) async {
-    if (!isApiConnected) return;
+    if (!enableLiveSync) return;
     await _api.upsertMenuAddon(
-      outletId: selectedOutletId,
       id: id,
       name: name,
       price: price,
@@ -4416,23 +4604,37 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteMenuAddonAdmin(String id) async {
-    if (!isApiConnected) return;
+    if (!enableLiveSync) return;
     await _api.deleteMenuAddon(id);
   }
 
+  final Map<int, List<MenuAddonOption>> _itemAddons = {};
+
+  /// Add-ons that can go on a dish. The menu only brings them for dishes without sizes; the others are asked once.
+  Future<List<MenuAddonOption>> addonsOf(MenuItemOption item) async {
+    if (!enableLiveSync) {
+      return [
+        for (final a in _menuAddons)
+          if (item.addonIds.contains(a.id)) a,
+      ];
+    }
+    if (item.id <= 0 || item.variants.isEmpty) return item.addons;
+    return _itemAddons[item.id] ??= await _api.fetchItemAddons(item.id);
+  }
+
   Future<void> createMenuCategoryAdmin(String name) async {
-    if (!isApiConnected) return;
-    await _api.createMenuCategory(outletId: selectedOutletId, name: name);
-    await syncFromApi(silent: true);
+    if (!enableLiveSync) return;
+    await _api.createMenuCategory(name);
+    await syncFromApi(silent: true, forceFullCatalog: true);
   }
 
   Future<void> bulkAssignSizesAdmin({
     required List<int> itemIds,
     required List<MenuVariantOption> variants,
   }) async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       await _api.bulkAssignSizes(itemIds: itemIds, variants: variants);
-      await syncFromApi(silent: true);
+      await syncFromApi(silent: true, forceFullCatalog: true);
       return;
     }
     _menuItems = menuItems
@@ -4441,64 +4643,76 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Turns dishes into the sizes of the first one ([sizeNames]: item id -> size name).
+  Future<void> mergeIntoSizesAdmin(
+    String baseName,
+    Map<int, String> sizeNames,
+  ) async {
+    if (!enableLiveSync) {
+      final variants = [
+        for (final m in menuItems)
+          if (sizeNames[m.id] case final name?)
+            MenuVariantOption(
+              id: name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_'),
+              name: name,
+              price: m.price,
+            ),
+      ];
+      await updateMenuItemAdmin(
+          id: sizeNames.keys.first, name: baseName, variants: variants);
+      for (final id in sizeNames.keys.skip(1)) {
+        await deleteMenuItemAdmin(id);
+      }
+      return;
+    }
+    await _api.mergeIntoSizes(baseName: baseName, sizeNames: sizeNames);
+    await syncFromApi(silent: true, forceFullCatalog: true);
+  }
+
   Future<void> mergeTablesAdmin(
     List<int> sourceTableIds,
     int targetTableId,
   ) async {
-    if (isApiConnected) {
-      String? oid;
-      for (final t in _tables) {
-        if (t.id == targetTableId && (t.activeOrderId ?? '').isNotEmpty) {
-          oid = t.activeOrderId;
-          break;
-        }
-      }
+    if (enableLiveSync) {
       await _api.mergeTables(
+        outletId: selectedOutletId,
         sourceTableIds: sourceTableIds,
         targetTableId: targetTableId,
-        orderId: oid,
       );
       await syncFromApi(silent: true);
-      return;
     }
     notifyListeners();
   }
 
   Future<void> shiftTableAdmin(int sourceTableId, int targetTableId) async {
-    if (isApiConnected) {
-      String? oid;
-      for (final t in _tables) {
-        if (t.id == sourceTableId && (t.activeOrderId ?? '').isNotEmpty) {
-          oid = t.activeOrderId;
-          break;
-        }
-      }
+    if (enableLiveSync) {
       await _api.shiftTable(
+        outletId: selectedOutletId,
         sourceTableId: sourceTableId,
         targetTableId: targetTableId,
-        orderId: oid,
       );
       await syncFromApi(silent: true);
-      return;
     }
     notifyListeners();
   }
 
   Future<int> importMenuItemsAdmin(List<Map<String, dynamic>> items) async {
-    if (!isApiConnected) return 0;
-    final count = await _api.importMenuItems(
-      outletId: selectedOutletId,
-      items: items,
-    );
-    await syncFromApi(silent: true);
-    return count;
+    if (!enableLiveSync) return 0;
+    try {
+      return await _api.importMenuItems(items);
+    } finally {
+      await syncFromApi(silent: true, forceFullCatalog: true);
+    }
   }
 
   Future<List<Map<String, dynamic>>> fetchStaffAdmin() async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       try {
         return await _api.fetchStaff(outletId: selectedOutletId);
-      } catch (_) {}
+      } on Exception catch (e) {
+        _tell(_reasonOf(e), isError: true);
+        return const [];
+      }
     }
     return [
       {
@@ -4511,37 +4725,43 @@ class AppState extends ChangeNotifier {
     ];
   }
 
-  Future<void> createStaffAdmin({
+  /// Adds a staff member and returns the code for their first login ('' without a server).
+  Future<String> createStaffAdmin({
     required String name,
     required String role,
     String phone = '',
   }) async {
-    if (isApiConnected) {
-      await _api.createStaff(
-        outletId: selectedOutletId,
-        name: name,
-        role: role,
-        phone: phone,
-      );
+    if (!enableLiveSync) return '';
+    final roles = await _api.fetchRoles(outletId: selectedOutletId);
+    _useServerRoles(roles);
+    final roleId = roles
+        .where((r) => r.name.toLowerCase() == role.toLowerCase())
+        .map((r) => _serverRoleId(r.id))
+        .firstOrNull;
+    if (roleId == null) {
+      throw ApiException(400, 'There is no role "$role" yet. Make it under Roles & Permissions.');
     }
+    return _api.createStaff(name: name, phone: phone, roleId: roleId);
   }
 
-  Future<void> updateStaffAdmin(int id, {required String status, String? role}) async {
-    if (isApiConnected) {
-      await _api.updateStaff(id, status: status, role: role);
-    }
+  Future<void> updateStaffAdmin(int id, {required String status}) async {
+    if (!enableLiveSync) return;
+    await (status == 'active' ? _api.enableStaff('$id') : _api.disableStaff('$id'));
   }
 
   Future<List<Map<String, dynamic>>> fetchBanquetsAdmin() async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       try {
         return await _api.fetchBanquets(outletId: selectedOutletId);
-      } catch (_) {}
+      } on Exception catch (e) {
+        _tell(_reasonOf(e), isError: true);
+      }
     }
     return const [];
   }
 
-  Future<void> createBanquetAdmin({
+  /// Books an event. Returns why the advance could not be recorded, or null when all is saved.
+  Future<String?> createBanquetAdmin({
     required String customerName,
     String phone = '',
     required String eventDate,
@@ -4550,22 +4770,21 @@ class AppState extends ChangeNotifier {
     double packageAmount = 0,
     double advancePaid = 0,
   }) async {
-    if (isApiConnected) {
-      await _api.createBanquet(
-        outletId: selectedOutletId,
-        customerName: customerName,
-        phone: phone,
-        eventDate: eventDate,
-        hallName: hallName,
-        guestCount: guestCount,
-        packageAmount: packageAmount,
-        advancePaid: advancePaid,
-      );
-    }
+    if (!enableLiveSync) return null;
+    return _api.createBanquet(
+      outletId: selectedOutletId,
+      customerName: customerName,
+      phone: phone,
+      eventDate: eventDate,
+      hallName: hallName,
+      guestCount: guestCount,
+      packageAmount: packageAmount,
+      advancePaid: advancePaid,
+    );
   }
 
   Future<void> updateBanquetStatusAdmin(String id, String status) async {
-    if (isApiConnected) {
+    if (enableLiveSync) {
       await _api.updateBanquetStatus(id, status);
     }
   }
@@ -4619,55 +4838,76 @@ class AppState extends ChangeNotifier {
     if (enableLiveSync && isApiConnected && !billId.startsWith('LOCAL-')) {
       try {
         return await _api.sendBillWhatsApp(
-          billId: billId,
+          orderRef: billId,
           phone: phone,
           customerName: customerName,
-          message: message,
-          googleReviewUrl: googleReviewUrl,
         );
-      } catch (e) {
-        return {'ok': false, 'sent_via_api': false, 'error': e.toString()};
+      } on Exception catch (e) {
+        return {'sent_via_api': false, 'message': _reasonOf(e)};
       }
     }
     return {'ok': false, 'sent_via_api': false, 'whatsapp_configured': false};
   }
 
-  Future<void> updateSettledPaymentMethod(
+  /// A correction of a paid bill. Not queued without internet: it has to be seen that it worked.
+  Future<String?> _correctBill(
     String id,
-    PaymentMethodType newMethod,
+    OrderRecord Function(OrderRecord) local,
+    Future<void> Function(int billId, OrderRecord order) send,
   ) async {
     _stateEpoch++;
     final index = _orders.indexWhere((o) => o.id == id);
-    if (index >= 0) {
-      _orders[index] = _orders[index].copyWith(paymentMethod: newMethod);
-      _lastUpdated = DateTime.now();
+    if (index < 0) return 'This bill is not in the list any more';
+    final before = _orders[index];
+    _orders[index] = local(before);
+    _lastUpdated = DateTime.now();
+    notifyListeners();
+    if (!enableLiveSync) return null;
+    String? refused;
+    try {
+      final billId = before.billId;
+      if (billId == null) {
+        throw const ApiException(400, 'This bill is not on the server yet');
+      }
+      await send(billId, before);
+    } on Exception catch (e) {
+      refused = _reasonOf(e);
+      final at = _orders.indexWhere((o) => o.id == id);
+      if (at >= 0) _orders[at] = before;
       notifyListeners();
     }
-    if (enableLiveSync &&
-        isApiConnected &&
-        !_localToServerId.containsKey(id) &&
-        !id.startsWith('LOCAL-')) {
-      try {
-        await _api.settleBill(id: id, paymentMethod: newMethod);
-        await syncFromApi(silent: true);
-      } catch (_) {}
-    }
+    await syncFromApi(silent: true);
+    return refused;
   }
 
-  Future<void> refundOrder(
+  /// Corrects how a paid bill was paid. Returns null, or why it was refused.
+  Future<String?> updateSettledPaymentMethod(
+    String id,
+    PaymentMethodType newMethod, {
+    String? serverCode,
+  }) =>
+      _correctBill(
+        id,
+        (o) => o.copyWith(paymentMethod: newMethod),
+        (billId, _) => _api.changePaymentMethod(billId, serverCode ?? newMethod.name),
+      );
+
+  Future<String?> updateSettledDiscount(String id, double rupees) =>
+      _correctBill(
+        id,
+        (o) => o.copyWith(
+          discount: rupees,
+          tax: (o.subtotal - rupees).clamp(0.0, double.infinity) * taxRate,
+        ),
+        (billId, _) => _api.changeBillDiscount(billId, rupees),
+      );
+
+  Future<String?> refundOrder(
     String id, {
     String reason = 'Customer refund',
-  }) async {
-    _stateEpoch++;
-    final index = _orders.indexWhere((o) => o.id == id);
-    OrderRecord? target;
-    if (index >= 0) {
-      target = _orders[index];
-      _orders[index] = target.copyWith(
-        isCancelled: true,
-        statusLabel: 'Refunded',
-        kitchenStatus: KitchenStatus.completed,
-      );
+  }) {
+    final target = _orders.where((o) => o.id == id).firstOrNull;
+    if (target != null) {
       _localAuditEvents.insert(
         0,
         OrderAuditEvent(
@@ -4684,31 +4924,25 @@ class AppState extends ChangeNotifier {
           createdAt: DateTime.now(),
         ),
       );
-      _lastUpdated = DateTime.now();
-      notifyListeners();
     }
-    if (enableLiveSync &&
-        isApiConnected &&
-        target != null &&
-        !_localToServerId.containsKey(id) &&
-        !id.startsWith('LOCAL-')) {
-      try {
-        await _api.updateBillItems(
-          id: id,
-          items: target.items,
-          isComplimentary: true,
-          auditEvents: _localAuditEvents.take(1).toList(),
-        );
-        await syncFromApi(silent: true);
-      } catch (_) {}
-    }
+    return _correctBill(
+      id,
+      (o) => o.copyWith(
+        isCancelled: true,
+        statusLabel: 'Refunded',
+        kitchenStatus: KitchenStatus.completed,
+      ),
+      (billId, order) => _api.refundBill(billId, order.total, reason),
+    );
   }
 
+  /// Saves a new order. Throws an ApiException when the server refuses it; without internet it is kept and sent later.
   Future<OrderRecord> placeOrder({
     required String tableName,
     int? tableId,
     required String customerName,
     String? customerPhone,
+    String? customerAddress,
     required OrderType orderType,
     required List<OrderLineItem> items,
     double discountAmount = 0,
@@ -4724,6 +4958,8 @@ class AppState extends ChangeNotifier {
     if (auditEvents.isNotEmpty) {
       _localAuditEvents.insertAll(0, auditEvents);
     }
+    // The same key in the queue: when only the answer got lost, the server does not make the order twice
+    final key = _api.newRequestKey();
     if (enableLiveSync && isApiConnected) {
       try {
         final created = await _api.createOrder(
@@ -4732,26 +4968,25 @@ class AppState extends ChangeNotifier {
           tableId: tableId,
           customerName: customerName,
           customerPhone: customerPhone,
+          customerAddress: customerAddress,
           orderType: orderType,
           items: items,
           discountAmount: discountAmount,
           isComplimentary: isComplimentary,
-          isLoyalty: isLoyalty,
-          taxRate: taxRate,
           guestCount: guestCount,
           action: action,
-          auditEvents: auditEvents,
+          paymentMethod: paymentMethod,
           splitPayments: splitPayments,
+          key: key,
         );
-        if (orderType != OrderType.dineIn &&
-            paymentMethod != null &&
-            paymentMethod != PaymentMethodType.due &&
-            !isComplimentary) {
-          await _api.settleBill(id: created.id, paymentMethod: paymentMethod);
-        }
+        final warning = _api.lastWarning;
+        _api.lastWarning = null;
+        final kept = _keepOrder(created);
         await syncFromApi(silent: true);
-        return resolveOrderWithToken(created);
-      } catch (_) {
+        if (warning != null) _tell(warning, isError: true);
+        return _orders.firstWhere((o) => o.id == kept.id, orElse: () => kept);
+      } catch (e) {
+        if (!_mayRetry(e)) rethrow;
         // Fall through to offline insert + sync queue
       }
     }
@@ -4822,15 +5057,16 @@ class AppState extends ChangeNotifier {
           tableId: tableId,
           customerName: customerName,
           customerPhone: customerPhone,
+          customerAddress: customerAddress,
           orderType: orderType,
           items: items,
           discountAmount: discountAmount,
           isComplimentary: isComplimentary,
-          isLoyalty: isLoyalty,
-          taxRate: taxRate,
           guestCount: guestCount,
           action: action,
-          auditEvents: auditEvents,
+          paymentMethod: paymentMethod,
+          splitPayments: splitPayments,
+          clientKey: key,
         ),
       );
     }
@@ -4858,12 +5094,15 @@ class AppState extends ChangeNotifier {
     List<Map<String, dynamic>> splitPayments = const [],
   }) {
     final seq = 1050 + _orders.length;
-    final idPrefix = useLocalPrefix ? 'LOCAL' : 'ORD';
+    // A used number would lead to the order that had it before (see serverIdOf)
+    final id = useLocalPrefix
+        ? 'LOCAL-${DateTime.now().microsecondsSinceEpoch}'
+        : 'ORD-$seq';
     final tax = isComplimentary
         ? 0.0
         : (subtotal - discount).clamp(0.0, double.infinity) * taxRate;
     final created = OrderRecord(
-      id: '$idPrefix-$seq',
+      id: id,
       billNumber: 'LR-$seq',
       tableName: tableName,
       customerName: customerName,
@@ -4895,6 +5134,7 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _pollTimer?.cancel();
+    _restaurantTimer?.cancel();
     _stopLiveStream();
     super.dispose();
   }
@@ -4947,11 +5187,15 @@ class _PendingMutation {
     this.kitchenStatus,
     this.discountAmount,
     this.isComplimentary,
-    this.isLoyalty,
-    this.taxRate,
     this.guestCount,
     this.action,
     this.auditEvents,
+    this.customerAddress,
+    this.previousItems,
+    this.previousDiscount,
+    this.splitPayments,
+    this.kotIds,
+    this.clientKey,
   });
 
   final _MutationType type;
@@ -4971,11 +5215,20 @@ class _PendingMutation {
   final KitchenStatus? kitchenStatus;
   final double? discountAmount;
   final bool? isComplimentary;
-  final bool? isLoyalty;
-  final double? taxRate;
   final int? guestCount;
   final String? action;
   final List<OrderAuditEvent>? auditEvents;
+  final String? customerAddress;
+  final List<OrderLineItem>? previousItems;
+  final double? previousDiscount;
+  final List<Map<String, dynamic>>? splitPayments;
+  final List<int>? kotIds;
+
+  /// Sent with every try, so the server does the change once
+  final String? clientKey;
+
+  _PendingMutation withChanges(Map<String, dynamic> changes) =>
+      fromJson({...toJson(), ...changes})!;
 
   Map<String, dynamic> toJson() => {
         'type': type.name,
@@ -4996,10 +5249,15 @@ class _PendingMutation {
         if (kitchenStatus != null) 'kitchen_status': kitchenStatus!.name,
         if (discountAmount != null) 'discount_amount': discountAmount,
         if (isComplimentary != null) 'is_complimentary': isComplimentary,
-        if (isLoyalty != null) 'is_loyalty': isLoyalty,
-        if (taxRate != null) 'tax_rate': taxRate,
         if (guestCount != null) 'guest_count': guestCount,
         if (action != null) 'action': action,
+        if (customerAddress != null) 'customer_address': customerAddress,
+        if (previousItems != null)
+          'previous_items': previousItems!.map((i) => i.toJson()).toList(),
+        if (previousDiscount != null) 'previous_discount': previousDiscount,
+        if (splitPayments != null) 'split_payments': splitPayments,
+        if (kotIds != null) 'kot_ids': kotIds,
+        if (clientKey != null) 'client_key': clientKey,
         if (auditEvents != null)
           'audit_events': auditEvents!.map((e) => e.toJson()).toList(),
       };
@@ -5014,15 +5272,18 @@ class _PendingMutation {
     final rawItems = json['items'] as List<dynamic>?;
     final rawKotItems = json['kot_items'] as List<dynamic>?;
     final rawAudits = json['audit_events'] as List<dynamic>?;
+    final rawPrevious = json['previous_items'] as List<dynamic>?;
+    final rawSplits = json['split_payments'] as List<dynamic>?;
+    final rawKots = json['kot_ids'] as List<dynamic>?;
 
     return _PendingMutation(
       type: matched.first,
       localId: json['local_id']?.toString(),
       targetId: json['target_id']?.toString(),
-      outletId: (json['outlet_id'] as num?)?.toInt(),
+      outletId: intOrNull(json['outlet_id']),
       tableZone: json['table_zone']?.toString(),
       tableName: json['table_name']?.toString(),
-      tableId: (json['table_id'] as num?)?.toInt(),
+      tableId: intOrNull(json['table_id']),
       customerName: json['customer_name']?.toString(),
       customerPhone: json['customer_phone']?.toString(),
       orderType: otStr == null
@@ -5052,12 +5313,19 @@ class _PendingMutation {
               (e) => e.name == ksStr,
               orElse: () => KitchenStatus.cooking,
             ),
-      discountAmount: (json['discount_amount'] as num?)?.toDouble(),
+      discountAmount: doubleOrNull(json['discount_amount']),
       isComplimentary: json['is_complimentary'] as bool?,
-      isLoyalty: json['is_loyalty'] as bool?,
-      taxRate: (json['tax_rate'] as num?)?.toDouble(),
-      guestCount: (json['guest_count'] as num?)?.toInt(),
+      guestCount: intOrNull(json['guest_count']),
       action: json['action']?.toString(),
+      customerAddress: json['customer_address']?.toString(),
+      previousItems: rawPrevious
+          ?.whereType<Map<String, dynamic>>()
+          .map(OrderLineItem.fromJson)
+          .toList(),
+      previousDiscount: doubleOrNull(json['previous_discount']),
+      splitPayments: rawSplits?.whereType<Map<String, dynamic>>().toList(),
+      kotIds: rawKots?.map(intOrNull).nonNulls.toList(),
+      clientKey: json['client_key']?.toString(),
       auditEvents: rawAudits
           ?.whereType<Map<String, dynamic>>()
           .map(OrderAuditEvent.fromJson)

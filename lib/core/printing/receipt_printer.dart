@@ -94,11 +94,11 @@ class ReceiptPrinter {
         bluetoothEnabled: m['bluetoothEnabled'] == true,
         btConnectGranted: m['btConnectGranted'] != false,
         btScanGranted: m['btScanGranted'] != false,
-        pairedCount: (m['pairedCount'] as num?)?.toInt() ?? 0,
-        pairedPrinterCount: (m['pairedPrinterCount'] as num?)?.toInt() ?? 0,
+        pairedCount: intOrNull(m['pairedCount']) ?? 0,
+        pairedPrinterCount: intOrNull(m['pairedPrinterCount']) ?? 0,
         usbHostSupported: m['usbHostSupported'] != false,
-        usbCount: (m['usbCount'] as num?)?.toInt() ?? 0,
-        usbPrinterCount: (m['usbPrinterCount'] as num?)?.toInt() ?? 0,
+        usbCount: intOrNull(m['usbCount']) ?? 0,
+        usbPrinterCount: intOrNull(m['usbPrinterCount']) ?? 0,
         usbSummary: (m['usbSummary'] ?? '').toString(),
       );
     } catch (_) {
@@ -161,8 +161,8 @@ class ReceiptPrinter {
             (m) => UsbPrinterDevice(
               deviceName: (m['deviceName'] ?? '').toString(),
               productName: (m['productName'] ?? 'USB Thermal Printer').toString(),
-              vendorId: (m['vendorId'] as num?)?.toInt() ?? 0,
-              productId: (m['productId'] as num?)?.toInt() ?? 0,
+              vendorId: intOrNull(m['vendorId']) ?? 0,
+              productId: intOrNull(m['productId']) ?? 0,
               isPrinter: m['isPrinter'] == true,
             ),
           )
@@ -257,7 +257,7 @@ class ReceiptPrinter {
     for (var i = 0; i < splitList.length; i++) {
       final sp = splitList[i];
       final isSplit = order.splitPayments.isNotEmpty;
-      final partAmt = (sp['amount'] as num?)?.toDouble();
+      final partAmt = doubleOrNull(sp['amount']);
       final partMethod = (sp['method'] ?? '').toString();
       final splitBadge = isSplit
           ? '<div class="sub"><b>TAX INVOICE (SPLIT ${i + 1} OF ${splitList.length})</b></div>'
@@ -466,6 +466,17 @@ ${pagesHtml.join('\n')}
     OrderRecord order, {
     bool openPreviewIfDesktop = false,
   }) async {
+    if (state.enableLiveSync && order.items.isEmpty) {
+      // The lists come without items
+      final overlay = Overlay.maybeOf(context, rootOverlay: true);
+      try {
+        order = await state.loadOrder(order.id, tableName: order.tableName) ??
+            order;
+      } on Exception catch (e) {
+        showAppToastWithOverlay(overlay, AppState.errorText(e), isError: true);
+        return false;
+      }
+    }
     final resolved = state.resolveOrderWithToken(order);
     if (state.paymentQrBase64.trim().isNotEmpty &&
         state.paymentQrEscPosBase64.trim().isEmpty) {
@@ -520,7 +531,10 @@ ${pagesHtml.join('\n')}
       items: resolved.items,
       openPreviewIfDesktop: openPreviewIfDesktop,
     );
-    if (ok && order.kitchenStatus != KitchenStatus.completed) {
+    // On the server the kitchen itself, or the payment, closes the tickets
+    if (ok &&
+        !state.enableLiveSync &&
+        order.kitchenStatus != KitchenStatus.completed) {
       state.updateKitchenStatus(order.id, KitchenStatus.completed);
     }
     return ok;
@@ -699,9 +713,6 @@ ${pagesHtml.join('\n')}
           final backendErr = await state.dispatchBackendPrint(
             jobType: jobType,
             order: order,
-            items: items,
-            kotNumberOverride: kotNumber,
-            modeOverride: 'escpos_tcp',
           );
           if (backendErr == null) {
             showAppToastWithOverlay(
@@ -784,9 +795,6 @@ ${pagesHtml.join('\n')}
       final err = await state.dispatchBackendPrint(
         jobType: jobType,
         order: order,
-        items: items,
-        kotNumberOverride: kotNumber,
-        modeOverride: 'escpos_tcp',
       );
       showAppToastWithOverlay(
         overlay,
@@ -800,9 +808,6 @@ ${pagesHtml.join('\n')}
       final err = await state.dispatchBackendPrint(
         jobType: jobType,
         order: order,
-        items: items,
-        kotNumberOverride: kotNumber,
-        modeOverride: 'windows_spooler',
       );
       showAppToastWithOverlay(
         overlay,
@@ -841,15 +846,16 @@ ${pagesHtml.join('\n')}
         if (state.printerHost.isNotEmpty) {
           return sendNativeTcp();
         }
-        // 5. Fallback: archive on connected backend server (if online) and print via Android PrintManager.
+        // 5. Fallback: the restaurant's printer through the server, else Android PrintManager.
         if (state.isApiConnected) {
-          await state.dispatchBackendPrint(
+          final err = await state.dispatchBackendPrint(
             jobType: jobType,
             order: order,
-            items: items,
-            kotNumberOverride: kotNumber,
-            modeOverride: 'silent_archive',
           );
+          if (err == null) {
+            showAppToastWithOverlay(overlay, '$jobLabel sent to printer');
+            return true;
+          }
         }
         try {
           await _channel.invokeMethod<bool>('printHtml', {
@@ -882,9 +888,6 @@ ${pagesHtml.join('\n')}
         final err = await state.dispatchBackendPrint(
           jobType: jobType,
           order: order,
-          items: items,
-          kotNumberOverride: kotNumber,
-          modeOverride: 'escpos_tcp',
         );
         showAppToastWithOverlay(
           overlay,
@@ -897,9 +900,6 @@ ${pagesHtml.join('\n')}
         final err = await state.dispatchBackendPrint(
           jobType: jobType,
           order: order,
-          items: items,
-          kotNumberOverride: kotNumber,
-          modeOverride: 'silent_archive',
         );
         showAppToastWithOverlay(
           overlay,
@@ -1160,7 +1160,7 @@ ${pagesHtml.join('\n')}
                                       fontWeight: FontWeight.w800),
                                 ),
                                 Text(
-                                  '₹${((order.splitPayments[i]['amount'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)}',
+                                  '₹${(doubleOrNull(order.splitPayments[i]['amount']) ?? 0).toStringAsFixed(2)}',
                                   style: const TextStyle(
                                       fontSize: 16.5,
                                       fontWeight: FontWeight.w900,
@@ -1196,7 +1196,7 @@ ${pagesHtml.join('\n')}
                             () {
                               final sp = order.splitPayments[i];
                               final partAmt =
-                                  (sp['amount'] as num?)?.toDouble() ?? 0.0;
+                                  doubleOrNull(sp['amount']) ?? 0.0;
                               final partMethod =
                                   (sp['method'] ?? 'Cash').toString();
                               final upiUri = BillMath.buildUpiUri(
@@ -1238,7 +1238,7 @@ ${pagesHtml.join('\n')}
                             () {
                               final sp = order.splitPayments[i];
                               final partAmt =
-                                  (sp['amount'] as num?)?.toDouble() ?? 0.0;
+                                  doubleOrNull(sp['amount']) ?? 0.0;
                               final partMethod =
                                   (sp['method'] ?? 'Cash').toString();
                               return Column(
