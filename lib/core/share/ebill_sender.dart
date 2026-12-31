@@ -118,7 +118,7 @@ class EBillSender {
           'tax': order.tax,
           'cgstPercent': cgstPctNum,
           'sgstPercent': sgstPctNum,
-          'roundOff': ro.roundOff,
+          'roundOff': order.roundOff,
           'total': ro.grandTotal,
           'paymentStatus': order.statusLabel.toUpperCase(),
           'paymentMode': order.paymentMethod.label.toUpperCase(),

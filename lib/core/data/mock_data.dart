@@ -361,6 +361,13 @@ class OrderRecord {
     return items;
   }
 
+  /// What the printed lines need to come to the whole rupee; service charge or loyalty points are not rounding.
+  double get roundOff {
+    if (isCancelled || isComplimentary) return 0;
+    final diff = total.roundToDouble() - (subtotal - discount + tax);
+    return diff.abs() <= 0.505 ? double.parse(diff.toStringAsFixed(2)) : 0;
+  }
+
   double get total {
     if (isCancelled || isComplimentary) return 0;
     if (serverTotal != null) return serverTotal!;
@@ -639,6 +646,7 @@ class OrderRecord {
     bool? isCancelled,
     List<Map<String, dynamic>>? splitPayments,
     int? dailyTokenNumber,
+    double? serverTotal,
   }) {
     final sameMoney = subtotal == null &&
         discount == null &&
@@ -673,7 +681,57 @@ class OrderRecord {
       isCancelled: isCancelled ?? this.isCancelled,
       splitPayments: splitPayments ?? this.splitPayments,
       dailyTokenNumber: dailyTokenNumber ?? this.dailyTokenNumber,
-      serverTotal: sameMoney ? serverTotal : null,
+      serverTotal: serverTotal ?? (sameMoney ? this.serverTotal : null),
+    );
+  }
+}
+
+/// How the outlet charges GST and service charge. Same maths as the server's bill (pos-api billRecalcService.js) and
+/// the website (billAmounts.ts); change them together.
+class BillTaxRules {
+  const BillTaxRules({
+    this.cgstPercent = 0,
+    this.sgstPercent = 0,
+    this.isSplit = true,
+    this.gstInclusive = false,
+    this.servicePercent = 0,
+  });
+
+  final double cgstPercent;
+  final double sgstPercent;
+
+  /// CGST and SGST, each rounded to the paisa; otherwise one tax of both together.
+  final bool isSplit;
+
+  /// Menu prices already have the GST in them.
+  final bool gstInclusive;
+  final double servicePercent;
+
+  double get _priceFactor =>
+      gstInclusive ? 1 + (cgstPercent + sgstPercent) / 100 : 1;
+
+  /// An amount at menu prices without its GST: what a bill has as subtotal.
+  double baseOf(double atMenuPrices) => atMenuPrices / _priceFactor;
+  double atMenuPrices(double base) => base * _priceFactor;
+
+  /// A bill of [base]. [discount] is everything taken off it before the tax, in rupees.
+  ({double subtotal, double discount, double tax, double service, double total})
+      amounts(double base, {double discount = 0}) {
+    double round2(double v) => (v * 100).round() / 100;
+    final off = discount.clamp(0.0, base < 0 ? 0.0 : base).toDouble();
+    final taxable = base - off;
+    final tax = isSplit
+        ? round2(taxable * cgstPercent / 100) +
+            round2(taxable * sgstPercent / 100)
+        : round2(taxable * (cgstPercent + sgstPercent) / 100);
+    // On the amount before discounts, and not taxed
+    final service = round2(base * servicePercent / 100);
+    return (
+      subtotal: base,
+      discount: off,
+      tax: tax,
+      service: service,
+      total: round2(taxable + tax + service).roundToDouble(),
     );
   }
 }

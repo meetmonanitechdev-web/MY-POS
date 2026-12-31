@@ -45,6 +45,7 @@ class AppState extends ChangeNotifier {
         _lastUpdated = DateTime.now() {
     _assignDailyTokens();
     _api.onApprovalNeeded = _askManager;
+    _api.taxRules = () => taxRules;
     _api.onSessionEnded = _endSession;
     if (enableLiveSync) {
       auditActionLogs.clear();
@@ -391,6 +392,18 @@ class AppState extends ChangeNotifier {
   double get cgstPercent => cgstRate * 100.0;
   double get sgstPercent => sgstRate * 100.0;
   int get taxPercent => (taxRate * 100).round();
+
+  /// CGST and SGST; other countries have one tax, kept here as two halves.
+  bool isTaxSplit = true;
+
+  /// Works out every amount of a bill the way the server does.
+  BillTaxRules get taxRules => BillTaxRules(
+        cgstPercent: cgstPercent,
+        sgstPercent: sgstPercent,
+        isSplit: isTaxSplit,
+        gstInclusive: gstInclusivePricing,
+        servicePercent: serviceChargeEnabled ? serviceChargePercent : 0,
+      );
   PrinterDriverMode printerDriverMode = PrinterDriverMode.silentAuto;
   String printerBtName = '';
   String printerBtAddress = '';
@@ -907,11 +920,15 @@ class AppState extends ChangeNotifier {
     var c = doubleOrNull(t['cgst_percentage']);
     var s = doubleOrNull(t['sgst_percentage']);
     final whole = doubleOrNull(t['tax_percentage']) ?? 0;
-    if ((c ?? 0) + (s ?? 0) <= 0 && whole > 0) c = s = whole / 2;
+    final type = '${t['tax_type'] ?? ''}'.trim();
+    isTaxSplit = type.isEmpty || type == 'split';
+    if (!isTaxSplit || (type.isEmpty && (c ?? 0) + (s ?? 0) <= 0 && whole > 0)) {
+      c = s = whole / 2;
+    }
     if (c != null && s != null) {
-      cgstRate = (c / 100.0).clamp(0.0, 0.15);
-      sgstRate = (s / 100.0).clamp(0.0, 0.15);
-      taxRate = (cgstRate + sgstRate).clamp(0.0, 0.30);
+      cgstRate = (c / 100.0).clamp(0.0, 0.5);
+      sgstRate = (s / 100.0).clamp(0.0, 0.5);
+      taxRate = cgstRate + sgstRate;
       unawaited(PrefsStorage.setString('cgst_rate', '$cgstRate'));
       unawaited(PrefsStorage.setString('sgst_rate', '$sgstRate'));
       unawaited(PrefsStorage.setString('tax_rate', '$taxRate'));
@@ -921,6 +938,8 @@ class AppState extends ChangeNotifier {
     serviceChargeEnabled = on('service_charge_enabled');
     serviceChargePercent =
         doubleOrNull(t['service_charge_percentage']) ?? serviceChargePercent;
+    // The amounts must also be right after a restart without internet
+    unawaited(PrefsStorage.setString('tax_settings_json', jsonEncode(t)));
   }
 
   AuditActionRecord _auditRecordOf(Map<String, dynamic> r) {
@@ -1902,8 +1921,7 @@ class AppState extends ChangeNotifier {
                   !match.isComplimentary &&
                   taxRate > 0 &&
                   match.subtotal > 0)
-              ? (match.subtotal - match.discount).clamp(0.0, double.infinity) *
-                  (1.0 + taxRate)
+              ? taxRules.amounts(match.subtotal, discount: match.discount).total
               : match.total;
           return TableOption(
             id: t.id,
@@ -2277,6 +2295,7 @@ class AppState extends ChangeNotifier {
         PrefsStorage.getString('device_id'),
         PrefsStorage.getString('google_review_url'),
         PrefsStorage.getString('error_logs'),
+        PrefsStorage.getString('tax_settings_json'),
       ]);
       if (_disposed) return;
 
@@ -2339,6 +2358,11 @@ class AppState extends ChangeNotifier {
       }
       if (prefs[5] != null) soundEnabled = prefs[5] != 'false';
       if (prefs[6] != null) showMenuPrices = prefs[6] != 'false';
+      if ((prefs[45] ?? '').isNotEmpty) {
+        try {
+          _useTaxSettings(jsonDecode(prefs[45]!) as Map<String, dynamic>);
+        } catch (_) {}
+      }
       final parsedTax = double.tryParse(prefs[7] ?? '');
       if (parsedTax != null && parsedTax >= 0 && parsedTax <= 0.30) {
         taxRate = parsedTax;
@@ -2813,6 +2837,7 @@ class AppState extends ChangeNotifier {
 
   void _pushTaxRates() {
     final cgst = cgstRate * 100.0, sgst = sgstRate * 100.0;
+    isTaxSplit = true;
     final outletId = selectedOutletId;
     if (outletId <= 0) return;
     _push(() => _api.updateTaxSettings(outletId, {
@@ -3528,6 +3553,7 @@ class AppState extends ChangeNotifier {
     _stateEpoch++;
 
     final qr = _pendingQrOrders.removeAt(index);
+    final bill = taxRules.amounts(taxRules.baseOf(qr.amount));
     _orders.insert(
       0,
       OrderRecord(
@@ -3540,9 +3566,10 @@ class AppState extends ChangeNotifier {
         statusLabel: 'Preparing',
         paymentMethod: PaymentMethodType.upi,
         itemsCount: 1,
-        subtotal: qr.amount,
+        subtotal: bill.subtotal,
         discount: 0,
-        tax: qr.amount * taxRate,
+        tax: bill.tax,
+        serverTotal: bill.total,
         createdAt: DateTime.now(),
         items: [
           OrderLineItem(
@@ -3558,7 +3585,7 @@ class AppState extends ChangeNotifier {
     _syncTableLocal(
       tableName: qr.tableName,
       status: 'running_kot',
-      runningBill: qr.amount,
+      runningBill: bill.total,
       activeOrderId: qr.id,
     );
     _enqueueOrSpeakKitchenAlert('New Q R order for ${qr.tableName}');
@@ -3642,11 +3669,16 @@ class AppState extends ChangeNotifier {
     final index = _orders.indexWhere((o) => o.id == id);
     final before = index >= 0 ? _orders[index] : null;
     if (before != null) {
+      final bill = discountAmount == null
+          ? null
+          : taxRules.amounts(before.subtotal, discount: discountAmount);
       _orders[index] = before.copyWith(
         bucket: isDue ? BillBucket.hold : BillBucket.settled,
         statusLabel: isDue ? 'Due' : 'Settled',
         paymentMethod: chosenMethod,
         discount: discountAmount,
+        tax: bill?.tax,
+        serverTotal: bill?.total,
         splitPayments: splitPayments,
       );
       _syncTableLocal(
@@ -3908,11 +3940,12 @@ class AppState extends ChangeNotifier {
     }
     final cleanItems = updatedItems.where((i) => i.quantity > 0).toList();
     final cleanKotItems = kotItems.where((i) => i.quantity > 0).toList();
-    final newSubtotal = cleanItems.fold<double>(0, (s, i) => s + i.lineTotal);
     final disc = discountAmount ?? 0.0;
     final comp = isComplimentary ?? false;
-    final newTax =
-        comp ? 0.0 : (newSubtotal - disc).clamp(0.0, double.infinity) * taxRate;
+    final bill = taxRules.amounts(
+      taxRules.baseOf(cleanItems.fold<double>(0, (s, i) => s + i.lineTotal)),
+      discount: disc,
+    );
     final newCount = cleanItems.fold<int>(0, (s, i) => s + i.quantity);
     final kotFlag =
         (action == 'kot' || action == 'kot_print') ? true : null;
@@ -3968,9 +4001,10 @@ class AppState extends ChangeNotifier {
         kitchenStatus:
             isNewKotDispatch ? KitchenStatus.newOrder : prev.kitchenStatus,
         itemsCount: newCount,
-        subtotal: newSubtotal,
+        subtotal: bill.subtotal,
         discount: discountAmount ?? prev.discount,
-        tax: newTax,
+        tax: comp ? 0.0 : bill.tax,
+        serverTotal: bill.total,
         isComplimentary: isComplimentary ?? prev.isComplimentary,
         isLoyalty: isLoyalty ?? prev.isLoyalty,
         customerName: customerName,
@@ -4895,10 +4929,14 @@ class AppState extends ChangeNotifier {
   Future<String?> updateSettledDiscount(String id, double rupees) =>
       _correctBill(
         id,
-        (o) => o.copyWith(
-          discount: rupees,
-          tax: (o.subtotal - rupees).clamp(0.0, double.infinity) * taxRate,
-        ),
+        (o) {
+          final bill = taxRules.amounts(o.subtotal, discount: rupees);
+          return o.copyWith(
+            discount: rupees,
+            tax: bill.tax,
+            serverTotal: bill.total,
+          );
+        },
         (billId, _) => _api.changeBillDiscount(billId, rupees),
       );
 
@@ -5098,9 +5136,7 @@ class AppState extends ChangeNotifier {
     final id = useLocalPrefix
         ? 'LOCAL-${DateTime.now().microsecondsSinceEpoch}'
         : 'ORD-$seq';
-    final tax = isComplimentary
-        ? 0.0
-        : (subtotal - discount).clamp(0.0, double.infinity) * taxRate;
+    final bill = taxRules.amounts(taxRules.baseOf(subtotal), discount: discount);
     final created = OrderRecord(
       id: id,
       billNumber: 'LR-$seq',
@@ -5112,9 +5148,10 @@ class AppState extends ChangeNotifier {
       statusLabel: statusLabel,
       paymentMethod: paymentMethod,
       itemsCount: itemsCount,
-      subtotal: subtotal,
+      subtotal: bill.subtotal,
       discount: discount,
-      tax: tax,
+      tax: isComplimentary ? 0.0 : bill.tax,
+      serverTotal: bill.total,
       createdAt: DateTime.now(),
       items: items,
       kotItems: kotBatches.isNotEmpty ? kotBatches.last.items : const [],

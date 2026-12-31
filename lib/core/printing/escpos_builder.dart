@@ -387,10 +387,10 @@ class EscPosBuilder {
     }
 
     final ro = BillMath.roundOffPaise(order.total);
-    final roSign = ro.roundOff >= 0 ? '+' : '-';
+    final roSign = order.roundOff >= 0 ? '+' : '-';
     _addLine(
       out,
-      _padLR('ROUND OFF', '${roSign}Rs.${ro.roundOff.abs().toStringAsFixed(2)}', cols),
+      _padLR('ROUND OFF', '${roSign}Rs.${order.roundOff.abs().toStringAsFixed(2)}', cols),
     );
 
     _addLine(out, '=' * cols);

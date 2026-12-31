@@ -243,9 +243,9 @@ class ReceiptPrinter {
         : '';
 
     final ro = BillMath.roundOffPaise(order.total);
-    final roSign = ro.roundOff >= 0 ? '+' : '-';
+    final roSign = order.roundOff >= 0 ? '+' : '-';
     final roundOffRow =
-        '<tr><td>ROUND OFF</td><td class="r">$roSign₹${ro.roundOff.abs().toStringAsFixed(2)}</td></tr>';
+        '<tr><td>ROUND OFF</td><td class="r">$roSign₹${order.roundOff.abs().toStringAsFixed(2)}</td></tr>';
 
     final loyaltyTag =
         order.isLoyalty ? '<div class="badge">LOYALTY MEMBER</div>' : '';
@@ -1128,13 +1128,13 @@ ${pagesHtml.join('\n')}
                       _previewRow('SGST ($sgstPct%)', '₹${sgst.toStringAsFixed(2)}'),
                       () {
                         final ro = BillMath.roundOffPaise(order.total);
-                        final roSign = ro.roundOff >= 0 ? '+' : '-';
+                        final roSign = order.roundOff >= 0 ? '+' : '-';
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             _previewRow(
                               'Round Off',
-                              '$roSign₹${ro.roundOff.abs().toStringAsFixed(2)}',
+                              '$roSign₹${order.roundOff.abs().toStringAsFixed(2)}',
                             ),
                             const Divider(height: 10),
                             _previewRow(

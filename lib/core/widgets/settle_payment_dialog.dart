@@ -23,9 +23,7 @@ Future<bool> showSettlePaymentDialog(
 
   if (confirmed == null) return false;
   // The dialog takes the discount off the total, the bill takes it off before the tax
-  final extra = order.total > 0
-      ? confirmed.extraDisc * (order.subtotal - order.discount) / order.total
-      : 0.0;
+  final extra = confirmed.extraDisc / (1 + state.taxRate);
   final refused = await state.settleOrder(
     order.id,
     paymentMethod: confirmed.method,

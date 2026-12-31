@@ -921,6 +921,9 @@ class LiveRestroApi {
   Future<String?> Function(String permissionCode, String message)?
       onApprovalNeeded;
 
+  /// How the outlet charges tax, for orders that have no bill yet.
+  BillTaxRules Function() taxRules = () => const BillTaxRules();
+
   /// The login is over (7 days without use, account switched off, signed in elsewhere).
   void Function(String message)? onSessionEnded;
 
@@ -1751,10 +1754,30 @@ class LiveRestroApi {
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   }
 
+  /// What the running order of a table comes to (its `order_total` is at menu prices, without discount and tax);
+  /// null when it has no items.
+  ({double subtotal, double discount, double tax, double service, double total})?
+      _amountsOfTable(Map<String, dynamic> t) {
+    final items = doubleOrNull(t['order_total']) ?? 0;
+    if (items <= 0) return null;
+    final rules = taxRules();
+    final base = rules.baseOf(items);
+    final typed = doubleOrNull(t['discount_amount']) ?? 0;
+    // More than 100 percent can only be rupees saved with the wrong type
+    final discount = t['discount_type'] == 'percentage' && typed <= 100
+        ? base * typed / 100
+        : typed;
+    final loyalty = intOrNull(t['bill_id']) == null
+        ? 0.0
+        : doubleOrNull(t['loyalty_discount']) ?? 0;
+    final bogo = rules.baseOf(doubleOrNull(t['bogo_discount']) ?? 0);
+    return rules.amounts(base, discount: discount + loyalty + bogo);
+  }
+
   /// The running order of a row of the table list.
   Map<String, dynamic> _orderOfTable(Map<String, dynamic> t) {
-    final orderTotal = doubleOrNull(t['order_total']) ?? 0;
-    final total = orderTotal > 0 ? orderTotal : doubleOrNull(t['running_bill']);
+    final bill = _amountsOfTable(t);
+    final total = bill?.total ?? doubleOrNull(t['running_bill']);
     return {
       'order_id': t['order_id'],
       'bill_id': t['bill_id'],
@@ -1764,10 +1787,16 @@ class LiveRestroApi {
       'order_status': t['order_status'],
       'status': 'open',
       'total_amount': total ?? 0,
-      'discount_type': t['discount_type'],
-      'discount_amount': t['discount_amount'],
-      'cgst': t['cgst'],
-      'sgst': t['sgst'],
+      if (bill == null) ...{
+        'discount_type': t['discount_type'],
+        'discount_amount': t['discount_amount'],
+        'cgst': t['cgst'],
+        'sgst': t['sgst'],
+      } else ...{
+        'subtotal': bill.subtotal,
+        'discount_amount': bill.discount,
+        'tax': bill.tax,
+      },
       'created_at': t['order_created_at'],
       'split_payments': _shares(t['bill_split'], total ?? 0),
     };
@@ -1960,7 +1989,15 @@ class LiveRestroApi {
                   .trim()
                   .toLowerCase() !=
               'maintenance')
-          .map((raw) => TableOption.fromJson(raw, fromStaffTables: true))
+          .map((raw) {
+            final total = _amountsOfTable(raw)?.total;
+            return TableOption.fromJson(
+              total == null
+                  ? raw
+                  : {...raw, 'order_total': total, 'running_bill': total},
+              fromStaffTables: true,
+            );
+          })
           .toList()
         ..sort((a, b) => a.displayOrder.compareTo(b.displayOrder));
     }
@@ -2070,11 +2107,23 @@ class LiveRestroApi {
     }
     final rec = OrderRecord.fromJson(json);
     if (rec.id.isEmpty) return null;
-    if (hasBill || rec.subtotal <= 0) return rec;
-    // Before there is a bill the server's tax does not know the saved discount
+    final itemsTotal = rec.items.fold<double>(0, (s, i) => s + i.lineTotal);
+    if (hasBill || itemsTotal <= 0) return rec;
+    // Before there is a bill the server adds the tax also to prices that have it, and does not know the discount
+    final rules = taxRules();
+    final typed = doubleOrNull(json['discount_amount']) ?? 0;
+    final base = rules.baseOf(itemsTotal);
+    final bill = rules.amounts(
+      base,
+      discount: json['discount_type'] == 'percentage' && typed <= 100
+          ? base * typed / 100
+          : typed,
+    );
     return rec.copyWith(
-      tax: rec.tax *
-          ((rec.subtotal - rec.discount) / rec.subtotal).clamp(0.0, 1.0),
+      subtotal: bill.subtotal,
+      discount: bill.discount,
+      tax: bill.tax,
+      serverTotal: bill.total,
     );
   }
 
@@ -2248,7 +2297,8 @@ class LiveRestroApi {
             ],
           if (isComplimentary) 'waived_off_reason': 'Complimentary Order',
           'discount_type': discountAmount > 0 ? 'flat' : null,
-          'discount_amount': _money(discountAmount),
+          // This call alone takes the discount off the menu prices, before it takes the GST out of them
+          'discount_amount': _money(taxRules().atMenuPrices(discountAmount)),
           'skip_printing': action == 'ebill',
           'items': payloadItems,
         },
@@ -2472,7 +2522,8 @@ class LiveRestroApi {
     var paid = doubleOrNull(order['amount_paid']) ?? 0;
     final typed = doubleOrNull(order['discount']) ?? 0;
     final savedDiscount = order['discount_type'] == 'percentage'
-        ? (doubleOrNull(order['bill_subtotal'] ?? order['subtotal']) ?? 0) *
+        ? (doubleOrNull(order['bill_subtotal']) ??
+                taxRules().baseOf(doubleOrNull(order['subtotal']) ?? 0)) *
             typed /
             100
         : typed;

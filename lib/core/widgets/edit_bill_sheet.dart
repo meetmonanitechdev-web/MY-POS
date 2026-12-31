@@ -303,11 +303,14 @@ class _EditBillSheetState extends State<_EditBillSheet> {
     final currentItems = _mergedItems();
     final totalQty = currentItems.fold<int>(0, (s, i) => s + i.quantity);
     final subtotal = currentItems.fold<double>(0, (s, i) => s + i.lineTotal);
-    final double taxable =
-        (subtotal - widget.order.discount).clamp(0.0, double.infinity).toDouble();
-    final tax = widget.order.isComplimentary ? 0.0 : taxable * state.taxRate;
-    final double updatedTotal =
-        widget.order.isComplimentary ? 0.0 : taxable + tax;
+    final double updatedTotal = widget.order.isComplimentary
+        ? 0.0
+        : state.taxRules
+            .amounts(
+              state.taxRules.baseOf(subtotal),
+              discount: widget.order.discount,
+            )
+            .total;
 
     return DraggableScrollableSheet(
       expand: false,

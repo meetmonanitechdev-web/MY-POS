@@ -1859,6 +1859,7 @@ class _ExpandableTotalBreakdownState extends State<_ExpandableTotalBreakdown> {
         ? widget.tax * (appState.cgstRate / totalRate)
         : widget.tax / 2;
     final sgst = widget.tax - cgst;
+    final servicePct = appState.taxRules.servicePercent;
     final cgstPct = appState.cgstPercent.toStringAsFixed(1);
     final sgstPct = appState.sgstPercent.toStringAsFixed(1);
 
@@ -1945,6 +1946,11 @@ class _ExpandableTotalBreakdownState extends State<_ExpandableTotalBreakdown> {
                   ),
                 _BreakdownLine('CGST ($cgstPct%)', widget.formatCurrency(cgst)),
                 _BreakdownLine('SGST ($sgstPct%)', widget.formatCurrency(sgst)),
+                if (servicePct > 0)
+                  _BreakdownLine(
+                    'Service Charge (${servicePct.toStringAsFixed(1)}%)',
+                    widget.formatCurrency(widget.subtotal * servicePct / 100),
+                  ),
                 const Divider(height: 10),
                 _BreakdownLine(
                   'Total Amount',

@@ -724,8 +724,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     return _cartSignature() != _savedSignature;
   }
 
-  double get _subtotal =>
-      _allCartItems.fold<double>(0, (s, i) => s + i.lineTotal);
+  /// Without GST, also where the menu prices have it in them: discounts come off this, as on the bill.
+  double get _subtotal => AppStateScope.of(context).taxRules.baseOf(
+      _allCartItems.fold<double>(0, (s, i) => s + i.lineTotal));
 
   double get _bogoDiscount {
     if (!_hasBogo || _selectedBogoOfferId == null) return 0.0;
@@ -733,7 +734,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     final menuNamesById = {for (final m in state.menuItems) m.id: m.name};
     for (final rule in state.bogoOffers) {
       if (rule.id == _selectedBogoOfferId && rule.enabled && rule.runningNow) {
-        return rule.evaluateForCart(_allCartItems, menuNamesById).discount;
+        return state.taxRules.baseOf(
+            rule.evaluateForCart(_allCartItems, menuNamesById).discount);
       }
     }
     return 0.0;
@@ -777,16 +779,13 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     }
   }
 
-  double _taxFor(AppState state) {
-    if (_isComplimentary) return 0.0;
-    final taxable = (_subtotal - _effectiveDiscount).clamp(0.0, double.infinity);
-    return taxable * state.taxRate;
-  }
+  double _taxFor(AppState state) => _isComplimentary
+      ? 0.0
+      : state.taxRules.amounts(_subtotal, discount: _effectiveDiscount).tax;
 
   double _totalFor(AppState state) => _isComplimentary
       ? 0.0
-      : (_subtotal - _effectiveDiscount + _taxFor(state))
-          .clamp(0.0, double.infinity);
+      : state.taxRules.amounts(_subtotal, discount: _effectiveDiscount).total;
 
   int get _itemsCount =>
       _allCartItems.fold<int>(0, (s, i) => s + i.quantity);
