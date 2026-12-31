@@ -181,7 +181,10 @@ class _KitchenScreenState extends State<KitchenScreen> {
     final state = AppStateScope.of(context);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final orders = state.allOrders.where((o) {
+    final kdsSource = (state.enableLiveSync && state.liveKdsTickets.isNotEmpty)
+        ? state.liveKdsTickets
+        : state.allOrders;
+    final orders = kdsSource.where((o) {
       if (o.isCancelled || o.bucket == BillBucket.hold) return false;
       // Only saved, not sent to the kitchen
       if (state.enableLiveSync && o.kotItems.isEmpty) return false;
@@ -848,7 +851,7 @@ class _KitchenScreenState extends State<KitchenScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    '${item.quantity}x ${item.name}',
+                                    '${item.quantity}x ${item.name.trim()}',
                                     style: TextStyle(
                                       fontWeight: FontWeight.w600,
                                       fontSize: 13.5,

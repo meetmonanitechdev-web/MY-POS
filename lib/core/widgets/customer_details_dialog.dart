@@ -135,8 +135,18 @@ class _CustomerDetailsDialogState extends State<_CustomerDetailsDialog> {
   void _submit({String? channel}) {
     final phone = _digitsOnly(_phoneCtrl.text);
     final name = _nameCtrl.text.trim();
-    if (widget.showSendChannels && phone.length < 10) {
+    if (phone.isEmpty) {
+      setState(() => _error = 'Mobile number is required (10 digits).');
+      return;
+    }
+    if (phone.length != 10) {
       setState(() => _error = 'Enter a valid 10-digit mobile number.');
+      return;
+    }
+    if (!RegExp(r'^[6-9]').hasMatch(phone)) {
+      setState(
+        () => _error = 'Mobile number must start with 6, 7, 8, or 9.',
+      );
       return;
     }
     Navigator.of(context).pop(

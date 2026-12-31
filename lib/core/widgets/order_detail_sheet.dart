@@ -544,12 +544,35 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                       ),
                     ],
                     const SizedBox(height: 4),
-                    _AmountRow(
-                      label: 'Tax',
-                      value: state.formatCurrency(
-                        order.tax,
-                        respectHide: false,
-                      ),
+                    Builder(
+                      builder: (_) {
+                        final totalRate = state.cgstRate + state.sgstRate;
+                        final cgst = totalRate > 0
+                            ? order.tax * (state.cgstRate / totalRate)
+                            : order.tax / 2;
+                        final sgst = order.tax - cgst;
+                        final cgstPct = state.cgstPercent.toStringAsFixed(1);
+                        final sgstPct = state.sgstPercent.toStringAsFixed(1);
+                        return Column(
+                          children: [
+                            _AmountRow(
+                              label: 'CGST ($cgstPct%)',
+                              value: state.formatCurrency(
+                                cgst,
+                                respectHide: false,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            _AmountRow(
+                              label: 'SGST ($sgstPct%)',
+                              value: state.formatCurrency(
+                                sgst,
+                                respectHide: false,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                     const Divider(height: 16),
                     _AmountRow(

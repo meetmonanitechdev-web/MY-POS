@@ -80,14 +80,14 @@ void main() {
     await tester.tap(find.text('Pickup').first);
     await tester.pumpAndSettle();
     expect(find.text('Customer Name'), findsOneWidget);
-    expect(find.text('Phone Number'), findsOneWidget);
+    expect(find.text('Phone Number *'), findsOneWidget);
 
     await tester.enterText(
       find.widgetWithText(TextField, 'Customer Name'),
       'Meet Test',
     );
     await tester.enterText(
-      find.widgetWithText(TextField, 'Phone Number'),
+      find.widgetWithText(TextField, 'Phone Number *'),
       '9999988888',
     );
 
@@ -924,6 +924,15 @@ void main() {
       isNull,
     );
 
+    // Submitting Delivery without a 10-digit mobile number is blocked
+    await tester.tap(find.widgetWithText(FilledButton, 'Save & Print').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Table View'), findsNothing);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Phone *').last,
+      '9876543210',
+    );
     await tester.tap(find.widgetWithText(FilledButton, 'Save & Print').last);
     await tester.pumpAndSettle();
     expect(find.text('Table View'), findsOneWidget);
@@ -1071,7 +1080,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cart').last);
     await tester.pumpAndSettle();
-    expect(find.textContaining('GST (12%)'), findsOneWidget);
+    expect(find.textContaining('CGST (6.0%)'), findsOneWidget);
+    expect(find.textContaining('SGST (6.0%)'), findsOneWidget);
 
     // Tap Loyalty checkbox -> Loyalty Program dialog
     await tester.tap(find.text('Loyalty'));
@@ -1088,7 +1098,7 @@ void main() {
 
     await tester.tap(find.text('Bills'));
     await tester.pumpAndSettle();
-    expect(find.text('Riya Shah • Dine-In • 1 items'), findsOneWidget);
+    expect(find.text('Riya Shah • Dine-In • 1 item'), findsOneWidget);
     expect(find.text('Loyalty'), findsWidgets);
   });
 

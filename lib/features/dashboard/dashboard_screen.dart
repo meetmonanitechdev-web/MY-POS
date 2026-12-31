@@ -237,7 +237,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                           const SizedBox(width: 4),
                           Flexible(
                             child: Text(
-                              'Advance Filter',
+                              'Filters',
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 11.5,

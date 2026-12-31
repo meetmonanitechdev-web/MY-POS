@@ -299,7 +299,7 @@ class TableViewSection extends StatelessWidget {
                                       onTap: () => onOpenTable(table),
                                       borderRadius: BorderRadius.circular(8),
                                       child: CustomPaint(
-                                        painter: isAvailable
+                                        foregroundPainter: isAvailable
                                             ? const _DashedBorderPainter(
                                                 color: Color(0xFFBBBBBB),
                                                 strokeWidth: 1.5,

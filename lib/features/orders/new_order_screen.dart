@@ -948,6 +948,58 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     final tableId = _orderType == OrderType.dineIn ? _selectedTable?.id : null;
     final enteredName = _customerNameCtrl.text.trim();
     final enteredPhone = _customerPhoneCtrl.text.trim();
+    final phoneDigits = enteredPhone.replaceAll(RegExp(r'\D'), '');
+    final phoneRequired = _showInlineCustomer ||
+        _orderType == OrderType.delivery ||
+        (_orderType == OrderType.pickup && state.customerDetailsPickup);
+    if (action != 'hold' && action != 'kot' && action != 'kot_print') {
+      if (phoneRequired && phoneDigits.length != 10) {
+        if (mounted) {
+          setState(() => _submitting = false);
+          showAppToast(
+            context,
+            phoneDigits.isEmpty
+                ? 'Customer mobile number is required (10 digits).'
+                : 'Customer mobile number must be exactly 10 digits.',
+            isError: true,
+          );
+        }
+        return;
+      }
+      if (phoneRequired && !RegExp(r'^[6-9]').hasMatch(phoneDigits)) {
+        if (mounted) {
+          setState(() => _submitting = false);
+          showAppToast(
+            context,
+            'Mobile number must start with 6, 7, 8, or 9.',
+            isError: true,
+          );
+        }
+        return;
+      }
+      if (phoneDigits.isNotEmpty && phoneDigits.length != 10) {
+        if (mounted) {
+          setState(() => _submitting = false);
+          showAppToast(
+            context,
+            'Customer mobile number must be exactly 10 digits.',
+            isError: true,
+          );
+        }
+        return;
+      }
+      if (phoneDigits.isNotEmpty && !RegExp(r'^[6-9]').hasMatch(phoneDigits)) {
+        if (mounted) {
+          setState(() => _submitting = false);
+          showAppToast(
+            context,
+            'Mobile number must start with 6, 7, 8, or 9.',
+            isError: true,
+          );
+        }
+        return;
+      }
+    }
     final custName = enteredName.isNotEmpty
         ? enteredName
         : (_hasLoyalty ? 'Loyalty Member' : 'Walk-in Guest');
@@ -1558,7 +1610,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
                       LengthLimitingTextInputFormatter(10),
                     ],
                     decoration: const InputDecoration(
-                      labelText: 'Phone Number',
+                      labelText: 'Phone Number *',
                       counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
@@ -1766,8 +1818,30 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       onOpenCustomerLookup: () =>
           _promptCustomerLookup(onAfter: onLocalStateChanged),
       showInlineCustomer: _showInlineCustomer,
-      onToggleInlineCustomer: () =>
-          refreshBoth(() => _showInlineCustomer = !_showInlineCustomer),
+      onToggleInlineCustomer: () {
+        if (_showInlineCustomer) {
+          final digits = _customerPhoneCtrl.text.replaceAll(RegExp(r'\D'), '');
+          if (digits.length != 10) {
+            showAppToast(
+              context,
+              digits.isEmpty
+                  ? 'Mobile number is required (10 digits).'
+                  : 'Mobile number must be exactly 10 digits.',
+              isError: true,
+            );
+            return;
+          }
+          if (!RegExp(r'^[6-9]').hasMatch(digits)) {
+            showAppToast(
+              context,
+              'Mobile number must start with 6, 7, 8, or 9.',
+              isError: true,
+            );
+            return;
+          }
+        }
+        refreshBoth(() => _showInlineCustomer = !_showInlineCustomer);
+      },
       onOpenPeopleModal: () async {
         final val =
             await showPeopleOnTableModal(context, initialCount: _guestCount);

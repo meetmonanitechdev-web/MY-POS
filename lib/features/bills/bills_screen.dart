@@ -220,7 +220,7 @@ class _BillsList extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '${order.customerName} • ${order.orderType.label} • ${order.itemsCount} items',
+                    '${order.customerName} • ${order.orderType.label} • ${order.itemsCount} ${order.itemsCount == 1 ? 'item' : 'items'}',
                     style: const TextStyle(
                       fontSize: 13,
                       color: Color(0xFF4B5563),

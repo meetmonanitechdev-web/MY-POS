@@ -49,7 +49,7 @@ class ApiEndpointConfig {
     this.outletsFallback = '/api/v1/outlets/linked-with-details',
     this.dashboardSummary = '/api/v1/admin/dashboard/today-summary',
     this.dashboardKpis = '/api/v1/admin/dashboard/kpis',
-    this.dashboardRevenue = '/api/v1/admin/dashboard/revenue',
+    this.dashboardRevenue = '/api/v1/reports/date-range',
     this.dashboardTableAnalytics = '/api/v1/dashboard/table-analytics',
     this.masterDashboardMetrics = '/api/v1/master-dashboard/metrics',
     this.paymentBreakdown = '/api/v1/reports/payment-breakdown',
@@ -65,8 +65,8 @@ class ApiEndpointConfig {
     this.billSilentPrint = '/api/v1/bills/{billId}/silent-print',
     this.menuItems = '/api/v1/menu/items',
     this.menuCategories = '/api/v1/menu/categories',
-    this.tables = '/api/v1/tables',
-    this.zones = '/api/v1/zones',
+    this.tables = '/api/v1/admin/tables',
+    this.zones = '/api/v1/admin/zones',
     this.kitchenDisplay = '/api/v1/kitchen/display',
     this.kitchenStatus = '/api/v1/kitchen/{kotId}/status',
     this.kitchenSilentPrint = '/api/v1/kitchen/silent-print',
@@ -903,11 +903,21 @@ class LiveRestroApi {
               'API_URL',
               defaultValue: 'https://pos.liverestro.com',
             ),
+        _hasCustomClient = client != null,
         _client = client ?? http.Client(),
         endpoints = endpoints ?? const ApiEndpointConfig();
 
   String baseUrl;
-  final http.Client _client;
+  final bool _hasCustomClient;
+  http.Client _client;
+
+  void _resetClient() {
+    if (_hasCustomClient) return;
+    try {
+      _client.close();
+    } catch (_) {}
+    _client = http.Client();
+  }
   ApiEndpointConfig endpoints;
   String authToken;
   String refreshToken;
@@ -1119,6 +1129,9 @@ class LiveRestroApi {
     Map<String, String>? query,
     Map<String, dynamic>? body,
     bool retryAuth = true,
+    bool retryOnTimeout = false,
+    bool isRetry = false,
+    Duration? timeout,
     String? idempotencyKey,
     String? stepUpToken,
   }) async {
@@ -1135,23 +1148,62 @@ class LiveRestroApi {
       headers['Authorization-StepUp'] = 'Bearer $stepUpToken';
     }
 
+    final effGetTimeout = timeout ?? _timeout;
+    final effWriteTimeout = timeout ?? _writeTimeout;
     Future<http.Response> send() => switch (method) {
-          'GET' => _client.get(uri, headers: headers).timeout(_timeout),
+          'GET' => _client.get(uri, headers: headers).timeout(effGetTimeout),
           'POST' => _client
               .post(uri, headers: headers, body: encodedBody)
-              .timeout(_writeTimeout),
+              .timeout(effWriteTimeout),
           'PUT' => _client
               .put(uri, headers: headers, body: encodedBody)
-              .timeout(_writeTimeout),
+              .timeout(effWriteTimeout),
           'PATCH' => _client
               .patch(uri, headers: headers, body: encodedBody)
-              .timeout(_writeTimeout),
+              .timeout(effWriteTimeout),
           'DELETE' => _client
               .delete(uri, headers: headers, body: encodedBody)
-              .timeout(_writeTimeout),
+              .timeout(effWriteTimeout),
           _ => throw UnsupportedError('HTTP method $method not supported'),
         };
-    final resp = await send();
+    final http.Response resp;
+    try {
+      resp = await send();
+    } on TimeoutException {
+      if (!isRetry && (retryOnTimeout || method == 'GET')) {
+        _resetClient();
+        return _requestJson(
+          method,
+          path,
+          query: query,
+          body: body,
+          retryAuth: retryAuth,
+          retryOnTimeout: false,
+          isRetry: true,
+          timeout: timeout,
+          idempotencyKey: effIdemKey,
+          stepUpToken: stepUpToken,
+        );
+      }
+      rethrow;
+    } on http.ClientException {
+      if (!isRetry && (retryOnTimeout || method == 'GET')) {
+        _resetClient();
+        return _requestJson(
+          method,
+          path,
+          query: query,
+          body: body,
+          retryAuth: retryAuth,
+          retryOnTimeout: false,
+          isRetry: true,
+          timeout: timeout,
+          idempotencyKey: effIdemKey,
+          stepUpToken: stepUpToken,
+        );
+      }
+      rethrow;
+    }
 
     // 401 on the login and PIN calls means "wrong PIN", not "log in again"
     final isAuthCall = path.contains('/auth/') || path.contains('/step-up/');
@@ -1655,10 +1707,16 @@ class LiveRestroApi {
   List<OrderRecord> _closedOrders = const [];
   String _closedKey = '';
   DateTime _closedAt = DateTime(2000);
+  List<OrderRecord> _recentOrders = const [];
+  String _recentKey = '';
+  DateTime _recentAt = DateTime(2000);
+  bool _isLiveRestroServer = false;
 
   /// Running orders from the tables, today's takeaway and delivery, paid bills and dues.
   /// Paid bills and dues change less often: they are loaded again when [refreshClosed] is set, for other dates, or
   /// after a minute, as the server takes 500 requests a minute from one internet connection.
+  /// `/api/v1/orders/recent/today` is slow on live (~4s), so fast timer polls reuse it for 20s and always fetch
+  /// tables + kitchen display in parallel instead of waiting behind it.
   Future<List<OrderRecord>> fetchOrders({
     required int outletId,
     String? startDate,
@@ -1666,22 +1724,42 @@ class LiveRestroApi {
     bool refreshClosed = true,
   }) async {
     final query = _outletQuery(outletId);
-    Map<String, dynamic>? recent;
-    try {
-      recent = await _getJson('/api/v1/orders/recent/today', query);
-    } on ApiException catch (e) {
-      if (e.statusCode == 403) {
-        recent = const {'success': true};
-      } else if (e.statusCode != 404) {
-        rethrow;
+    final recentKey = '$outletId';
+    final now = DateTime.now();
+    final needRecent = refreshClosed ||
+        !_isLiveRestroServer ||
+        recentKey != _recentKey ||
+        now.difference(_recentAt).inSeconds >= 20;
+
+    Future<Map<String, dynamic>?> fetchRecent() async {
+      try {
+        return await _getJson('/api/v1/orders/recent/today', query);
+      } on ApiException catch (e) {
+        if (e.statusCode == 403) {
+          return const {'success': true};
+        } else if (e.statusCode != 404) {
+          rethrow;
+        }
+        return null;
       }
     }
-    if (recent == null || recent['success'] == null) {
-      // Not a LiveRestro server: one list with everything. (There, this address is the full history: never used.)
-      final json = await _getJson(endpoints.orders, query);
-      return _extractList(json, const ['orders', 'bills', 'items'])
+
+    if (!_isLiveRestroServer) {
+      final probe = await fetchRecent();
+      if (probe == null || probe['success'] == null) {
+        // Not a LiveRestro server: one list with everything. (There, this address is the full history: never used.)
+        final json = await _getJson(endpoints.orders, query);
+        return _extractList(json, const ['orders', 'bills', 'items'])
+            .map(OrderRecord.fromJson)
+            .toList();
+      }
+      _isLiveRestroServer = true;
+      _recentOrders = _extractList(probe, const ['orders'])
           .map(OrderRecord.fromJson)
+          .where((r) => r.id.isNotEmpty)
           .toList();
+      _recentKey = recentKey;
+      _recentAt = DateTime.now();
     }
 
     Future<List<Map<String, dynamic>>> rows(
@@ -1696,11 +1774,26 @@ class LiveRestroApi {
       }
     }
 
-    final [tables, kots] = await Future.wait([
+    final results = await Future.wait([
       _staffTables(outletId)
           .onError<ApiException>((_, __) => const <Map<String, dynamic>>[]),
       rows(endpoints.kitchenDisplay, query, const ['kots']),
+      if (needRecent && _recentKey != recentKey || (needRecent && now.difference(_recentAt).inSeconds >= 2))
+        fetchRecent()
+      else
+        Future<Map<String, dynamic>?>.value(null),
     ]);
+    final tables = results[0] as List<Map<String, dynamic>>;
+    final kots = results[1] as List<Map<String, dynamic>>;
+    final recentJson = results[2] as Map<String, dynamic>?;
+    if (recentJson != null && recentJson['success'] != null) {
+      _recentOrders = _extractList(recentJson, const ['orders'])
+          .map(OrderRecord.fromJson)
+          .where((r) => r.id.isNotEmpty)
+          .toList();
+      _recentKey = recentKey;
+      _recentAt = DateTime.now();
+    }
 
     final closedKey = '$outletId|$startDate|$endDate';
     if (refreshClosed ||
@@ -1742,9 +1835,8 @@ class LiveRestroApi {
       final rec = OrderRecord.fromJson(_orderOfTable(t));
       byId[rec.id] = rec;
     }
-    for (final row in _extractList(recent, const ['orders'])) {
-      final rec = OrderRecord.fromJson(row);
-      if (rec.id.isNotEmpty) byId.putIfAbsent(rec.id, () => rec);
+    for (final rec in _recentOrders) {
+      byId.putIfAbsent(rec.id, () => rec);
     }
     for (final rec in _closedOrders) {
       if (rec.id.isNotEmpty) byId[rec.id] = rec;
@@ -1825,22 +1917,57 @@ class LiveRestroApi {
     ];
   }
 
+  /// One OrderRecord per active/recent KOT from GET /api/v1/kitchen/display so
+  /// multi-KOT orders show BOTH pending (New Orders) and preparing (Cooking) tickets.
+  List<OrderRecord> kitchenTickets = const [];
+
   /// Puts the kitchen tickets on their orders: an order is as far as its slowest ticket.
   void _addKitchen(
     Map<String, OrderRecord> byId,
     List<Map<String, dynamic>> kots,
   ) {
     final all = <KitchenKot>[];
+    final perKotTickets = <OrderRecord>[];
     final byOrder = <int, List<Map<String, dynamic>>>{};
     for (final k in kots) {
       final kotId = intOrNull(k['kot_id'] ?? k['id']);
       final orderId = intOrNull(k['order_id']);
       final raw = (k['status'] ?? '').toString().toLowerCase();
       if (kotId == null || orderId == null || raw == 'cancelled') continue;
-      all.add((kotId: kotId, orderId: orderId, status: _kotStatus(raw)));
+      final st = _kotStatus(raw);
+      all.add((kotId: kotId, orderId: orderId, status: st));
       (byOrder[orderId] ??= []).add(k);
+
+      final itemsList = [
+        for (final i in _extractList(k, const ['items']))
+          OrderLineItem.fromJson(i),
+      ];
+      final parentOrder = byId['ORD-$orderId'];
+      perKotTickets.add(
+        (parentOrder ??
+                OrderRecord.fromJson({
+                  'order_id': orderId,
+                  'order_number': k['order_number'],
+                  'table_id': k['table_id'],
+                  'table_name': k['table_name'],
+                  'order_type': k['order_type'],
+                  'customer_name': k['customer_name'],
+                  'customer_phone': k['customer_phone'],
+                  'status': 'open',
+                  'created_at': k['created_at'],
+                }))
+            .copyWith(
+          kitchenStatus: st,
+          kotNumber: (k['kot_number'] ?? '').toString(),
+          kotItems: itemsList,
+          itemsCount: itemsList.fold<int>(0, (s, i) => s + i.quantity),
+          dailyTokenNumber: intOrNull(k['token_number']),
+          isKotSent: true,
+        ),
+      );
     }
     kitchenKots = all;
+    kitchenTickets = perKotTickets;
 
     byOrder.forEach((orderId, tickets) {
       KitchenStatus statusOf(Map<String, dynamic> k) =>
@@ -3642,14 +3769,27 @@ class LiveRestroApi {
     await _putJson('/api/v1/banquets/$id', {'status': status.toLowerCase()});
   }
 
-  /// Per API guide #17: use PUT /api/v1/settings/qr-orders-online { online: bool }.
+  /// Updates QR online/offline status; falls back cleanly to company settings
+  /// when /api/v1/settings/qr-orders-online returns HTTP 404 on live server.
   Future<void> setStoreOnline({
     required int outletId,
     required bool isOnline,
   }) async {
-    await _putJson('/api/v1/settings/qr-orders-online', {
-      'online': isOnline,
-    });
+    try {
+      await _putJson('/api/v1/settings/qr-orders-online', {
+        'online': isOnline,
+      });
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 && outletId > 0) {
+        await _putJson('/api/v1/company/$outletId/settings', {
+          'outlet_id': outletId,
+          'is_online': isOnline,
+          'settings': {'is_online': isOnline},
+        });
+        return;
+      }
+      rethrow;
+    }
   }
 
   /// Subscribes to Server-Sent Events (`/api/v1/events`) for real-time DB updates.
@@ -3734,10 +3874,16 @@ class LiveRestroApi {
   }
 
   Future<Map<String, dynamic>> identifyPhone(String phoneNumber) async {
-    final res = await _postJson('/api/v1/auth/login/identify', {
-      'phone_number': phoneNumber,
-      'device_id': deviceId,
-    });
+    final res = await _requestJson(
+      'POST',
+      '/api/v1/auth/login/identify',
+      body: {
+        'phone_number': phoneNumber,
+        'device_id': deviceId,
+      },
+      retryOnTimeout: true,
+      timeout: const Duration(seconds: 12),
+    );
     // Normalize live pos.liverestro.com shape into { ok: true, user: {...} }
     if (res['ok'] != true && res['user_found'] == true) {
       return {
@@ -3907,6 +4053,114 @@ class LiveRestroApi {
       'identify_token': identifyToken,
       'new_pin': newPin,
     });
+  }
+
+  // ── 4-Step Owner Registration (exact pos.liverestro.com routes) ──
+
+  Future<Map<String, dynamic>> registerStep1Basic({
+    required String shopName,
+    required String ownerName,
+    required String phoneNumber,
+    String language = 'en',
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/register/step-1-basic', {
+      'shop_name': shopName,
+      'owner_name': ownerName,
+      'phone_number': phoneNumber,
+      'language': language,
+    }));
+  }
+
+  Future<Map<String, dynamic>> registerStep2VerifyOtp({
+    required String registrationToken,
+    required String otpCode,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/register/step-2-verify-otp', {
+      'registration_token': registrationToken,
+      'otp_code': otpCode,
+    }));
+  }
+
+  Future<Map<String, dynamic>> registerStep3EnableTotp({
+    required String verifiedToken,
+    required String phoneNumber,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/register/step-3-enable-totp', {
+      'verified_token': verifiedToken,
+      'phone_number': phoneNumber,
+    }));
+  }
+
+  Future<Map<String, dynamic>> registerStep4ConfirmTotp({
+    required String totpToken,
+    required String totpCode,
+    required String pin,
+    required String pinConfirm,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/register/step-4-confirm-totp', {
+      'totp_token': totpToken,
+      'totp_code': totpCode,
+      'pin': pin,
+      'pin_confirm': pinConfirm,
+    }));
+  }
+
+  // ── 4-Step TOTP Recovery (exact pos.liverestro.com routes) ──
+
+  Future<Map<String, dynamic>> totpRecoveryRequestOtp(String phoneNumber) async {
+    return _dataOf(await _postJson('/api/v1/auth/totp-recovery/request-otp', {
+      'phone_number': phoneNumber,
+    }));
+  }
+
+  Future<Map<String, dynamic>> totpRecoveryVerifyOtp({
+    required String phoneNumber,
+    required String attemptId,
+    required String otpCode,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/totp-recovery/verify-otp', {
+      'phone_number': phoneNumber,
+      'attempt_id': attemptId,
+      'otp_code': otpCode,
+    }));
+  }
+
+  Future<Map<String, dynamic>> totpRecoveryGenerateQr({
+    required String phoneNumber,
+    required String verificationToken,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/totp-recovery/generate-qr', {
+      'phone_number': phoneNumber,
+      'verification_token': verificationToken,
+    }));
+  }
+
+  Future<Map<String, dynamic>> totpRecoveryComplete({
+    required String phoneNumber,
+    required String verificationToken,
+    required String totpCode,
+    required String pin,
+    required String pinConfirm,
+    String pinMode = 'keep',
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/totp-recovery/complete', {
+      'phone_number': phoneNumber,
+      'verification_token': verificationToken,
+      'totp_code': totpCode,
+      'pin': pin,
+      'pin_confirm': pinConfirm,
+      'pin_mode': pinMode,
+    }));
+  }
+
+  Future<Map<String, dynamic>> totpRecoveryForgotPin({
+    required String phoneNumber,
+    required String verificationToken,
+  }) async {
+    return _dataOf(await _postJson('/api/v1/auth/totp-recovery/forgot-pin', {
+      'phone_number': phoneNumber,
+      'verification_token': verificationToken,
+    }));
   }
 
   /// Per API guide Section 1: Manager step-up approval for 403 APPROVAL_NEEDED actions.
@@ -4174,8 +4428,13 @@ class LiveRestroApi {
   }
 
   Future<bool> fetchQrOrdersOnline() async {
-    final data = _dataOf(await _getJson('/api/v1/settings/qr-orders-online'));
-    return data['online'] != false && data['online'] != 0;
+    try {
+      final data = _dataOf(await _getJson('/api/v1/settings/qr-orders-online'));
+      return data['online'] != false && data['online'] != 0;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return true;
+      rethrow;
+    }
   }
 
   Future<Map<String, dynamic>> fetchTaxSettings(int restaurantId) async {

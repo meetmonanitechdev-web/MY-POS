@@ -431,7 +431,7 @@ class PosCartPanel extends StatelessWidget {
                       LengthLimitingTextInputFormatter(10),
                     ],
                     decoration: const InputDecoration(
-                      labelText: 'Mobile number',
+                      labelText: 'Mobile number *',
                       counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
@@ -480,7 +480,7 @@ class PosCartPanel extends StatelessWidget {
                       LengthLimitingTextInputFormatter(10),
                     ],
                     decoration: const InputDecoration(
-                      labelText: 'Phone',
+                      labelText: 'Phone *',
                       counterText: '',
                       isDense: true,
                       border: OutlineInputBorder(),
@@ -1877,10 +1877,11 @@ class _ExpandableTotalBreakdownState extends State<_ExpandableTotalBreakdown> {
                       child: Text(
                         widget.isComplimentary
                             ? 'Complimentary • ₹0.00'
-                            : 'Sub ${widget.formatCurrency(widget.subtotal)} + GST (${appState.taxPercent}%) ${widget.formatCurrency(widget.tax)}',
+                            : 'Sub ${widget.formatCurrency(widget.subtotal)} + CGST ($cgstPct%) ${widget.formatCurrency(cgst)} + SGST ($sgstPct%) ${widget.formatCurrency(sgst)}',
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 11,
                           color: Color(0xFF6B7280),
                         ),
                       ),

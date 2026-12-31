@@ -187,7 +187,9 @@ class OrderLineItem {
               (i['order_item_id'] == null && _asInt(i['is_custom']) != 1
                   ? i['id']
                   : null)),
-      name: (i['name'] ?? i['ItemName'] ?? i['item_name'] ?? 'Item').toString(),
+      name: (i['name'] ?? i['ItemName'] ?? i['item_name'] ?? 'Item')
+          .toString()
+          .trim(),
       quantity: _asInt(i['quantity'] ?? i['qty'], 1),
       unitPrice: unitPrice,
       modifications: mods,

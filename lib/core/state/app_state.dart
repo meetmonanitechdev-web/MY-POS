@@ -69,7 +69,7 @@ class AppState extends ChangeNotifier {
     }
     if (enableLiveSync) {
       unawaited(_bootstrapLiveConnection());
-      _resetPollTimer(seconds: 15);
+      _resetPollTimer(seconds: 4);
     }
   }
 
@@ -540,19 +540,47 @@ class AppState extends ChangeNotifier {
   List<BogoOfferRule> get bogoOffers => List.unmodifiable(_bogoOffers);
   List<HeldCartOrder> get heldCartOrders => List.unmodifiable(_heldCartOrders);
 
-  FloorStats get floorStats =>
-      _liveDashboard?.floorStats ??
-      (enableLiveSync
-          ? const FloorStats(
-              totalTables: 0,
-              availableTables: 0,
-              billRequested: 0,
-              expectingVacant: 0,
-              occupiedTables: 0,
-              holdTables: 0,
-              reservedTables: 0,
-            )
-          : MockData.floorStats);
+  List<OrderRecord> get liveKdsTickets => _api.kitchenTickets;
+
+  FloorStats get floorStats {
+    if (enableLiveSync && _tables.isNotEmpty) {
+      final billReq =
+          _tables.where((t) => t.status == 'bill_requested').length;
+      final occ = _tables
+          .where((t) =>
+              t.status == 'running_kot' ||
+              t.status == 'occupied' ||
+              t.status == 'unsent_kot' ||
+              t.status == 'saved' ||
+              t.status == 'hold')
+          .length;
+      final resv = _tables.where((t) => t.status == 'reserved').length;
+      final avail = (_tables.length - billReq - occ - resv)
+          .clamp(0, _tables.length)
+          .toInt();
+      return FloorStats(
+        totalTables: _tables.length,
+        availableTables: avail,
+        billRequested: billReq,
+        expectingVacant: _liveDashboard?.floorStats.expectingVacant ?? 0,
+        occupiedTables: occ,
+        holdTables: _heldCartOrders.length,
+        reservedTables: resv,
+      );
+    }
+    return _liveDashboard?.floorStats ??
+        (enableLiveSync
+            ? const FloorStats(
+                totalTables: 0,
+                availableTables: 0,
+                billRequested: 0,
+                expectingVacant: 0,
+                occupiedTables: 0,
+                holdTables: 0,
+                reservedTables: 0,
+              )
+            : MockData.floorStats);
+  }
 
   /// Public/LAN web base URL used inside table QR codes (never localhost).
   String get publicQrBaseUrl {
@@ -1938,8 +1966,8 @@ class AppState extends ChangeNotifier {
         }).toList();
       }
       if (_api.baseUrl.toLowerCase().contains('liverestro.com')) {
-        // Per API guide: poll floor plan every 5-10s to stay safely under 500 req/min shared limit.
-        _resetPollTimer(seconds: 10);
+        // Fast 4s floor-plan poll: lightweight endpoints only (~60 req/min, well under 500 req/min limit).
+        _resetPollTimer(seconds: 4);
       }
       _pendingQrOrders = results[4] as List<QrOrder>;
       _outlets = results[5] as List<OutletOption>;
@@ -3160,6 +3188,12 @@ class AppState extends ChangeNotifier {
   bool _deviceTrusted = false;
   bool _needsNewPin = false;
 
+  /// True when the last identified phone requires Google Authenticator (new/untrusted device).
+  bool get loginNeedsTotp => !_deviceTrusted && _identifyToken.isNotEmpty;
+
+  /// True when the last identified phone requires setting a new PIN.
+  bool get loginNeedsNewPin => _needsNewPin;
+
   /// Looks up who logs in; null when there is no account. Throws when the server cannot be asked.
   Future<PosStaffUser?> identifyUserRemoteOrLocal(String phone) async {
     if (!enableLiveSync) return findUserByPhone(phone);
@@ -3192,11 +3226,15 @@ class AppState extends ChangeNotifier {
   Future<String?> loginWithPhoneAndPin({
     required String phone,
     required String pin,
+    String? totpCode,
     Future<String?> Function()? askCode,
     Future<String?> Function()? confirmNewPin,
   }) async {
     final digits = phone.replaceAll(RegExp(r'\D'), '');
     if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
+    if (!RegExp(r'^[6-9]').hasMatch(digits)) {
+      return 'Mobile number must start with 6, 7, 8, or 9';
+    }
     final cleanPin = pin.trim();
     if (cleanPin.length != 4) return 'Enter your 4-digit security PIN';
 
@@ -3220,7 +3258,10 @@ class AppState extends ChangeNotifier {
             identifyToken: _identifyToken,
           );
         } else {
-          final code = await askCode?.call();
+          final provided = totpCode?.trim();
+          final code = (provided != null && provided.isNotEmpty)
+              ? provided
+              : await askCode?.call();
           if (code == null || code.isEmpty) {
             return 'This device is new: the code of your authenticator app is needed once.';
           }
@@ -3300,6 +3341,9 @@ class AppState extends ChangeNotifier {
     }
     final digits = phone.replaceAll(RegExp(r'\D'), '');
     if (digits.length != 10) return 'Enter a valid 10-digit mobile number';
+    if (!RegExp(r'^[6-9]').hasMatch(digits)) {
+      return 'Mobile number must start with 6, 7, 8, or 9';
+    }
     if (findUserByPhone(digits) != null) {
       return 'An account already exists for $digits';
     }
@@ -3388,6 +3432,116 @@ class AppState extends ChangeNotifier {
     _storeStaffUser(u.copyWith(pin: newPin.trim()));
     return null;
   }
+
+  // ── LiveRestro multi-step auth helpers (Register / Staff Setup / TOTP Recovery) ──
+
+  Future<Map<String, dynamic>> registerStep1Basic({
+    required String shopName,
+    required String ownerName,
+    required String phoneNumber,
+    String language = 'en',
+  }) =>
+      _api.registerStep1Basic(
+        shopName: shopName,
+        ownerName: ownerName,
+        phoneNumber: phoneNumber,
+        language: language,
+      );
+
+  Future<Map<String, dynamic>> registerStep2VerifyOtp({
+    required String registrationToken,
+    required String otpCode,
+  }) =>
+      _api.registerStep2VerifyOtp(
+        registrationToken: registrationToken,
+        otpCode: otpCode,
+      );
+
+  Future<Map<String, dynamic>> registerStep3EnableTotp({
+    required String verifiedToken,
+    required String phoneNumber,
+  }) =>
+      _api.registerStep3EnableTotp(
+        verifiedToken: verifiedToken,
+        phoneNumber: phoneNumber,
+      );
+
+  Future<Map<String, dynamic>> registerStep4ConfirmTotp({
+    required String totpToken,
+    required String totpCode,
+    required String pin,
+    required String pinConfirm,
+  }) =>
+      _api.registerStep4ConfirmTotp(
+        totpToken: totpToken,
+        totpCode: totpCode,
+        pin: pin,
+        pinConfirm: pinConfirm,
+      );
+
+  Future<Map<String, dynamic>> staffSetupIdentifyRemote({
+    required String setupCode,
+    required String phone,
+  }) async {
+    final res = await _api.staffSetupIdentify(setupCode: setupCode, phone: phone);
+    return res['data'] is Map
+        ? Map<String, dynamic>.from(res['data'] as Map)
+        : res;
+  }
+
+  Future<Map<String, dynamic>> staffSetupEnrollTotpRemote(String setupToken) =>
+      _api.staffSetupEnrollTotp(setupToken);
+
+  Future<void> staffSetupCompleteRemote({
+    required String totpToken,
+    required String totpCode,
+    required String pin,
+  }) =>
+      _api.staffSetupComplete(
+        totpToken: totpToken,
+        totpCode: totpCode,
+        pin: pin,
+      );
+
+  Future<Map<String, dynamic>> totpRecoveryRequestOtp(String phoneNumber) =>
+      _api.totpRecoveryRequestOtp(phoneNumber);
+
+  Future<Map<String, dynamic>> totpRecoveryVerifyOtp({
+    required String phoneNumber,
+    required String attemptId,
+    required String otpCode,
+  }) =>
+      _api.totpRecoveryVerifyOtp(
+        phoneNumber: phoneNumber,
+        attemptId: attemptId,
+        otpCode: otpCode,
+      );
+
+  Future<Map<String, dynamic>> totpRecoveryGenerateQr({
+    required String phoneNumber,
+    required String verificationToken,
+  }) =>
+      _api.totpRecoveryGenerateQr(
+        phoneNumber: phoneNumber,
+        verificationToken: verificationToken,
+      );
+
+  Future<Map<String, dynamic>> totpRecoveryComplete({
+    required String phoneNumber,
+    required String verificationToken,
+    required String totpCode,
+    required String pin,
+    required String pinConfirm,
+    String pinMode = 'keep',
+  }) =>
+      _api.totpRecoveryComplete(
+        phoneNumber: phoneNumber,
+        verificationToken: verificationToken,
+        totpCode: totpCode,
+        pin: pin,
+        pinConfirm: pinConfirm,
+        pinMode: pinMode,
+      );
 
   static int? _serverRoleId(String roleId) => roleId.startsWith('srv_role_')
       ? int.tryParse(roleId.substring('srv_role_'.length))
@@ -3631,10 +3785,11 @@ class AppState extends ChangeNotifier {
     required double runningBill,
     String? activeOrderId,
   }) {
+    final hasId = tableId != null && tableId > 0;
     final idx = _tables.indexWhere(
-      (t) =>
-          (tableId != null && t.id == tableId) ||
-          t.name.toLowerCase() == tableName.toLowerCase(),
+      (t) => hasId
+          ? t.id == tableId
+          : t.name.toLowerCase() == tableName.toLowerCase(),
     );
     if (idx < 0) return;
     final t = _tables[idx];
@@ -3649,6 +3804,8 @@ class AppState extends ChangeNotifier {
       runningBill: runningBill,
       activeOrderId: activeOrderId,
       elapsedMinutes: status == 'available' ? 0 : t.elapsedMinutes,
+      zoneActive: t.zoneActive,
+      fromStaffTablesEndpoint: t.fromStaffTablesEndpoint,
     );
     _tables = nextList;
   }
@@ -4034,13 +4191,17 @@ class AppState extends ChangeNotifier {
         );
       }
       if (updatedOrder.orderType == OrderType.dineIn) {
+        final hasId = updatedOrder.tableId != null && updatedOrder.tableId! > 0;
         final existingTable = _tables.where(
-          (t) => t.name.toLowerCase() == updatedOrder.tableName.toLowerCase(),
+          (t) => hasId
+              ? t.id == updatedOrder.tableId
+              : t.name.toLowerCase() == updatedOrder.tableName.toLowerCase(),
         );
         final prevStatus =
             existingTable.isNotEmpty ? existingTable.first.status : null;
         _syncTableLocal(
           tableName: updatedOrder.tableName,
+          tableId: updatedOrder.tableId,
           status: _tableStatusForAction(
             action,
             comp,
