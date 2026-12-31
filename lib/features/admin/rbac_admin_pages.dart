@@ -477,8 +477,7 @@ class _StaffManagementPageState extends State<StaffManagementPage> {
                 children: [
                   Switch.adaptive(
                     value: u.isActive,
-                    onChanged: (v) =>
-                        state.upsertStaffUser(u.copyWith(isActive: v)),
+                    onChanged: (v) => state.setStaffActiveStatus(u, v),
                   ),
                   IconButton(
                     onPressed: () => _openUserEditor(state, u),

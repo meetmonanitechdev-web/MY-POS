@@ -1280,7 +1280,7 @@ void main() {
     final postedTables = <Map<String, dynamic>>[];
 
     final mockClient = MockClient((req) async {
-      if (req.method == 'POST' && req.url.path == '/api/v1/tables') {
+      if (req.method == 'POST' && req.url.path == '/api/v1/admin/tables') {
         if (!online) return http.Response('offline', 503);
         postedTables.add(jsonDecode(req.body) as Map<String, dynamic>);
         return http.Response(

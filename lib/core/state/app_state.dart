@@ -445,6 +445,7 @@ class AppState extends ChangeNotifier {
     _menuAddons = const [];
     _bogoOffers = const [];
     _liveKotIdByOrderId = const {};
+    _lastCatalogSync = null;
     _knownOrderIds.clear();
     _pendingKitchenAnnouncements.clear();
     _seededKnownOrders = false;
@@ -745,14 +746,146 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---- Priority 2 Live API Sync Helpers (API_LIST.md exact routes) ----
+  // ---- Priority 2 & 3 Live API Sync Helpers (API_LIST.md exact routes) ----
   List<Map<String, dynamic>> liveCombos = const [];
   List<Map<String, dynamic>> livePrinters = const [];
+  List<Map<String, dynamic>> liveZones = const [];
+  List<Map<String, dynamic>> liveLoyaltyCustomers = const [];
   Map<String, dynamic> liveReportsSummary = const {};
+  Map<String, dynamic> liveExpenseSummary = const {};
+  Map<String, dynamic> liveAuditStats = const {};
+  Map<String, dynamic> liveLoyaltyStats = const {};
+  Map<String, dynamic> liveDashboardRevenue = const {};
+  Map<String, dynamic> livePaymentBreakdown = const {};
+  Map<String, dynamic> liveModifiedOrdersReport = const {};
+  Map<String, dynamic> liveCancelledKotsReport = const {};
+
+  Future<void> syncLiveReports({String? startDate, String? endDate}) async {
+    if (!enableLiveSync || !isApiConnected) return;
+    await Future.wait([
+      _api
+          .fetchDashboardRevenue(
+            outletId: selectedOutletId,
+            startDate: startDate,
+            endDate: endDate,
+          )
+          .then((m) => liveDashboardRevenue = m)
+          .catchError((_) => liveDashboardRevenue),
+      _api
+          .fetchPaymentBreakdownReport(
+            outletId: selectedOutletId,
+            startDate: startDate,
+            endDate: endDate,
+          )
+          .then((m) => livePaymentBreakdown = m)
+          .catchError((_) => livePaymentBreakdown),
+      _api
+          .fetchModifiedOrdersReport(outletId: selectedOutletId)
+          .then((m) => liveModifiedOrdersReport = m)
+          .catchError((_) => liveModifiedOrdersReport),
+      _api
+          .fetchCancelledKotsReport(outletId: selectedOutletId)
+          .then((m) => liveCancelledKotsReport = m)
+          .catchError((_) => liveCancelledKotsReport),
+    ]);
+    notifyListeners();
+  }
 
   Future<void> syncPriority2LiveModules() async {
     if (!enableLiveSync || !isApiConnected) return;
     await Future.wait([
+      _api
+          .fetchCombos(outletId: selectedOutletId)
+          .then((l) => liveCombos = l)
+          .catchError((_) => liveCombos),
+      _api
+          .fetchPrinters(outletId: selectedOutletId)
+          .then((l) => livePrinters = l)
+          .catchError((_) => livePrinters),
+      _api
+          .fetchZones(outletId: selectedOutletId)
+          .then((l) => liveZones = l)
+          .catchError((_) => liveZones),
+      _api
+          .fetchExpenseCategories(outletId: selectedOutletId)
+          .then((rows) {
+            for (final r in rows) {
+              final cname = (r['name'] ?? r['category_name'] ?? '').toString().trim();
+              if (cname.isNotEmpty && !expenseCategories.contains(cname)) {
+                expenseCategories.add(cname);
+              }
+            }
+          })
+          .catchError((_) {}),
+      _api
+          .fetchExpenseReportSummary(outletId: selectedOutletId)
+          .then((m) => liveExpenseSummary = m)
+          .catchError((_) => liveExpenseSummary),
+      _api
+          .fetchAuditLogStats(outletId: selectedOutletId)
+          .then((m) => liveAuditStats = m)
+          .catchError((_) => liveAuditStats),
+      _api
+          .fetchLoyaltyCustomers(outletId: selectedOutletId)
+          .then((l) => liveLoyaltyCustomers = l)
+          .catchError((_) => liveLoyaltyCustomers),
+      _api
+          .fetchLoyaltyStats(outletId: selectedOutletId)
+          .then((m) => liveLoyaltyStats = m)
+          .catchError((_) => liveLoyaltyStats),
+      if (selectedOutletId > 0)
+        _api
+            .fetchCompanyDetails(selectedOutletId)
+            .then((res) {
+              final d = res['data'] is Map
+                  ? Map<String, dynamic>.from(res['data'] as Map)
+                  : res;
+              final rest = d['restaurant'] is Map
+                  ? Map<String, dynamic>.from(d['restaurant'] as Map)
+                  : d;
+              final name = (rest['RestroName'] ?? rest['restaurant_name'] ?? '').toString().trim();
+              final addr = (rest['RestroAddress'] ?? rest['address'] ?? '').toString().trim();
+              final ph = (rest['RestroPhone'] ?? rest['phone_number'] ?? '').toString().trim();
+              final gst = (rest['gstin'] ?? '').toString().trim();
+              final fssai = (rest['fssai_number'] ?? '').toString().trim();
+              if (name.isNotEmpty && customRestaurantName.isEmpty) customRestaurantName = name;
+              if (addr.isNotEmpty && restaurantAddress.isEmpty) restaurantAddress = addr;
+              if (ph.isNotEmpty && restaurantPhone.isEmpty) restaurantPhone = ph;
+              if (gst.isNotEmpty && restaurantGstin.isEmpty) restaurantGstin = gst;
+              if (fssai.isNotEmpty && restaurantFssai.isEmpty) restaurantFssai = fssai;
+            })
+            .catchError((_) {}),
+      if (selectedOutletId > 0)
+        _api
+            .fetchCompanySettings(selectedOutletId)
+            .then((res) {
+              final s = res['data'] is Map
+                  ? Map<String, dynamic>.from(res['data'] as Map)
+                  : res;
+              final open = (s['opening_time'] ?? '').toString().trim();
+              final close = (s['closing_time'] ?? '').toString().trim();
+              if (open.isNotEmpty) openingTime = open;
+              if (close.isNotEmpty) closingTime = close;
+              if (s['is_online'] is bool) isOnline = s['is_online'] as bool;
+            })
+            .catchError((_) {}),
+      if (selectedOutletId > 0)
+        _api
+            .fetchTaxSettings(selectedOutletId)
+            .then((res) {
+              final t = res['data'] is Map
+                  ? Map<String, dynamic>.from(res['data'] as Map)
+                  : res;
+              final c = double.tryParse('${t['cgst_percent'] ?? ''}');
+              final sg = double.tryParse('${t['sgst_percent'] ?? ''}');
+              if (c != null && sg != null) {
+                cgstRate = (c / 100.0).clamp(0.0, 0.15);
+                sgstRate = (sg / 100.0).clamp(0.0, 0.15);
+                taxRate = (cgstRate + sgstRate).clamp(0.0, 0.30);
+              }
+            })
+            .catchError((_) {}),
+      syncLiveReports(),
       _api
           .fetchCombos(outletId: selectedOutletId)
           .then((l) => liveCombos = l)
@@ -968,6 +1101,177 @@ class AppState extends ChangeNotifier {
       itemCode: 'CMB${DateTime.now().millisecondsSinceEpoch % 10000}',
       description: description,
     );
+  }
+
+  Future<void> updateLiveCombo({
+    required String comboId,
+    required Map<String, dynamic> body,
+  }) async {
+    if (enableLiveSync && isApiConnected && comboId.isNotEmpty) {
+      await _api.updateCombo(comboId, body);
+      liveCombos = await _api
+          .fetchCombos(outletId: selectedOutletId)
+          .catchError((_) => liveCombos);
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteLiveCombo(String comboId) async {
+    if (enableLiveSync && isApiConnected && comboId.isNotEmpty) {
+      await _api.deleteCombo(comboId);
+      liveCombos = await _api
+          .fetchCombos(outletId: selectedOutletId)
+          .catchError((_) => liveCombos);
+      notifyListeners();
+    }
+  }
+
+  Future<void> createLivePrinter(Map<String, dynamic> body) async {
+    if (enableLiveSync && isApiConnected) {
+      await _api.createPrinter(outletId: selectedOutletId, body: body);
+      livePrinters = await _api
+          .fetchPrinters(outletId: selectedOutletId)
+          .catchError((_) => livePrinters);
+      notifyListeners();
+    }
+  }
+
+  Future<void> updateLivePrinter(
+    String printerId,
+    Map<String, dynamic> body,
+  ) async {
+    if (enableLiveSync && isApiConnected && printerId.isNotEmpty) {
+      await _api.updatePrinter(printerId, body);
+      livePrinters = await _api
+          .fetchPrinters(outletId: selectedOutletId)
+          .catchError((_) => livePrinters);
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteLivePrinter(String printerId) async {
+    if (enableLiveSync && isApiConnected && printerId.isNotEmpty) {
+      await _api.deletePrinter(printerId);
+      livePrinters = await _api
+          .fetchPrinters(outletId: selectedOutletId)
+          .catchError((_) => livePrinters);
+      notifyListeners();
+    }
+  }
+
+  Future<void> updateCompanySettingsLive(Map<String, dynamic> settings) async {
+    if (enableLiveSync && isApiConnected && selectedOutletId > 0) {
+      await _api.updateCompanySettings(selectedOutletId, {
+        'outlet_id': selectedOutletId,
+        ...settings,
+        'settings': settings,
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> earnLoyaltyPointsLive({
+    required String customerPhone,
+    required double orderAmount,
+    String? orderId,
+  }) async {
+    final digits = customerPhone.replaceAll(RegExp(r'\D'), '');
+    if (!enableLiveSync || !isApiConnected || digits.isEmpty || orderAmount <= 0) {
+      return;
+    }
+    try {
+      await _api.earnLoyaltyPoints(
+        outletId: selectedOutletId,
+        body: {
+          'customer_phone': digits,
+          'order_amount': orderAmount,
+          if (orderId != null && orderId.isNotEmpty) 'order_id': orderId,
+        },
+      );
+    } catch (_) {}
+  }
+
+  Future<bool> verifyAdminPinLive(String pin) async {
+    if (enableLiveSync && isApiConnected) {
+      try {
+        final ok = await _api.verifyManagementPin(pin);
+        if (ok) return true;
+      } catch (_) {}
+    }
+    final validPins = <String>{
+      for (final u in staffUsers)
+        if (u.isActive &&
+            !u.isRemoved &&
+            u.pin.trim().isNotEmpty &&
+            u.roleId == 'role_admin')
+          u.pin.trim(),
+    };
+    return validPins.contains(pin);
+  }
+
+  Future<void> setStaffActiveStatus(PosStaffUser user, bool active) async {
+    upsertStaffUser(user.copyWith(isActive: active));
+    final srvId = _serverStaffIdFor(user.id);
+    if (enableLiveSync && isApiConnected && srvId != null) {
+      try {
+        if (active) {
+          await _api.enableStaff(srvId);
+        } else {
+          await _api.disableStaff(srvId);
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> resetStaffPinLive(PosStaffUser user, {String? newPin}) async {
+    if (newPin != null && newPin.trim().isNotEmpty) {
+      upsertStaffUser(user.copyWith(pin: newPin.trim()));
+    }
+    final srvId = _serverStaffIdFor(user.id);
+    if (enableLiveSync && isApiConnected && srvId != null) {
+      try {
+        await _api.resetStaffPin(srvId);
+      } catch (_) {}
+    }
+  }
+
+  String? _serverStaffIdFor(String localId) {
+    if (localId.startsWith('srv_')) {
+      final raw = localId.substring(4);
+      if (int.tryParse(raw) != null) return raw;
+    }
+    if (int.tryParse(localId) != null) return localId;
+    return null;
+  }
+
+  String? _zoneIdByName(String zoneName) {
+    final target = zoneName.trim().toLowerCase();
+    for (final z in liveZones) {
+      final name = (z['zone_name'] ?? z['name'] ?? '').toString().trim().toLowerCase();
+      if (name == target) {
+        final id = (z['zone_id'] ?? z['id'])?.toString();
+        if (id != null && id.isNotEmpty) return id;
+      }
+    }
+    return null;
+  }
+
+  Future<void> createZoneLive({
+    required String name,
+    String description = '',
+  }) async {
+    if (enableLiveSync && isApiConnected && name.trim().isNotEmpty) {
+      try {
+        await _api.createZoneApi(
+          outletId: selectedOutletId,
+          name: name.trim(),
+          description: description.trim(),
+        );
+        liveZones = await _api
+            .fetchZones(outletId: selectedOutletId)
+            .catchError((_) => liveZones);
+      } catch (_) {}
+    }
   }
 
   // Audit Logs State (SS 4)
@@ -1288,7 +1592,12 @@ class AppState extends ChangeNotifier {
     return 'Last updated: ${hour12.toString().padLeft(2, '0')}:$minute $period';
   }
 
-  Future<void> syncFromApi({bool silent = false}) async {
+  DateTime? _lastCatalogSync;
+
+  Future<void> syncFromApi({
+    bool silent = false,
+    bool forceFullCatalog = false,
+  }) async {
     if (isSyncing) {
       _resyncQueued = true;
       return;
@@ -1298,7 +1607,18 @@ class AppState extends ChangeNotifier {
     if (!silent) notifyListeners();
 
     try {
-      await _flushPendingMutations();
+      try {
+        await _flushPendingMutations();
+      } catch (e) {
+        lastApiError = e.toString().replaceFirst('Exception: ', '');
+      }
+
+      final nowSync = DateTime.now();
+      final needFullCatalog = forceFullCatalog ||
+          _menuItems.isEmpty ||
+          _tables.isEmpty ||
+          _lastCatalogSync == null ||
+          nowSync.difference(_lastCatalogSync!).inSeconds >= 60;
 
       final (rangeFrom, rangeTo) = effectiveDashboardRange;
       String fmtIsoDate(DateTime d) =>
@@ -1345,16 +1665,18 @@ class AppState extends ChangeNotifier {
               noteErr(e);
               return _orders;
             }),
-        _api
-            .fetchMenu(outletId: selectedOutletId)
-            .then<List<MenuItemOption>>((l) {
-              okCount++;
-              return l;
-            })
-            .catchError((Object e) {
-              noteErr(e);
-              return _menuItems;
-            }),
+        needFullCatalog
+            ? _api
+                .fetchMenu(outletId: selectedOutletId)
+                .then<List<MenuItemOption>>((l) {
+                  okCount++;
+                  return l;
+                })
+                .catchError((Object e) {
+                  noteErr(e);
+                  return _menuItems;
+                })
+            : Future<List<MenuItemOption>>.value(_menuItems),
         _api
             .fetchTables(outletId: selectedOutletId)
             .then<List<TableOption>>((l) {
@@ -1375,26 +1697,33 @@ class AppState extends ChangeNotifier {
               noteErr(e);
               return _pendingQrOrders;
             }),
-        _api
-            .fetchOutlets()
-            .then<List<OutletOption>>((l) {
-              okCount++;
-              return l;
-            })
-            .catchError((Object e) {
-              noteErr(e);
-              return _outlets;
-            }),
+        needFullCatalog
+            ? _api
+                .fetchOutlets()
+                .then<List<OutletOption>>((l) {
+                  okCount++;
+                  return l;
+                })
+                .catchError((Object e) {
+                  noteErr(e);
+                  return _outlets;
+                })
+            : Future<List<OutletOption>>.value(_outlets),
         _api
             .fetchHeldOrders(outletId: selectedOutletId)
             .catchError((_) => _heldCartOrders),
-        _api
-            .fetchBogoOffers(outletId: selectedOutletId)
-            .catchError((_) => _bogoOffers),
+        needFullCatalog
+            ? _api
+                .fetchBogoOffers(outletId: selectedOutletId)
+                .catchError((_) => _bogoOffers)
+            : Future<List<BogoOfferRule>>.value(_bogoOffers),
         _api
             .fetchKitchenKotIds(outletId: selectedOutletId)
             .catchError((_) => _liveKotIdByOrderId),
       ]);
+      if (needFullCatalog && okCount > 0) {
+        _lastCatalogSync = nowSync;
+      }
       if (_disposed) return;
       if (_stateEpoch != startEpoch) {
         // Local mutations happened while sync was in-flight; discard stale snapshot & resync.
@@ -1460,51 +1789,96 @@ class AppState extends ChangeNotifier {
       _menuItems = enableLiveSync
           ? fetchedMenu
           : (fetchedMenu.isNotEmpty ? fetchedMenu : _fallbackMenu);
-      // Overlay live active unsettled dine-in orders onto tables so orders/KOTs
-      // placed from the app OR pos.liverestro.com reflect immediately in Table Select view.
-      String normTbl(String s) =>
-          s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
-      final nowDt = DateTime.now();
-      _tables = rawTables.map((t) {
-        final tFull = normTbl(t.name);
-        final tShort = normTbl(t.shortName);
-        final tCombo = normTbl('${t.zone} ${t.shortName}');
-        OrderRecord? match;
-        for (final o in _orders) {
-          if (o.bucket == BillBucket.settled ||
-              o.isCancelled ||
-              o.orderType != OrderType.dineIn) {
-            continue;
+      // Update KOT lookup BEFORE overlaying tables so hasKot never lags a poll cycle.
+      if (results.length > 8 && results[8] is Map<int, int>) {
+        _liveKotIdByOrderId = results[8] as Map<int, int>;
+      }
+      // When tables come from GET /api/v1/orders/staff/tables (the authoritative
+      // pos.liverestro.com/tables-select endpoint), trust the server's exact status,
+      // order_total, elapsedMinutes, zoneActive, and mergedIntoTable directly.
+      final useAuthoritativeTables =
+          rawTables.isNotEmpty && rawTables.every((t) => t.fromStaffTablesEndpoint);
+      if (useAuthoritativeTables) {
+        _tables = rawTables;
+      } else {
+        // Fallback overlay for mock/non-staff-tables endpoints.
+        String normTbl(String s) =>
+            s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+        final nowDt = DateTime.now();
+        _tables = rawTables.map((t) {
+          final tFull = normTbl(t.name);
+          final tShort = normTbl(t.shortName);
+          final tCombo = normTbl('${t.zone} ${t.shortName}');
+          OrderRecord? match;
+          for (final o in _orders) {
+            if (o.bucket == BillBucket.settled ||
+                o.isCancelled ||
+                o.orderType != OrderType.dineIn) {
+              continue;
+            }
+            if (o.tableId != null && o.tableId == t.id) {
+              match = o;
+              break;
+            }
+            final ok = normTbl(o.tableName);
+            if (ok.isEmpty) continue;
+            if (ok == tFull || ok == tShort || ok == tCombo) {
+              match = o;
+              break;
+            }
           }
-          if (o.tableId != null && o.tableId == t.id) {
-            match = o;
-            break;
+          if (match == null) {
+            if (t.status == 'running_kot' ||
+                t.status == 'unsent_kot' ||
+                t.status == 'saved' ||
+                t.status == 'bill_requested') {
+              return TableOption(
+                id: t.id,
+                name: t.name,
+                shortName: t.shortName,
+                zone: t.zone,
+                capacity: t.capacity,
+                status: 'available',
+                runningBill: 0.0,
+              );
+            }
+            return t;
           }
-          final ok = normTbl(o.tableName);
-          if (ok.isEmpty) continue;
-          if (ok == tFull || ok == tShort || ok == tCombo) {
-            match = o;
-            break;
-          }
-        }
-        if (match == null) return t;
-        final elapsed = nowDt.difference(match.createdAt).inMinutes.clamp(0, 1440);
-        return TableOption(
-          id: t.id,
-          name: t.name,
-          shortName: t.shortName,
-          zone: t.zone,
-          capacity: t.capacity,
-          status: match.bucket == BillBucket.hold
+          final elapsed =
+              nowDt.difference(match.createdAt).inMinutes.clamp(0, 1440);
+          final hasKot = match.isKotSent ||
+              match.kotBatches.isNotEmpty ||
+              match.kotNumber.isNotEmpty ||
+              (match.orderId != null &&
+                  _liveKotIdByOrderId.containsKey(match.orderId));
+          final resolvedStatus = match.bucket == BillBucket.hold
               ? 'bill_requested'
-              : 'running_kot',
-          runningBill: match.total > 0 ? match.total : t.runningBill,
-          activeOrderId: match.id,
-          elapsedMinutes: elapsed,
-        );
-      }).toList();
+              : (hasKot ? 'running_kot' : 'unsent_kot');
+          final estimatedRunningBill = (match.tax <= 0 &&
+                  match.billId == null &&
+                  !match.isComplimentary &&
+                  taxRate > 0 &&
+                  match.subtotal > 0)
+              ? (match.subtotal - match.discount).clamp(0.0, double.infinity) *
+                  (1.0 + taxRate)
+              : match.total;
+          return TableOption(
+            id: t.id,
+            name: t.name,
+            shortName: t.shortName,
+            zone: t.zone,
+            capacity: t.capacity,
+            status: resolvedStatus,
+            runningBill:
+                estimatedRunningBill > 0 ? estimatedRunningBill : t.runningBill,
+            activeOrderId: match.id,
+            elapsedMinutes: elapsed,
+          );
+        }).toList();
+      }
       if (_api.baseUrl.toLowerCase().contains('liverestro.com')) {
-        _resetPollTimer(seconds: 5);
+        // Per API guide: poll floor plan every 5-10s to stay safely under 500 req/min shared limit.
+        _resetPollTimer(seconds: 6);
       }
       _pendingQrOrders = results[4] as List<QrOrder>;
       _outlets = results[5] as List<OutletOption>;
@@ -1513,9 +1887,6 @@ class AppState extends ChangeNotifier {
       if (fetchedBogo.isNotEmpty || _bogoOffers.isEmpty) {
         _bogoOffers = fetchedBogo;
         unawaited(_saveBogoOffers());
-      }
-      if (results.length > 8 && results[8] is Map<int, int>) {
-        _liveKotIdByOrderId = results[8] as Map<int, int>;
       }
 
       isApiConnected = true;
@@ -1536,88 +1907,121 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  bool _isPermanentSyncError(Object e) {
+    final msg = e.toString().toLowerCase();
+    return msg.contains('400') ||
+        msg.contains('403') ||
+        msg.contains('404') ||
+        msg.contains('405') ||
+        msg.contains('422') ||
+        msg.contains('not found') ||
+        msg.contains('invalid') ||
+        msg.contains('bad request') ||
+        msg.contains('unknown column');
+  }
+
   Future<void> _flushPendingMutations() async {
     while (_pendingMutations.isNotEmpty) {
       final m = _pendingMutations.first;
-      switch (m.type) {
-        case _MutationType.createOrder:
-          final created = await _api.createOrder(
-            outletId: m.outletId!,
-            tableName: m.tableName!,
-            tableId: m.tableId,
-            customerName: m.customerName!,
-            customerPhone: m.customerPhone,
-            orderType: m.orderType!,
-            items: m.items!,
-            discountAmount: m.discountAmount ?? 0,
-            isComplimentary: m.isComplimentary ?? false,
-            isLoyalty: m.isLoyalty ?? false,
-            taxRate: m.taxRate ?? taxRate,
-            guestCount: m.guestCount ?? 1,
-            action: m.action ?? 'kot',
-            auditEvents: m.auditEvents ?? const [],
-          );
-          if (m.localId != null && created.id.isNotEmpty) {
-            _localToServerId[m.localId!] = created.id;
-          }
-        case _MutationType.settleBill:
-          final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-          await _api.settleBill(
-            id: resolvedId,
-            paymentMethod: m.paymentMethod ?? PaymentMethodType.cash,
-          );
-        case _MutationType.holdBill:
-          final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-          await _api.holdBill(id: resolvedId);
-        case _MutationType.acceptQr:
-          await _api.acceptQrOrder(m.targetId!);
-        case _MutationType.declineQr:
-          await _api.declineQrOrder(m.targetId!);
-        case _MutationType.storeStatus:
-          await _api.setStoreOnline(
-            outletId: m.outletId!,
-            isOnline: m.isOnline!,
-          );
-        case _MutationType.updateBillItems:
-          final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-          await _api.updateBillItems(
-            id: resolvedId,
-            items: m.items ?? const [],
-            kotItems: m.kotItems ?? const [],
-            discountAmount: m.discountAmount,
-            isComplimentary: m.isComplimentary,
-            isLoyalty: m.isLoyalty,
-            taxRate: m.taxRate ?? taxRate,
-            action: m.action,
-            auditEvents: m.auditEvents ?? const [],
-          );
-        case _MutationType.kitchenStatus:
-          final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
-          await _api.updateKitchenStatus(
-            id: resolvedId,
-            status: m.kitchenStatus ?? KitchenStatus.cooking,
-          );
-        case _MutationType.addTable:
-          await _api.createTable(
-            outletId: m.outletId ?? selectedOutletId,
-            zone: m.tableZone ?? 'DINING HALL',
-            tableName: m.tableName ?? 'Table',
-            capacity: m.guestCount ?? 4,
-          );
-        case _MutationType.auditEvents:
-          final resolvedId =
-              _localToServerId[m.targetId ?? ''] ?? (m.targetId ?? '');
-          await _api.postAuditEvents(
-            outletId: m.outletId ?? selectedOutletId,
-            orderRef: resolvedId,
-            billNumber: m.customerName ?? resolvedId,
-            tableName: m.tableName ?? '',
-            events: m.auditEvents ?? const [],
-          );
+      try {
+        switch (m.type) {
+          case _MutationType.createOrder:
+            final created = await _api.createOrder(
+              outletId: m.outletId!,
+              tableName: m.tableName!,
+              tableId: m.tableId,
+              customerName: m.customerName!,
+              customerPhone: m.customerPhone,
+              orderType: m.orderType!,
+              items: m.items!,
+              discountAmount: m.discountAmount ?? 0,
+              isComplimentary: m.isComplimentary ?? false,
+              isLoyalty: m.isLoyalty ?? false,
+              taxRate: m.taxRate ?? taxRate,
+              guestCount: m.guestCount ?? 1,
+              action: m.action ?? 'kot',
+              auditEvents: m.auditEvents ?? const [],
+            );
+            if (m.localId != null && created.id.isNotEmpty) {
+              _localToServerId[m.localId!] = created.id;
+            }
+          case _MutationType.settleBill:
+            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
+            await _api.settleBill(
+              id: resolvedId,
+              paymentMethod: m.paymentMethod ?? PaymentMethodType.cash,
+            );
+          case _MutationType.holdBill:
+            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
+            await _api.holdBill(id: resolvedId);
+          case _MutationType.acceptQr:
+            await _api.acceptQrOrder(m.targetId!);
+          case _MutationType.declineQr:
+            await _api.declineQrOrder(m.targetId!);
+          case _MutationType.storeStatus:
+            await _api.setStoreOnline(
+              outletId: m.outletId!,
+              isOnline: m.isOnline!,
+            );
+          case _MutationType.updateBillItems:
+            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
+            await _api.updateBillItems(
+              id: resolvedId,
+              items: m.items ?? const [],
+              kotItems: m.kotItems ?? const [],
+              discountAmount: m.discountAmount,
+              isComplimentary: m.isComplimentary,
+              isLoyalty: m.isLoyalty,
+              taxRate: m.taxRate ?? taxRate,
+              action: m.action,
+              auditEvents: m.auditEvents ?? const [],
+            );
+          case _MutationType.kitchenStatus:
+            final resolvedId = _localToServerId[m.targetId!] ?? m.targetId!;
+            await _api.updateKitchenStatus(
+              id: resolvedId,
+              status: m.kitchenStatus ?? KitchenStatus.cooking,
+            );
+          case _MutationType.addTable:
+            await _api.createTable(
+              outletId: m.outletId ?? selectedOutletId,
+              zone: m.tableZone ?? 'DINING HALL',
+              tableName: m.tableName ?? 'Table',
+              capacity: m.guestCount ?? 4,
+            );
+          case _MutationType.auditEvents:
+            final resolvedId =
+                _localToServerId[m.targetId ?? ''] ?? (m.targetId ?? '');
+            await _api.postAuditEvents(
+              outletId: m.outletId ?? selectedOutletId,
+              orderRef: resolvedId,
+              billNumber: m.customerName ?? resolvedId,
+              tableName: m.tableName ?? '',
+              events: m.auditEvents ?? const [],
+            );
+        }
+        _pendingMutations.removeAt(0);
+        _persistOfflineQueue();
+      } catch (e) {
+        lastApiError = e.toString().replaceFirst('Exception: ', '');
+        if (_isPermanentSyncError(e)) {
+          // Drop permanently rejected/stale mutations so they never jam the queue.
+          _pendingMutations.removeAt(0);
+          _persistOfflineQueue();
+          continue;
+        }
+        // Transient network/server error: stop flushing for now, but do not block reads.
+        return;
       }
-      _pendingMutations.removeAt(0);
-      _persistOfflineQueue();
     }
+  }
+
+  void clearPendingSyncQueue() {
+    _pendingMutations.clear();
+    _localToServerId.clear();
+    _persistOfflineQueue();
+    lastApiError = null;
+    notifyListeners();
   }
 
   void _enqueueMutation(_PendingMutation m) {
@@ -1774,6 +2178,7 @@ class AppState extends ChangeNotifier {
       final savedUrl = prefs[0];
       final migratedLive = await PrefsStorage.getString('live_server_migrated_v1');
       final authResetV2 = await PrefsStorage.getString('live_auth_reset_v2');
+      final queueResetV3 = await PrefsStorage.getString('live_queue_reset_v3');
       if (migratedLive != 'true' || authResetV2 != 'true') {
         _api.baseUrl = 'https://pos.liverestro.com';
         _api.authToken = '';
@@ -1789,6 +2194,13 @@ class AppState extends ChangeNotifier {
         _api.baseUrl = ServerDiscovery.normalizeBaseUrl(savedUrl);
       } else {
         _api.baseUrl = 'https://pos.liverestro.com';
+      }
+      if (queueResetV3 != 'true') {
+        _pendingMutations.clear();
+        _localToServerId.clear();
+        unawaited(PrefsStorage.setString('pending_mutations', '[]'));
+        unawaited(PrefsStorage.setString('local_server_ids', '{}'));
+        unawaited(PrefsStorage.setString('live_queue_reset_v3', 'true'));
       }
       final savedToken = prefs[1];
       final savedRefresh = prefs[2];
@@ -2964,7 +3376,7 @@ class AppState extends ChangeNotifier {
     _lastUpdated = DateTime.now();
     notifyListeners();
     if (enableLiveSync) {
-      syncFromApi();
+      unawaited(syncFromApi(forceFullCatalog: true));
     }
   }
 
@@ -3101,14 +3513,26 @@ class AppState extends ChangeNotifier {
       );
       _lastUpdated = DateTime.now();
       notifyListeners();
+      // Per API guide #15: POST /bills/{id}/payment already awards loyalty points.
+      // Only call /loyalty/earn separately after Takeaway/Delivery Save & Print.
     }
 
     if (enableLiveSync) {
       if (isApiConnected && !_localToServerId.containsKey(id) && !id.startsWith('LOCAL-')) {
+        final tblId = index >= 0 ? _orders[index].tableId : null;
         _api
-            .settleBill(id: id, paymentMethod: chosenMethod)
+            .settleBill(
+              id: id,
+              paymentMethod: chosenMethod,
+              tableId: tblId,
+            )
             .then((_) => syncFromApi(silent: true))
-            .catchError((_) {
+            .catchError((Object e) {
+          lastApiError = e.toString().replaceFirst('Exception: ', '');
+          if (_isPermanentSyncError(e)) {
+            notifyListeners();
+            return;
+          }
           _enqueueMutation(
             _PendingMutation(
               type: _MutationType.settleBill,
@@ -3459,6 +3883,7 @@ class AppState extends ChangeNotifier {
       if (isApiConnected &&
           !_localToServerId.containsKey(id) &&
           !id.startsWith('LOCAL-')) {
+        final orderTableId = index >= 0 ? _orders[index].tableId : null;
         try {
           await _api.updateBillItems(
             id: id,
@@ -3469,12 +3894,18 @@ class AppState extends ChangeNotifier {
             isLoyalty: isLoyalty,
             taxRate: taxRate,
             action: action,
+            tableId: orderTableId,
             auditEvents: auditEvents,
           );
           await syncFromApi(silent: true);
           return;
-        } catch (_) {
-          // Queue offline below
+        } catch (e) {
+          lastApiError = e.toString().replaceFirst('Exception: ', '');
+          // Only queue offline for genuine network/timeout failures, NOT server 4xx/5xx rejections.
+          if (_isPermanentSyncError(e)) {
+            notifyListeners();
+            return;
+          }
         }
       }
       _enqueueMutation(
@@ -3595,6 +4026,12 @@ class AppState extends ChangeNotifier {
   void removeTableById(int tableId) {
     _tables = _tables.where((t) => t.id != tableId).toList();
     notifyListeners();
+    if (enableLiveSync && isApiConnected && tableId > 0) {
+      unawaited(_api
+          .deleteTableApi(tableId)
+          .then((_) => syncFromApi(silent: true))
+          .catchError((_) {}));
+    }
   }
 
   void updateTable({
@@ -3638,19 +4075,67 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Fetches the live open order for a table directly via `GET /api/v1/orders/table/{tableId}`
+  /// (with fallback to `GET /api/v1/orders/{orderId}`), so older orders from previous
+  /// business days (e.g. `14h 42m`) always open, print, and settle properly.
+  Future<OrderRecord?> fetchLiveTableOrder(TableOption table) async {
+    if (!enableLiveSync || !isApiConnected) return null;
+    OrderRecord? rec = await _api.fetchTableOrder(table.id);
+    if (rec == null && (table.activeOrderId ?? '').isNotEmpty) {
+      rec = await _api.fetchOrderById(table.activeOrderId!);
+    }
+    if (rec == null) return null;
+    final enriched = (rec.tableName.isEmpty ||
+            rec.tableName == 'Counter' ||
+            rec.tableName == 'Table')
+        ? rec.copyWith(tableName: table.name)
+        : rec;
+    final idx = _orders.indexWhere(
+      (o) =>
+          o.id == enriched.id ||
+          (enriched.orderId != null &&
+              enriched.orderId! > 0 &&
+              o.orderId == enriched.orderId),
+    );
+    if (idx >= 0) {
+      _orders[idx] = enriched;
+    } else {
+      _orders.insert(0, enriched);
+    }
+    notifyListeners();
+    return enriched;
+  }
+
   Future<void> splitTableOrder({
     required int tableId,
     required List<Map<String, dynamic>> items,
   }) async {
     if (enableLiveSync && isApiConnected && tableId > 0) {
-      await _api.splitTable(tableId: tableId, items: items);
+      String? oid;
+      for (final t in _tables) {
+        if (t.id == tableId && (t.activeOrderId ?? '').isNotEmpty) {
+          oid = t.activeOrderId;
+          break;
+        }
+      }
+      await _api.splitTable(
+        tableId: tableId,
+        items: items,
+        orderId: oid,
+      );
       await syncFromApi(silent: true);
     }
   }
 
-  void renameZone(String oldZone, String newZone) {
+  void renameZone(
+    String oldZone,
+    String newZone, {
+    String? description,
+    bool? isActive,
+  }) {
     final cleanNew = newZone.trim();
     if (cleanNew.isEmpty) return;
+    final zoneId = _zoneIdByName(oldZone);
     _tables = _tables.map((t) {
       final z = t.zone.isEmpty ? 'Main Hall' : t.zone;
       if (z.toLowerCase() == oldZone.toLowerCase()) {
@@ -3666,15 +4151,41 @@ class AppState extends ChangeNotifier {
       return t;
     }).toList();
     notifyListeners();
+    if (enableLiveSync && isApiConnected && zoneId != null) {
+      unawaited(_api
+          .updateZoneApi(
+            zoneId: zoneId,
+            name: cleanNew,
+            description: description,
+            isActive: isActive,
+          )
+          .then((_) async {
+            liveZones = await _api
+                .fetchZones(outletId: selectedOutletId)
+                .catchError((_) => liveZones);
+          })
+          .catchError((_) {}));
+    }
   }
 
   void deleteZone(String zoneName) {
+    final zoneId = _zoneIdByName(zoneName);
     _tables = _tables
         .where((t) =>
             (t.zone.isEmpty ? 'Main Hall' : t.zone).toLowerCase() !=
             zoneName.toLowerCase())
         .toList();
     notifyListeners();
+    if (enableLiveSync && isApiConnected && zoneId != null) {
+      unawaited(_api
+          .deleteZoneApi(zoneId)
+          .then((_) async {
+            liveZones = await _api
+                .fetchZones(outletId: selectedOutletId)
+                .catchError((_) => liveZones);
+          })
+          .catchError((_) {}));
+    }
   }
 
   Future<void> setGoogleReviewUrl(String url) async {
@@ -3718,8 +4229,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> syncNow() async {
-    await _flushPendingMutations();
-    await syncFromApi();
+    try {
+      await _flushPendingMutations();
+    } catch (e) {
+      lastApiError = e.toString().replaceFirst('Exception: ', '');
+    }
+    await syncFromApi(forceFullCatalog: true);
+    if (isApiConnected) {
+      unawaited(syncPriority2LiveModules());
+    }
   }
 
   Future<List<MenuItemOption>> fetchAllMenuItemsAdmin() async {
@@ -3928,9 +4446,17 @@ class AppState extends ChangeNotifier {
     int targetTableId,
   ) async {
     if (isApiConnected) {
+      String? oid;
+      for (final t in _tables) {
+        if (t.id == targetTableId && (t.activeOrderId ?? '').isNotEmpty) {
+          oid = t.activeOrderId;
+          break;
+        }
+      }
       await _api.mergeTables(
         sourceTableIds: sourceTableIds,
         targetTableId: targetTableId,
+        orderId: oid,
       );
       await syncFromApi(silent: true);
       return;
@@ -3940,9 +4466,17 @@ class AppState extends ChangeNotifier {
 
   Future<void> shiftTableAdmin(int sourceTableId, int targetTableId) async {
     if (isApiConnected) {
+      String? oid;
+      for (final t in _tables) {
+        if (t.id == sourceTableId && (t.activeOrderId ?? '').isNotEmpty) {
+          oid = t.activeOrderId;
+          break;
+        }
+      }
       await _api.shiftTable(
         sourceTableId: sourceTableId,
         targetTableId: targetTableId,
+        orderId: oid,
       );
       await syncFromApi(silent: true);
       return;

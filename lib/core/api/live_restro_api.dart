@@ -699,6 +699,11 @@ class TableOption {
     this.runningBill = 0.0,
     this.activeOrderId,
     this.elapsedMinutes = 0,
+    this.zoneActive = true,
+    this.mergedIntoTable,
+    this.displayOrder = 0,
+    this.orderStatus,
+    this.fromStaffTablesEndpoint = false,
   });
 
   final int id;
@@ -710,19 +715,25 @@ class TableOption {
   final double runningBill;
   final String? activeOrderId;
   final int elapsedMinutes;
+  final bool zoneActive;
+  final String? mergedIntoTable;
+  final int displayOrder;
+  final String? orderStatus;
+  final bool fromStaffTablesEndpoint;
 
   String get displayShortName => shortName.isNotEmpty ? shortName : name;
 
   bool get isOccupied =>
-      status == 'running_kot' ||
-      status == 'occupied' ||
-      status == 'bill_requested' ||
-      status == 'hold' ||
-      runningBill > 0;
+      status != 'available' &&
+      status != 'reserved' &&
+      status != 'dirty' &&
+      status != 'maintenance' &&
+      status != 'settled';
 
   factory TableOption.fromJson(
     Map<String, dynamic> json, {
     Map<int, String> zoneLookup = const {},
+    bool fromStaffTables = false,
   }) {
     double asD(dynamic v) =>
         v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
@@ -731,25 +742,101 @@ class TableOption {
     final fullName =
         (json['name'] ?? json['table_number'] ?? 'Table').toString();
     final rawShort = (json['short_name'] ?? '').toString();
-    final fallbackShort = fullName.contains(' - ')
-        ? fullName.split(' - ').last.trim()
-        : fullName;
+    String fallbackShort = fullName;
+    if (fullName.contains(' - ') &&
+        !fullName.trim().toLowerCase().startsWith('table')) {
+      fallbackShort = fullName.split(' - ').last.trim();
+    }
     final zid = json['zone_id'] == null ? null : asI(json['zone_id']);
     final rawZone = json['zone'] ??
         json['zone_name'] ??
         (zid != null ? zoneLookup[zid] : null) ??
-        (fullName.contains(' - ') ? fullName.split(' - ').first.trim() : null) ??
+        (fullName.contains(' - ') &&
+                !fullName.trim().toLowerCase().startsWith('table')
+            ? fullName.split(' - ').first.trim()
+            : null) ??
         'DINING HALL';
+
+    // Exact status resolution matching pos.liverestro.com/tables-select (t3(table)):
+    final rawTableStatus = (json['table_status'] ?? json['status'] ?? 'available')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final rawOrderId = json['order_id'] ?? json['active_order_id'];
+    final hasOrderId = rawOrderId != null &&
+        '$rawOrderId'.trim().isNotEmpty &&
+        '$rawOrderId'.trim() != '0';
+    final rawOrderStatus =
+        (json['order_status'] ?? '').toString().trim().toLowerCase();
+
+    const directStatuses = {
+      'bill_requested',
+      'settled',
+      'dirty',
+      'reserved',
+      'maintenance',
+    };
+    final String resolvedStatus;
+    if (directStatuses.contains(rawTableStatus)) {
+      resolvedStatus = rawTableStatus;
+    } else if (hasOrderId && rawOrderStatus == 'open') {
+      resolvedStatus = 'unsent_kot';
+    } else {
+      resolvedStatus = rawTableStatus.isEmpty ? 'available' : rawTableStatus;
+    }
+
+    final isActiveStatus = resolvedStatus != 'available' &&
+        resolvedStatus != 'reserved' &&
+        resolvedStatus != 'dirty' &&
+        resolvedStatus != 'maintenance' &&
+        resolvedStatus != 'settled';
+
+    final orderTotal = asD(json['order_total']);
+    final rawRunningBill = asD(json['running_bill']);
+    final resolvedBill = isActiveStatus
+        ? (orderTotal > 0 ? orderTotal : rawRunningBill)
+        : 0.0;
+
+    int elapsed = asI(json['elapsed_minutes']);
+    if (elapsed <= 0 && isActiveStatus) {
+      final createdRaw = (json['order_created_at'] ?? '').toString().trim();
+      if (createdRaw.isNotEmpty) {
+        final parsed = DateTime.tryParse(createdRaw.replaceFirst(' ', 'T'));
+        if (parsed != null) {
+          elapsed = DateTime.now().difference(parsed).inMinutes.clamp(0, 1440);
+        }
+      }
+    }
+
+    final activeOrderId = isActiveStatus && hasOrderId
+        ? (rawOrderId is num || RegExp(r'^\d+$').hasMatch('$rawOrderId')
+            ? 'ORD-$rawOrderId'
+            : '$rawOrderId')
+        : json['active_order_id']?.toString();
+
+    final zoneActive = json['zone_active'] == null
+        ? true
+        : (json['zone_active'] != 0 &&
+            json['zone_active'] != false &&
+            json['zone_active'] != '0');
+    final mergedRaw = json['merged_into_table']?.toString().trim();
+
     return TableOption(
       id: asI(json['id'] ?? json['table_id']),
       name: fullName,
       shortName: rawShort.isNotEmpty ? rawShort : fallbackShort,
       zone: rawZone.toString().toUpperCase(),
       capacity: asI(json['capacity'] ?? json['table_capacity'] ?? 4),
-      status: (json['status'] ?? json['table_status'] ?? 'available').toString(),
-      runningBill: asD(json['running_bill']),
-      activeOrderId: json['active_order_id']?.toString(),
-      elapsedMinutes: asI(json['elapsed_minutes']),
+      status: resolvedStatus,
+      runningBill: resolvedBill,
+      activeOrderId: activeOrderId,
+      elapsedMinutes: elapsed,
+      zoneActive: zoneActive,
+      mergedIntoTable:
+          (mergedRaw != null && mergedRaw.isNotEmpty) ? mergedRaw : null,
+      displayOrder: asI(json['display_order']),
+      orderStatus: rawOrderStatus.isEmpty ? null : rawOrderStatus,
+      fromStaffTablesEndpoint: fromStaffTables,
     );
   }
 }
@@ -905,17 +992,50 @@ class LiveRestroApi {
     }
   }
 
+  String _generateIdempotencyKey() {
+    final now = DateTime.now().microsecondsSinceEpoch.toRadixString(16);
+    final rand = (identityHashCode(this) ^ now.hashCode).abs().toRadixString(16);
+    return '$now-$rand-${(++_idemCounter).toRadixString(16)}';
+  }
+
+  int _idemCounter = 0;
+
+  bool _needsIdempotencyKey(String method, String path) {
+    if (method != 'POST') return false;
+    final p = path.toLowerCase();
+    return p == '/api/v1/orders' ||
+        p == '/api/v1/orders/hold' ||
+        p == '/api/v1/orders/saveprint/takeaway' ||
+        p.endsWith('/submit-kot') ||
+        p.endsWith('/send-kot') ||
+        p.endsWith('/items') ||
+        p.endsWith('/items/batch') ||
+        p.contains('/bills/generate/') ||
+        p.endsWith('/payment') ||
+        p.endsWith('/mark-as-due');
+  }
+
   Future<Map<String, dynamic>> _requestJson(
     String method,
     String path, {
     Map<String, String>? query,
     Map<String, dynamic>? body,
     bool retryAuth = true,
+    String? idempotencyKey,
+    String? stepUpToken,
   }) async {
     final uri = _uri(path, query);
     final hasBody = body != null;
     final encodedBody = hasBody ? jsonEncode(body) : null;
     final headers = _headers(jsonBody: hasBody);
+    final effIdemKey = idempotencyKey ??
+        (_needsIdempotencyKey(method, path) ? _generateIdempotencyKey() : null);
+    if (effIdemKey != null && effIdemKey.isNotEmpty) {
+      headers['Idempotency-Key'] = effIdemKey;
+    }
+    if (stepUpToken != null && stepUpToken.isNotEmpty) {
+      headers['Authorization-StepUp'] = 'Bearer $stepUpToken';
+    }
 
     late final http.Response resp;
     switch (method) {
@@ -941,13 +1061,20 @@ class LiveRestroApi {
         throw UnsupportedError('HTTP method $method not supported');
     }
 
-    if (resp.statusCode == 401 && retryAuth && await _tryRefreshAuth()) {
+    // Per API guide: 401 from /auth/verify-pin means "wrong PIN" — never refresh or log out on it.
+    final isVerifyPin = path.contains('/auth/verify-pin');
+    if (resp.statusCode == 401 &&
+        retryAuth &&
+        !isVerifyPin &&
+        await _tryRefreshAuth()) {
       return _requestJson(
         method,
         path,
         query: query,
         body: body,
         retryAuth: false,
+        idempotencyKey: effIdemKey,
+        stepUpToken: stepUpToken,
       );
     }
 
@@ -1091,7 +1218,17 @@ class LiveRestroApi {
       'outlet_id': '$outletId',
       if (outletId > 0) 'RestroID': '$outletId',
     };
-    final json = await _getJson(endpoints.orders, query);
+    // Per API guide: use GET /api/v1/orders/recent/today instead of full-history /orders.
+    Map<String, dynamic> json;
+    if (baseUrl.toLowerCase().contains('liverestro.com')) {
+      try {
+        json = await _getJson('/api/v1/orders/recent/today', query);
+      } catch (_) {
+        json = await _getJson(endpoints.orders, query);
+      }
+    } else {
+      json = await _getJson(endpoints.orders, query);
+    }
     final primary = _extractList(json, const ['orders', 'bills', 'items']);
     final records = primary.map(OrderRecord.fromJson).toList();
 
@@ -1104,13 +1241,32 @@ class LiveRestroApi {
       final byId = <String, OrderRecord>{
         for (final r in records) r.id: r,
       };
+      final byOrderId = <int, String>{
+        for (final r in records)
+          if (r.orderId != null && r.orderId! > 0) r.orderId!: r.id,
+      };
       Future<void> mergeFrom(String path, List<String> keys) async {
         try {
           final extra = await _getJson(path, query);
           for (final item in _extractList(extra, keys)) {
             final rec = OrderRecord.fromJson(item);
-            if (rec.id.isNotEmpty) {
+            if (rec.id.isEmpty) continue;
+            // Deduplicate settled bill against its matching ORD-<order_id> entry
+            // so settled website bills never leave tables stuck as occupied!
+            final existingKey = (rec.orderId != null && rec.orderId! > 0)
+                ? byOrderId[rec.orderId!]
+                : null;
+            if (existingKey != null && existingKey != rec.id) {
+              if (rec.bucket == BillBucket.settled) {
+                byId.remove(existingKey);
+                byId[rec.id] = rec;
+                byOrderId[rec.orderId!] = rec.id;
+              }
+            } else {
               byId.putIfAbsent(rec.id, () => rec);
+              if (rec.orderId != null && rec.orderId! > 0) {
+                byOrderId.putIfAbsent(rec.orderId!, () => rec.id);
+              }
             }
           }
         } catch (_) {
@@ -1131,14 +1287,8 @@ class LiveRestroApi {
   }
 
   Future<List<OutletOption>> fetchOutlets() async {
-    var json = await _getJson(endpoints.outlets);
-    var list = _extractList(json, const ['outlets', 'restaurants']);
-    if (list.isEmpty && endpoints.outletsFallback.isNotEmpty) {
-      try {
-        json = await _getJson(endpoints.outletsFallback);
-        list = _extractList(json, const ['outlets', 'restaurants']);
-      } catch (_) {}
-    }
+    final json = await _getJson(endpoints.outlets);
+    final list = _extractList(json, const ['outlets', 'restaurants']);
     return list.map(OutletOption.fromJson).toList();
   }
 
@@ -1178,95 +1328,116 @@ class LiveRestroApi {
       'outlet_id': '$outletId',
       if (outletId > 0) 'RestroID': '$outletId',
     };
-    final tablesFuture = _getJson(endpoints.tables, query);
-    final zonesFuture = _getJson(endpoints.zones, query)
-        .catchError((_) => <String, dynamic>{});
-
-    final results = await Future.wait([tablesFuture, zonesFuture]);
-    final tablesJson = results[0];
-    final zonesJson = results[1];
-
-    final zoneLookup = <int, String>{};
-    for (final z in _extractList(zonesJson, const ['zones'])) {
-      final zid = (z['id'] as num?)?.toInt() ?? (z['zone_id'] as num?)?.toInt();
-      final zname = (z['zone_name'] ?? z['name'] ?? '').toString();
-      if (zid != null && zname.isNotEmpty) {
-        zoneLookup[zid] = zname;
+    // Primary authoritative floor-plan endpoint used by pos.liverestro.com/tables-select:
+    // GET /api/v1/orders/staff/tables (returns exact table_status, order_id, order_status,
+    // order_total, order_created_at, zone_name, zone_active, display_order, merged_into_table).
+    try {
+      final staffJson = await _getJson('/api/v1/orders/staff/tables', query);
+      final staffList = _extractList(staffJson, const ['tables']);
+      if (staffList.isNotEmpty) {
+        final mapped = staffList
+            .where((raw) =>
+                (raw['table_status'] ?? raw['status'] ?? '')
+                    .toString()
+                    .trim()
+                    .toLowerCase() !=
+                'maintenance')
+            .map((raw) => TableOption.fromJson(raw, fromStaffTables: true))
+            .toList()
+          ..sort((a, b) => a.displayOrder.compareTo(b.displayOrder));
+        return mapped;
       }
-    }
+    } catch (_) {}
 
-    final list = _extractList(tablesJson, const ['tables']);
-    if (list.isNotEmpty) {
-      return list
-          .map((raw) => TableOption.fromJson(raw, zoneLookup: zoneLookup))
-          .toList();
+    final isLiveHost = baseUrl.toLowerCase().contains('liverestro.com');
+    // Fallback for non-live/mock servers (GET /api/v1/tables)
+    if (!isLiveHost) {
+      final tablesFuture = _getJson(endpoints.tables, query);
+      final zonesFuture = _getJson(endpoints.zones, query)
+          .catchError((_) => <String, dynamic>{});
+
+      final results = await Future.wait([tablesFuture, zonesFuture]);
+      final tablesJson = results[0];
+      final zonesJson = results[1];
+
+      final zoneLookup = <int, String>{};
+      for (final z in _extractList(zonesJson, const ['zones'])) {
+        final zid = (z['id'] as num?)?.toInt() ?? (z['zone_id'] as num?)?.toInt();
+        final zname = (z['zone_name'] ?? z['name'] ?? '').toString();
+        if (zid != null && zname.isNotEmpty) {
+          zoneLookup[zid] = zname;
+        }
+      }
+
+      final list = _extractList(tablesJson, const ['tables']);
+      if (list.isNotEmpty) {
+        return list
+            .map((raw) => TableOption.fromJson(raw, zoneLookup: zoneLookup))
+            .toList();
+      }
     }
 
     // Fallback for live pos.liverestro.com where GET /tables may return []
     // while GET /qr-codes/all returns every active zone & table and
     // GET /dashboard/table-analytics returns live pending bills.
-    try {
-      final qrFuture = _getJson('/api/v1/qr-codes/all', query);
-      final analyticsFuture = _getJson('/api/v1/dashboard/table-analytics', query)
-          .catchError((_) => <String, dynamic>{});
-      final fbRes = await Future.wait([qrFuture, analyticsFuture]);
-      final qrJson = fbRes[0];
-      final anJson = fbRes[1];
+    final qrJson = await _getJson('/api/v1/qr-codes/all', query);
+    final anJson = await _getJson('/api/v1/dashboard/table-analytics', query)
+        .catchError((_) => <String, dynamic>{});
 
-      final pendingByTableId = <int, Map<String, dynamic>>{};
-      final anData = (anJson['data'] is Map<String, dynamic>)
-          ? (anJson['data'] as Map<String, dynamic>)
-          : anJson;
-      final pendingBills = anData['tables_with_pending_bills'];
-      if (pendingBills is List) {
-        for (final pb in pendingBills) {
-          if (pb is Map) {
-            final tid = (pb['table_id'] as num?)?.toInt() ?? 0;
+    final pendingByTableId = <int, Map<String, dynamic>>{};
+    final anData = (anJson['data'] is Map<String, dynamic>)
+        ? (anJson['data'] as Map<String, dynamic>)
+        : anJson;
+    final pendingBills = anData['tables_with_pending_bills'];
+    if (pendingBills is List) {
+      for (final pb in pendingBills) {
+        if (pb is Map) {
+          final tid = (pb['table_id'] as num?)?.toInt() ?? 0;
+          if (tid > 0) {
+            pendingByTableId[tid] = Map<String, dynamic>.from(pb);
+          }
+        }
+      }
+    }
+
+    final qrData = (qrJson['data'] is Map<String, dynamic>)
+        ? (qrJson['data'] as Map<String, dynamic>)
+        : qrJson;
+    final out = <TableOption>[];
+    qrData.forEach((zoneName, zVal) {
+      if (zVal is Map<String, dynamic> && zVal['tables'] is List) {
+        for (final t in zVal['tables'] as List) {
+          if (t is Map) {
+            final tid = (t['table_id'] as num?)?.toInt() ?? 0;
+            final tNum = '${t['table_number'] ?? 'Table'}';
+            final cap = (t['capacity'] as num?)?.toInt() ?? 4;
             if (tid > 0) {
-              pendingByTableId[tid] = Map<String, dynamic>.from(pb);
+              final pb = pendingByTableId[tid];
+              final billAmt = pb == null
+                  ? 0.0
+                  : (double.tryParse('${pb['amount_due'] ?? pb['order_total'] ?? 0}') ?? 0.0);
+              final mins = pb == null
+                  ? 0
+                  : ((pb['time_pending_minutes'] as num?)?.toInt() ?? 0);
+              final hasRecentBill = pb != null && mins < 1440;
+              out.add(TableOption(
+                id: tid,
+                name: '$zoneName/$tNum',
+                shortName: tNum,
+                zone: zoneName.toUpperCase(),
+                capacity: cap,
+                status: hasRecentBill ? 'bill_requested' : 'available',
+                runningBill: hasRecentBill ? billAmt : 0.0,
+                activeOrderId:
+                    hasRecentBill ? pb['bill_id']?.toString() : null,
+                elapsedMinutes: hasRecentBill ? mins : 0,
+              ));
             }
           }
         }
       }
-
-      final qrData = (qrJson['data'] is Map<String, dynamic>)
-          ? (qrJson['data'] as Map<String, dynamic>)
-          : qrJson;
-      final out = <TableOption>[];
-      qrData.forEach((zoneName, zVal) {
-        if (zVal is Map<String, dynamic> && zVal['tables'] is List) {
-          for (final t in zVal['tables'] as List) {
-            if (t is Map) {
-              final tid = (t['table_id'] as num?)?.toInt() ?? 0;
-              final tNum = '${t['table_number'] ?? 'Table'}';
-              final cap = (t['capacity'] as num?)?.toInt() ?? 4;
-              if (tid > 0) {
-                final pb = pendingByTableId[tid];
-                final billAmt = pb == null
-                    ? 0.0
-                    : (double.tryParse('${pb['amount_due'] ?? pb['order_total'] ?? 0}') ?? 0.0);
-                final mins = pb == null
-                    ? 0
-                    : ((pb['time_pending_minutes'] as num?)?.toInt() ?? 0);
-                out.add(TableOption(
-                  id: tid,
-                  name: '$zoneName/$tNum',
-                  shortName: tNum,
-                  zone: zoneName.toUpperCase(),
-                  capacity: cap,
-                  status: pb != null ? 'bill_requested' : 'available',
-                  runningBill: billAmt,
-                  activeOrderId: pb != null ? pb['bill_id']?.toString() : null,
-                  elapsedMinutes: mins > 1440 ? 0 : mins,
-                ));
-              }
-            }
-          }
-        }
-      });
-      if (out.isNotEmpty) return out;
-    } catch (_) {}
-    return const [];
+    });
+    return out;
   }
 
   Future<List<QrOrder>> fetchQrOrders({required int outletId}) async {
@@ -1276,6 +1447,166 @@ class LiveRestroApi {
     });
     final list = _extractList(json, const ['qr_orders', 'orders']);
     return list.map(QrOrder.fromJson).toList();
+  }
+
+  /// Per API guide Section 3 & 7: fetch open order for a specific table
+  /// (handles orders from previous business days not in /orders/recent/today).
+  Future<OrderRecord?> fetchTableOrder(int tableId) async {
+    if (tableId <= 0) return null;
+    try {
+      final json = await _getJson('/api/v1/orders/table/$tableId');
+      final data = json['data'] is Map<String, dynamic>
+          ? (json['data'] as Map<String, dynamic>)
+          : json;
+      final orderMap = data['order'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(data['order'] as Map)
+          : (json['order'] is Map<String, dynamic>
+              ? Map<String, dynamic>.from(json['order'] as Map)
+              : Map<String, dynamic>.from(data));
+      if (orderMap['items'] == null && data['items'] is List) {
+        orderMap['items'] = data['items'];
+      }
+      final rec = OrderRecord.fromJson(orderMap);
+      return rec.id.isNotEmpty ? rec : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Per API guide Section 7: fetch single order details via GET /api/v1/orders/{orderId}.
+  Future<OrderRecord?> fetchOrderById(String orderId) async {
+    final param = _orderIdParam(orderId);
+    if (param.isEmpty || int.tryParse(param) == null) return null;
+    try {
+      final json = await _getJson('/api/v1/orders/$param');
+      final data = json['data'] is Map<String, dynamic>
+          ? (json['data'] as Map<String, dynamic>)
+          : json;
+      final orderMap = data['order'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(data['order'] as Map)
+          : Map<String, dynamic>.from(data);
+      if (orderMap['items'] == null && data['items'] is List) {
+        orderMap['items'] = data['items'];
+      }
+      final rec = OrderRecord.fromJson(orderMap);
+      return rec.id.isNotEmpty ? rec : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic> _toLiveOrderItemPayload(OrderLineItem i) {
+    final m = i.toJson();
+    return {
+      ...m,
+      'item_id': i.itemId,
+      'quantity': i.quantity,
+      'qty': i.quantity,
+      'price': i.unitPrice,
+      'notes': i.specialInstructions,
+      'modifications': i.modifications,
+      'name': i.name,
+    };
+  }
+
+  Future<void> updateStaffTableStatus({
+    required int tableId,
+    required String status,
+  }) async {
+    if (tableId <= 0) return;
+    try {
+      await _putJson('/api/v1/orders/staff/table/$tableId', {
+        'status': status,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> updateOrderPeopleCount({
+    required String orderId,
+    required int guestCount,
+  }) async {
+    final orderParam = _orderIdParam(orderId);
+    if (int.tryParse(orderParam) == null) return;
+    await _putJson('/api/v1/orders/$orderParam/people-count', {
+      'guest_count': guestCount.clamp(0, 500),
+    });
+  }
+
+  Future<int> fetchQrPendingCount({required int outletId}) async {
+    final json = await _getJson('/api/v1/orders/qr/pending/count', {
+      'outlet_id': '$outletId',
+      if (outletId > 0) 'RestroID': '$outletId',
+    });
+    final data = json['data'] is Map ? (json['data'] as Map) : json;
+    return (data['count'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<Map<String, dynamic>> fetchWhatsAppStatus() async {
+    return _getJson('/api/v1/whatsapp/status');
+  }
+
+  Future<void> _submitKotOrFallback({
+    required String orderParam,
+    required List<Map<String, dynamic>> itemsPayload,
+    required bool printKot,
+    int outletId = 0,
+  }) async {
+    try {
+      await _postJson('/api/v1/orders/$orderParam/submit-kot', {
+        'items': itemsPayload,
+        'print': printKot,
+      });
+    } catch (e) {
+      if (e.toString().contains('HTTP 404')) {
+        await _postJson('/api/v1/orders/$orderParam/send-kot', {
+          'order_id': int.tryParse(orderParam) ?? orderParam,
+          if (outletId > 0) 'RestroID': outletId,
+        });
+      } else {
+        rethrow;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> generateBillOrSilentPrint({
+    required String orderParam,
+    double discountAmount = 0,
+    bool isComplimentary = false,
+    String? customerName,
+    String? customerPhone,
+    bool printBill = true,
+    bool isEbill = false,
+  }) async {
+    try {
+      return await _postJson(
+        endpoints.resolve(endpoints.billGenerate, {'orderId': orderParam}),
+        {
+          'service_charge': 0,
+          'discount_type': 'flat',
+          'discount_amount': discountAmount,
+          'is_complimentary': isComplimentary,
+          if (customerName != null && customerName.isNotEmpty)
+            'customer_name': customerName,
+          if (customerPhone != null && customerPhone.isNotEmpty)
+            'customer_phone': customerPhone,
+          if (isEbill)
+            'ebill': {
+              'customer_name': customerName ?? '',
+              'customer_phone': customerPhone ?? '',
+            }
+          else if (printBill)
+            'print': true,
+        },
+      );
+    } catch (_) {
+      if (printBill && !isEbill) {
+        return _postJson(
+          '/api/v1/bills/order/$orderParam/silent-print',
+          const {},
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<OrderRecord> createOrder({
@@ -1295,40 +1626,164 @@ class LiveRestroApi {
     List<OrderAuditEvent> auditEvents = const [],
     List<Map<String, dynamic>> splitPayments = const [],
   }) async {
-    final json = await _postJson(endpoints.orders, {
+    final apiOrderType = switch (orderType) {
+      OrderType.dineIn => 'dine-in',
+      OrderType.pickup => 'takeaway',
+      OrderType.delivery => 'delivery',
+    };
+    final payloadItems = items.map(_toLiveOrderItemPayload).toList();
+
+    Map<String, dynamic>? json;
+    var usedTakeawayAuto = false;
+    // Exact API guide Save & Print flow for takeaway/delivery:
+    // POST /api/v1/orders/saveprint/takeaway already creates the order, KOT, and bill.
+    if (orderType != OrderType.dineIn &&
+        (action == 'save_print' || action == 'ebill')) {
+      try {
+        json = await _postJson('/api/v1/orders/saveprint/takeaway', {
+          'order_type': apiOrderType,
+          'customer_name': customerName,
+          'customer_phone': customerPhone,
+          'discount_type': 'flat',
+          'discount_amount': discountAmount,
+          'is_complimentary': isComplimentary,
+          if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
+          'skip_printing': action == 'ebill' ? 1 : 0,
+          'items': payloadItems,
+        });
+        usedTakeawayAuto = true;
+      } catch (_) {}
+    }
+
+    json ??= await _postJson(endpoints.orders, {
       'outlet_id': outletId,
       if (outletId > 0) 'RestroID': outletId,
       'table_id': tableId,
       'table_name': tableName,
       'customer_name': customerName,
       'customer_phone': customerPhone,
-      'order_type': orderType.name,
+      'order_type': apiOrderType,
+      'guest_count': guestCount,
+      'guest_count_entered': true,
       'discount_amount': discountAmount,
       'is_complimentary': isComplimentary,
       'is_loyalty': isLoyalty,
       'tax_rate': taxRate,
-      'guest_count': guestCount,
       'action': action,
-      'items': items.map((i) => i.toJson()).toList(),
+      'items': payloadItems,
       if (auditEvents.isNotEmpty)
         'audit_events': auditEvents.map((e) => e.toJson()).toList(),
       if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
     });
+
     final orderJson = (json['order'] as Map<String, dynamic>?) ??
+        (json['data'] is Map<String, dynamic> &&
+                (json['data'] as Map<String, dynamic>)['order']
+                    is Map<String, dynamic>
+            ? ((json['data'] as Map<String, dynamic>)['order']
+                as Map<String, dynamic>)
+            : null) ??
         (json['data'] as Map<String, dynamic>?) ??
         json;
-    return OrderRecord.fromJson(orderJson);
+    final created = OrderRecord.fromJson(orderJson);
+    final rawOid = orderJson['orderId'] ??
+        orderJson['order_id'] ??
+        (json['data'] is Map ? (json['data'] as Map)['orderId'] : null) ??
+        (json['data'] is Map ? (json['data'] as Map)['order_id'] : null) ??
+        json['orderId'] ??
+        json['order_id'] ??
+        created.orderId;
+    final oid = rawOid is num ? rawOid.toInt() : int.tryParse('${rawOid ?? ''}');
+    if (oid != null && oid > 0) {
+      if (action == 'kot') {
+        await _submitKotOrFallback(
+          orderParam: '$oid',
+          itemsPayload: const [],
+          printKot: false,
+          outletId: outletId,
+        );
+      } else if (action == 'kot_print') {
+        await _submitKotOrFallback(
+          orderParam: '$oid',
+          itemsPayload: const [],
+          printKot: true,
+          outletId: outletId,
+        );
+      } else if (action == 'save_print') {
+        if (usedTakeawayAuto) {
+          // Do NOT call /bills/generate after saveprint/takeaway (per API guide #16).
+          try {
+            await _postJson('/api/v1/bills/order/$oid/silent-print', const {});
+          } catch (_) {}
+          try {
+            await _postJson('/api/v1/orders/$oid/silent-print-latest-kot', {
+              'skip_printing': 0,
+            });
+          } catch (_) {}
+        } else {
+          await generateBillOrSilentPrint(
+            orderParam: '$oid',
+            discountAmount: discountAmount,
+            isComplimentary: isComplimentary,
+            customerName: customerName,
+            customerPhone: customerPhone,
+            printBill: true,
+          );
+          if (orderType != OrderType.dineIn) {
+            try {
+              await _postJson('/api/v1/orders/$oid/silent-print-latest-kot', {
+                'skip_printing': 0,
+              });
+            } catch (_) {}
+          } else if (tableId != null && tableId > 0) {
+            await updateStaffTableStatus(
+              tableId: tableId,
+              status: 'bill_requested',
+            );
+          }
+        }
+      } else if (action == 'ebill') {
+        if (usedTakeawayAuto) {
+          await sendBillWhatsApp(
+            billId: '$oid',
+            phone: customerPhone ?? '',
+            customerName: customerName,
+            message: '',
+          );
+        } else {
+          await generateBillOrSilentPrint(
+            orderParam: '$oid',
+            discountAmount: discountAmount,
+            isComplimentary: isComplimentary,
+            customerName: customerName,
+            customerPhone: customerPhone,
+            printBill: false,
+            isEbill: true,
+          );
+          if (orderType == OrderType.dineIn && tableId != null && tableId > 0) {
+            await updateStaffTableStatus(
+              tableId: tableId,
+              status: 'bill_requested',
+            );
+          }
+        }
+      }
+    }
+    return created;
   }
 
+  /// Per API guide #3: use /api/v1/admin/tables (floor plan), not old /api/v1/tables.
   Future<TableOption> createTable({
     required int outletId,
     required String zone,
     required String tableName,
     int capacity = 4,
+    int? zoneId,
   }) async {
-    final json = await _postJson(endpoints.tables, {
+    final json = await _postJson('/api/v1/admin/tables', {
       'outlet_id': outletId,
       if (outletId > 0) 'RestroID': outletId,
+      if (zoneId != null && zoneId > 0) 'zone_id': zoneId,
       'zone': zone,
       'zone_name': zone,
       'table_name': tableName,
@@ -1342,9 +1797,12 @@ class LiveRestroApi {
     return TableOption.fromJson(tblJson);
   }
 
+  /// Per API guide #14: POST /api/v1/bills/{billId}/payment already frees the table,
+  /// closes the order/KOTs, awards loyalty points, and deducts stock.
   Future<void> settleBill({
     required String id,
     required PaymentMethodType paymentMethod,
+    int? tableId,
   }) async {
     final billParam = _billIdParam(id);
     final payload = {
@@ -1357,17 +1815,19 @@ class LiveRestroApi {
         payload,
       );
     } catch (e) {
-      // If `pos-api` requires generating a bill before settling an unbilled ORD-*
       if (id.startsWith('ORD-') && e.toString().contains('HTTP 404')) {
         final orderParam = _orderIdParam(id);
         final genResp = await _postJson(
           endpoints.resolve(endpoints.billGenerate, {'orderId': orderParam}),
           const {},
         );
-        final generatedBillId = (genResp['bill_id'] ??
-                genResp['data']?['bill_id'] ??
-                genResp['id'])
-            ?.toString();
+        final billObj = genResp['data'] is Map &&
+                (genResp['data'] as Map)['bill'] is Map
+            ? (genResp['data'] as Map)['bill'] as Map
+            : genResp;
+        final generatedBillId =
+            (billObj['bill_id'] ?? genResp['data']?['bill_id'] ?? genResp['id'])
+                ?.toString();
         if (generatedBillId != null && generatedBillId.isNotEmpty) {
           await _postJson(
             endpoints.resolve(endpoints.billPayment, {'billId': generatedBillId}),
@@ -1397,9 +1857,89 @@ class LiveRestroApi {
     bool? isLoyalty,
     double? taxRate,
     String? action,
+    int? tableId,
     List<OrderAuditEvent> auditEvents = const [],
     List<Map<String, dynamic>> splitPayments = const [],
   }) async {
+    final isOrderRef = id.startsWith('ORD-');
+    final orderParam = _orderIdParam(id);
+
+    // Exact pos.liverestro.com flows for existing orders (ORD-*) — NEVER call PUT /bills/ORD-*!
+    if (isOrderRef && int.tryParse(orderParam) != null) {
+      final kotPayload = kotItems.map(_toLiveOrderItemPayload).toList();
+      if (action == 'kot') {
+        await _submitKotOrFallback(
+          orderParam: orderParam,
+          itemsPayload: kotPayload,
+          printKot: false,
+        );
+        return;
+      }
+      if (action == 'kot_print') {
+        await _submitKotOrFallback(
+          orderParam: orderParam,
+          itemsPayload: kotPayload,
+          printKot: true,
+        );
+        return;
+      }
+      if (action == 'save') {
+        final toAdd = kotItems.isNotEmpty ? kotItems : const <OrderLineItem>[];
+        if (toAdd.length > 1) {
+          try {
+            await _postJson('/api/v1/orders/$orderParam/items/batch', {
+              'items': toAdd.map(_toLiveOrderItemPayload).toList(),
+              'stop_on_error': true,
+            });
+          } catch (_) {
+            for (final it in toAdd) {
+              await _postJson(
+                '/api/v1/orders/$orderParam/items',
+                _toLiveOrderItemPayload(it),
+              );
+            }
+          }
+        } else if (toAdd.length == 1) {
+          await _postJson(
+            '/api/v1/orders/$orderParam/items',
+            _toLiveOrderItemPayload(toAdd.first),
+          );
+        }
+        return;
+      }
+      if (action == 'save_print') {
+        await generateBillOrSilentPrint(
+          orderParam: orderParam,
+          discountAmount: discountAmount ?? 0,
+          isComplimentary: isComplimentary ?? false,
+          printBill: true,
+        );
+        if (tableId != null && tableId > 0) {
+          await updateStaffTableStatus(
+            tableId: tableId,
+            status: 'bill_requested',
+          );
+        }
+        return;
+      }
+      if (action == 'ebill') {
+        await generateBillOrSilentPrint(
+          orderParam: orderParam,
+          discountAmount: discountAmount ?? 0,
+          isComplimentary: isComplimentary ?? false,
+          printBill: false,
+          isEbill: true,
+        );
+        if (tableId != null && tableId > 0) {
+          await updateStaffTableStatus(
+            tableId: tableId,
+            status: 'bill_requested',
+          );
+        }
+        return;
+      }
+    }
+
     final billParam = _billIdParam(id);
     await _putJson(
       endpoints.resolve(endpoints.billUpdate, {'billId': billParam}),
@@ -1417,6 +1957,17 @@ class LiveRestroApi {
         if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
       },
     );
+    if (action == 'kot' || action == 'kot_print') {
+      if (int.tryParse(orderParam) != null && int.parse(orderParam) > 0) {
+        try {
+          await _submitKotOrFallback(
+            orderParam: orderParam,
+            itemsPayload: kotItems.map(_toLiveOrderItemPayload).toList(),
+            printKot: action == 'kot_print',
+          );
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> postAuditEvents({
@@ -1516,35 +2067,55 @@ class LiveRestroApi {
       'password': pin,
     };
 
+    // Primary login endpoint on pos.liverestro.com: POST /api/v1/auth/staff/login/pin
     late http.Response resp;
     resp = await _client
         .post(
-          _uri(endpoints.authLogin),
+          _uri('/api/v1/auth/staff/login/pin'),
           headers: const {
             'Accept': 'application/json',
             'Content-Type': 'application/json',
           },
-          body: jsonEncode(body),
+          body: jsonEncode({
+            'phone_number': identifier.replaceAll(RegExp(r'\D'), ''),
+            'pin': pin,
+          }),
         )
         .timeout(_timeout);
 
-    // Live pos.liverestro.com uses POST /api/v1/auth/staff/login/pin for phone+PIN login.
-    if (baseUrl.toLowerCase().contains('liverestro.com')) {
-      final pinResp = await _client
+    bool hasTokenIn(http.Response r) {
+      if (r.statusCode < 200 || r.statusCode >= 300) return false;
+      final d = _asMap(_decodeBody(r.body));
+      final c = d['data'] is Map<String, dynamic>
+          ? (d['data'] as Map<String, dynamic>)
+          : d;
+      final tm = c['tokens'] is Map<String, dynamic>
+          ? (c['tokens'] as Map<String, dynamic>)
+          : const <String, dynamic>{};
+      final t = (tm['accessToken'] ??
+              tm['access_token'] ??
+              c['accessToken'] ??
+              c['token'] ??
+              d['token'] ??
+              '')
+          .toString();
+      return t.isNotEmpty;
+    }
+
+    // Fallback to standard login route if staff PIN login is unavailable or returned no token
+    if (!hasTokenIn(resp)) {
+      final loginResp = await _client
           .post(
-            _uri('/api/v1/auth/staff/login/pin'),
+            _uri(endpoints.authLogin),
             headers: const {
               'Accept': 'application/json',
               'Content-Type': 'application/json',
             },
-            body: jsonEncode({
-              'phone_number': identifier.replaceAll(RegExp(r'\D'), ''),
-              'pin': pin,
-            }),
+            body: jsonEncode(body),
           )
           .timeout(_timeout);
-      if (pinResp.statusCode >= 200 && pinResp.statusCode < 300) {
-        resp = pinResp;
+      if (hasTokenIn(loginResp) || loginResp.statusCode >= 200 && loginResp.statusCode < 300) {
+        resp = loginResp;
       }
     }
 
@@ -1749,6 +2320,8 @@ class LiveRestroApi {
         .toList();
   }
 
+  /// Per API guide #8: use POST /api/v1/bills/order/{orderId}/ebill
+  /// (POST /api/v1/bills/{billId}/send-whatsapp does not exist -> 404).
   Future<Map<String, dynamic>> sendBillWhatsApp({
     required String billId,
     required String phone,
@@ -1756,11 +2329,10 @@ class LiveRestroApi {
     required String message,
     String googleReviewUrl = '',
   }) async {
-    return _postJson('/api/v1/bills/$billId/send-whatsapp', {
-      'phone': phone,
+    final orderParam = _orderIdParam(billId);
+    return _postJson('/api/v1/bills/order/$orderParam/ebill', {
       'customer_name': customerName,
-      'message': message,
-      if (googleReviewUrl.isNotEmpty) 'google_review_url': googleReviewUrl,
+      'customer_phone': phone,
     });
   }
 
@@ -1780,10 +2352,25 @@ class LiveRestroApi {
         .toList();
   }
 
+  /// Per API guide #10: PUT /api/v1/bogo-offers/{id} to update, POST only to create.
   Future<void> upsertBogoOffer(int outletId, BogoOfferRule rule) async {
-    await _postJson('/api/v1/bogo-offers', {
-      ...rule.toJson(),
-      'outlet_id': outletId,
+    final idNum = int.tryParse(rule.id);
+    if (idNum != null && idNum > 0) {
+      await _putJson('/api/v1/bogo-offers/${rule.id}', {
+        ...rule.toJson(),
+        'outlet_id': outletId,
+      });
+    } else {
+      await _postJson('/api/v1/bogo-offers', {
+        ...rule.toJson(),
+        'outlet_id': outletId,
+      });
+    }
+  }
+
+  Future<void> toggleBogoOffer(String id, bool isActive) async {
+    await _requestJson('PATCH', '/api/v1/bogo-offers/$id/toggle', body: {
+      'is_active': isActive,
     });
   }
 
@@ -1929,6 +2516,7 @@ class LiveRestroApi {
         .toList();
   }
 
+  /// Per API guide #9: PUT /api/v1/menu/addons/{addonId} to update, POST only to create.
   Future<MenuAddonOption> upsertMenuAddon({
     required int outletId,
     String? id,
@@ -1936,13 +2524,19 @@ class LiveRestroApi {
     required double price,
     double cost = 0.0,
   }) async {
-    final json = await _postJson('/api/v1/menu/addons', {
+    final isExisting = id != null && int.tryParse(id) != null && int.parse(id) > 0;
+    final payload = {
       'outlet_id': outletId,
-      if (id != null) 'id': id,
+      'addon_name': name,
       'name': name,
+      'addon_price': price,
       'price': price,
+      'addon_cost': cost,
       'cost': cost,
-    });
+    };
+    final json = isExisting
+        ? await _putJson('/api/v1/menu/addons/$id', payload)
+        : await _postJson('/api/v1/menu/addons', payload);
     final raw = json['addon'];
     if (raw is Map) {
       return MenuAddonOption.fromJson(Map<String, dynamic>.from(raw));
@@ -1965,46 +2559,74 @@ class LiveRestroApi {
   }) async {
     await _postJson('/api/v1/menu/categories', {
       'outlet_id': outletId,
+      'category_name': name,
       'name': name,
     });
   }
 
-  /// Assigns variants/sizes using the official API_LIST.md endpoint
-  /// `PUT /api/v1/menu/items/:itemId` (no custom `/menu/bulk-sizes` route).
+  /// Per API guide #12: use /api/v1/admin/menu/variants/bulk (PUT /menu/items ignores sizes).
   Future<void> bulkAssignSizes({
     required List<int> itemIds,
     required List<MenuVariantOption> variants,
   }) async {
-    final vList = variants.map((v) => v.toJson()).toList();
-    for (final itemId in itemIds) {
-      await _putJson('${endpoints.menuItems}/$itemId', {
+    final vList = variants
+        .map((v) => {
+              ...v.toJson(),
+              'variant_name': v.name,
+              'variant_price': v.price,
+            })
+        .toList();
+    try {
+      await _postJson('/api/v1/admin/menu/variants/bulk', {
+        'item_ids': itemIds,
         'variants': vList,
       });
+    } catch (_) {
+      for (final itemId in itemIds) {
+        for (final v in vList) {
+          await _postJson('/api/v1/admin/menu/items/$itemId/variants', v);
+        }
+      }
     }
   }
 
+  /// Per API guide #4: use POST /api/v1/orders/{orderId}/merge-tables.
   Future<void> mergeTables({
     required List<int> sourceTableIds,
     required int targetTableId,
+    String? orderId,
   }) async {
+    final oid = orderId != null ? _orderIdParam(orderId) : '';
+    if (oid.isNotEmpty && int.tryParse(oid) != null) {
+      await _postJson('/api/v1/orders/$oid/merge-tables', {
+        'table_ids': sourceTableIds,
+      });
+      return;
+    }
     await _postJson('/api/v1/tables/$targetTableId/merge', {
       'source_table_ids': sourceTableIds,
       'target_table_id': targetTableId,
     });
   }
 
-  /// Splits specific items on a table into a new order using the official
-  /// `API_LIST.md` endpoint `POST /api/v1/tables/:tableId/split`.
+  /// Per API guide #6: use PUT /api/v1/orders/{orderId}/bill-split.
   Future<Map<String, dynamic>> splitTable({
     required int tableId,
     required List<Map<String, dynamic>> items,
+    String? orderId,
   }) async {
-    return _postJson('/api/v1/tables/$tableId/split', {
-      'table_id': tableId,
-      'items': items,
+    final oid = orderId != null ? _orderIdParam(orderId) : '';
+    if (oid.isNotEmpty && int.tryParse(oid) != null) {
+      return _putJson('/api/v1/orders/$oid/bill-split', {
+        'shares': items,
+      });
+    }
+    return _putJson('/api/v1/orders/$tableId/bill-split', {
+      'shares': items,
     });
   }
 
+  /// Per API guide #3: use /api/v1/admin/tables (floor plan), not old /api/v1/tables.
   Future<void> updateTableApi({
     required int tableId,
     required String tableName,
@@ -2012,7 +2634,7 @@ class LiveRestroApi {
     String? zone,
     String? status,
   }) async {
-    await _putJson('${endpoints.tables}/$tableId', {
+    await _putJson('/api/v1/admin/tables/$tableId', {
       'table_number': tableName,
       'table_name': tableName,
       'table_capacity': capacity,
@@ -2022,8 +2644,15 @@ class LiveRestroApi {
     });
   }
 
+  /// Per API guide #3: DELETE /api/v1/admin/tables/{tableId}.
   Future<void> deleteTableApi(int tableId) async {
-    await _requestJson('DELETE', '${endpoints.tables}/$tableId');
+    await _requestJson('DELETE', '/api/v1/admin/tables/$tableId');
+  }
+
+  /// Per API guide #7: use /api/v1/admin/zones (dining areas, not kitchen stations /zones).
+  Future<List<Map<String, dynamic>>> fetchZones({required int outletId}) async {
+    final json = await _getJson('/api/v1/admin/zones', _outletQuery(outletId));
+    return _extractList(json, const ['zones']);
   }
 
   Future<Map<String, dynamic>> createZoneApi({
@@ -2031,39 +2660,53 @@ class LiveRestroApi {
     required String name,
     String description = '',
   }) async {
-    return _postJson(endpoints.zones, {
+    return _postJson('/api/v1/admin/zones', {
       'outlet_id': outletId,
       if (outletId > 0) 'RestroID': outletId,
       'zone_name': name,
       'name': name,
-      if (description.isNotEmpty) 'description': description,
+      if (description.isNotEmpty) 'zone_description': description,
+      'is_active': 1,
     });
   }
 
   Future<void> updateZoneApi({
     required String zoneId,
     required String name,
+    String? description,
+    bool? isActive,
   }) async {
-    await _putJson('${endpoints.zones}/$zoneId', {
+    await _putJson('/api/v1/admin/zones/$zoneId', {
       'zone_name': name,
       'name': name,
+      if (description != null) 'zone_description': description,
+      if (isActive != null) 'is_active': isActive ? 1 : 0,
     });
   }
 
   Future<void> deleteZoneApi(String zoneId) async {
-    await _requestJson('DELETE', '${endpoints.zones}/$zoneId');
+    await _requestJson('DELETE', '/api/v1/admin/zones/$zoneId');
   }
 
-  /// Transfers/shifts a table order using the official API_LIST.md endpoint
-  /// `POST /api/v1/tables/:tableId/transfer`.
+  /// Per API guide #5: use POST /api/v1/orders/{orderId}/transfer-table.
   Future<void> shiftTable({
     required int sourceTableId,
     required int targetTableId,
+    String? orderId,
   }) async {
+    final oid = orderId != null ? _orderIdParam(orderId) : '';
+    if (oid.isNotEmpty && int.tryParse(oid) != null) {
+      await _postJson('/api/v1/orders/$oid/transfer-table', {
+        'from_table_id': sourceTableId,
+        'to_table_id': targetTableId,
+      });
+      return;
+    }
     await _postJson('/api/v1/tables/$sourceTableId/transfer', {
       'source_table_id': sourceTableId,
       'target_table_id': targetTableId,
-      'targetTableId': targetTableId,
+      'from_table_id': sourceTableId,
+      'to_table_id': targetTableId,
     });
   }
 
@@ -2168,18 +2811,14 @@ class LiveRestroApi {
     );
   }
 
+  /// Per API guide #17: use PUT /api/v1/settings/qr-orders-online { online: bool }.
   Future<void> setStoreOnline({
     required int outletId,
     required bool isOnline,
   }) async {
-    await _putJson(
-      endpoints.resolve(endpoints.companySettings, {'restaurantId': '$outletId'}),
-      {
-        'outlet_id': outletId,
-        'is_online': isOnline,
-        'settings': {'is_online': isOnline},
-      },
-    );
+    await _putJson('/api/v1/settings/qr-orders-online', {
+      'online': isOnline,
+    });
   }
 
   /// Subscribes to Server-Sent Events (`/api/v1/events`) for real-time DB updates.
@@ -2366,24 +3005,82 @@ class LiveRestroApi {
     );
   }
 
+  /// Per API guide #18: opening_time and closing_time live in PUT /api/v1/company/{restaurantId}.
+  /// Always read existing restaurant details first so no fields are emptied.
   Future<void> updateOperatingHours({
     required int outletId,
     required String openingTime,
     required String closingTime,
   }) async {
+    Map<String, dynamic> existing = {};
+    try {
+      final res = await _getJson('/api/v1/company/$outletId');
+      final data = res['data'] is Map ? (res['data'] as Map) : res;
+      if (data['restaurant'] is Map) {
+        existing = Map<String, dynamic>.from(data['restaurant'] as Map);
+      }
+    } catch (_) {}
     await _requestJson(
       'PUT',
-      endpoints.companySettings.replaceAll('{restaurantId}', '$outletId'),
+      '/api/v1/company/$outletId',
       body: {
-        'outlet_id': outletId,
+        ...existing,
         'opening_time': openingTime,
         'closing_time': closingTime,
-        'settings': {
-          'opening_time': openingTime,
-          'closing_time': closingTime,
-        },
       },
     );
+  }
+
+  /// Per API guide #1: first login on a new phone uses authenticator code + pin-new-device.
+  Future<Map<String, dynamic>> loginWithTotp({
+    required String identifyToken,
+    required String totpCode,
+    required String deviceId,
+    String deviceName = 'Android POS',
+  }) async {
+    return _postJson('/api/v1/auth/staff/login/totp', {
+      'identify_token': identifyToken,
+      'totp_code': totpCode,
+      'device_id': deviceId,
+      'device_name': deviceName,
+    });
+  }
+
+  Future<Map<String, dynamic>> loginPinNewDevice({
+    required String totpSessionToken,
+    required String pin,
+  }) async {
+    return _postJson('/api/v1/auth/staff/login/pin-new-device', {
+      'totp_session_token': totpSessionToken,
+      'pin': pin,
+    });
+  }
+
+  Future<Map<String, dynamic>> setNewPin({
+    required String identifyToken,
+    required String newPin,
+  }) async {
+    return _postJson('/api/v1/auth/login/set-new-pin', {
+      'identify_token': identifyToken,
+      'new_pin': newPin,
+    });
+  }
+
+  /// Per API guide Section 1: Manager step-up approval for 403 APPROVAL_NEEDED actions.
+  Future<String?> verifyStepUpPin({
+    required String pin,
+    required String action,
+    required String permissionCode,
+    String reason = '',
+  }) async {
+    final res = await _postJson('/api/v1/out-of-role/step-up/verify-pin', {
+      'pin': pin,
+      'action': action,
+      'permissionCode': permissionCode,
+      if (reason.isNotEmpty) 'reason': reason,
+    });
+    final data = res['data'] is Map ? (res['data'] as Map) : res;
+    return data['stepUpToken']?.toString();
   }
 
   Future<List<Map<String, dynamic>>> fetchLoyaltyCustomers({
@@ -2594,15 +3291,22 @@ class LiveRestroApi {
     return _getJson(endpoints.dashboardKpis, _outletQuery(outletId));
   }
 
+  /// Per API guide #19: use GET /api/v1/reports/date-range (never /admin/dashboard/revenue
+  /// which returns sample numbers when a period has no bills).
   Future<Map<String, dynamic>> fetchDashboardRevenue({
     required int outletId,
     String? startDate,
     String? endDate,
   }) async {
-    return _getJson(endpoints.dashboardRevenue, {
+    final now = DateTime.now();
+    String iso(DateTime d) =>
+        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    return _getJson('/api/v1/reports/date-range', {
       ..._outletQuery(outletId),
-      if (startDate != null && startDate.isNotEmpty) 'startDate': startDate,
-      if (endDate != null && endDate.isNotEmpty) 'endDate': endDate,
+      'startDate': (startDate != null && startDate.isNotEmpty)
+          ? startDate
+          : iso(now.subtract(const Duration(days: 6))),
+      'endDate': (endDate != null && endDate.isNotEmpty) ? endDate : iso(now),
     });
   }
 

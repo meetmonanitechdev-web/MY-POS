@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1659,6 +1660,21 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
     final sgst = (double.tryParse(_sgstCtrl.text.trim()) ?? 0) / 100.0;
     final cgst = (double.tryParse(_cgstCtrl.text.trim()) ?? 0) / 100.0;
     state.setCgstSgst(cgst: cgst, sgst: sgst);
+    unawaited(state.updateCompanySettingsLive({
+      'gst_inclusive_pricing': state.gstInclusivePricing ? 1 : 0,
+      'service_charge_enabled': state.serviceChargeEnabled ? 1 : 0,
+      'service_charge_percent': state.serviceChargePercent,
+      'timezone': state.timezone,
+      'opening_time': state.openingTime,
+      'closing_time': state.closingTime,
+      'latitude': state.restaurantLatitude,
+      'longitude': state.restaurantLongitude,
+      'geofence_radius_meters': state.geofenceRadiusMeters,
+      'restrict_staff_on_site': state.restrictStaffOnSite ? 1 : 0,
+      'notify_email_orders': state.notifyEmailOrders ? 1 : 0,
+      'notify_low_inventory': state.notifyLowInventory ? 1 : 0,
+      'notify_daily_sales': state.notifyDailySales ? 1 : 0,
+    }).catchError((_) {}));
     state.notifyAdminSettingsChanged();
     if (mounted) {
       showAppToast(context, 'Admin settings saved');

@@ -554,12 +554,40 @@ class _AppShellState extends State<AppShell> {
                         ),
                       ),
                       TextButton(
-                        onPressed: state.isSyncing ? null : state.syncNow,
+                        onPressed: state.isSyncing
+                            ? null
+                            : () async {
+                                await state.syncNow();
+                                if (!context.mounted) return;
+                                final err = state.lastApiError;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      state.pendingSyncCount == 0 && err == null
+                                          ? 'Synced with live POS'
+                                          : (err != null
+                                              ? 'Sync issue: $err'
+                                              : '${state.pendingSyncCount} item(s) still pending'),
+                                    ),
+                                    duration: const Duration(seconds: 2),
+                                  ),
+                                );
+                              },
                         style: TextButton.styleFrom(
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                         ),
                         child: Text(state.isSyncing ? 'Syncing...' : 'Sync Now'),
+                      ),
+                      TextButton(
+                        onPressed:
+                            state.isSyncing ? null : state.clearPendingSyncQueue,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: const Color(0xFFB45309),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        child: const Text('Clear'),
                       ),
                     ],
                   ),

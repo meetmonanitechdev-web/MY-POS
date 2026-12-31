@@ -37,20 +37,14 @@ class _AccessManagementDialogState extends State<_AccessManagementDialog> {
   String _pin = '';
   String? _error;
 
-  bool _verifyPin() {
+  Future<bool> _verifyPin() async {
     if (_pin.length != 4) {
       setState(() => _error = 'Enter 4-digit PIN');
       return false;
     }
-    final validPins = <String>{
-      for (final u in widget.state.staffUsers)
-        if (u.isActive &&
-            !u.isRemoved &&
-            u.pin.trim().isNotEmpty &&
-            u.roleId == 'role_admin')
-          u.pin.trim(),
-    };
-    if (validPins.contains(_pin)) {
+    final ok = await widget.state.verifyAdminPinLive(_pin);
+    if (!mounted) return ok;
+    if (ok) {
       Navigator.of(context).pop(true);
       return true;
     }

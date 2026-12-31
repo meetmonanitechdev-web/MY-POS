@@ -1944,7 +1944,7 @@ class _PortalStaffManagementViewState
                           );
                           newPinCtrl.dispose();
                           if (updated != null && mounted) {
-                            state.upsertStaffUser(u.copyWith(pin: updated));
+                            await state.resetStaffPinLive(u, newPin: updated);
                             if (mounted) {
                               showAppToast(
                                   context, 'PIN updated for ${u.name}');
@@ -1956,8 +1956,8 @@ class _PortalStaffManagementViewState
                       ),
                       if (u.id != 'user_admin')
                         OutlinedButton(
-                          onPressed: () => state
-                              .upsertStaffUser(u.copyWith(isActive: !u.isActive)),
+                          onPressed: () =>
+                              state.setStaffActiveStatus(u, !u.isActive),
                           child: Text(u.isActive ? 'Disable' : 'Enable'),
                         ),
                       if (u.id != 'user_admin' && !u.isRemoved)
@@ -2172,6 +2172,10 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
                           return;
                         }
                         setDlg(() => creating = true);
+                        await widget.state.createZoneLive(
+                          name: zName,
+                          description: descCtrl.text.trim(),
+                        );
                         for (var i = 1; i <= count; i++) {
                           await widget.state.addTable(
                             zone: zName,
@@ -2258,8 +2262,13 @@ class _PortalZonesTablesViewState extends State<PortalZonesTablesView> {
               onPressed: () {
                 final newName = nameCtrl.text.trim();
                 if (newName.isEmpty) return;
-                if (newName != zoneName) {
-                  widget.state.renameZone(zoneName, newName);
+                if (newName != zoneName || descCtrl.text.trim().isNotEmpty) {
+                  widget.state.renameZone(
+                    zoneName,
+                    newName,
+                    description: descCtrl.text.trim(),
+                    isActive: active,
+                  );
                 }
                 setState(() {
                   _zoneDescriptions[newName] = descCtrl.text.trim();

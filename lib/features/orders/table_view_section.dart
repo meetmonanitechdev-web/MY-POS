@@ -218,127 +218,193 @@ class TableViewSection extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          entry.key,
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.6,
-                            color: Color(0xFFDC2626),
-                          ),
+                        Row(
+                          children: [
+                            Text(
+                              entry.key,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.6,
+                                color: Color(0xFFDC2626),
+                              ),
+                            ),
+                            if (entry.value.any((t) => !t.zoneActive)) ...[
+                              const SizedBox(width: 8),
+                              const Text(
+                                'Zone inactive',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFFB91C1C),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Divider(
+                                height: 1,
+                                thickness: 0.8,
+                                color: Color(0xFFFCA5A5),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 12),
                         Wrap(
                           spacing: spacing,
-                          runSpacing: 24,
+                          runSpacing: 26,
                           children: entry.value.map((table) {
-                            final isBlue = table.status == 'saved';
-                            final isGreen = table.status == 'bill_requested';
-                            final isYellow = table.status == 'running_kot' ||
-                                table.status == 'hold' ||
-                                table.status == 'occupied';
-                            final bgColor = isBlue
-                                ? const Color(0xFFDBEAFE)
+                            final st = table.status.toLowerCase();
+                            final isUnsentBlue =
+                                st == 'unsent_kot' || st == 'saved';
+                            final isGreen = st == 'bill_requested';
+                            final isYellow = st == 'running_kot' ||
+                                st == 'hold' ||
+                                st == 'occupied';
+                            final isReserved = st == 'reserved';
+                            final isDirty = st == 'dirty';
+                            final isAvailable = !isUnsentBlue &&
+                                !isGreen &&
+                                !isYellow &&
+                                !isReserved &&
+                                !isDirty;
+                            final bgColor = isUnsentBlue
+                                ? const Color(0xFFBFDBFE)
                                 : (isGreen
-                                    ? const Color(0xFFC6F6D5)
+                                    ? const Color(0xFFBBF7D0)
                                     : (isYellow
                                         ? const Color(0xFFFDE68A)
-                                        : Colors.white));
-                            final borderColor = isBlue
-                                ? const Color(0xFF2563EB)
-                                : (isGreen
-                                    ? const Color(0xFF16A34A)
-                                    : (isYellow
-                                        ? const Color(0xFFD97706)
-                                        : const Color(0xFFD1D5DB)));
+                                        : (isReserved
+                                            ? const Color(0xFFBAE6FD)
+                                            : (isDirty
+                                                ? const Color(0xFFE2E8F0)
+                                                : Colors.white))));
+                            final priceText = table.runningBill ==
+                                    table.runningBill.roundToDouble()
+                                ? '₹${table.runningBill.round()}'
+                                : state.formatCurrency(
+                                    table.runningBill,
+                                    respectHide: false,
+                                  );
 
-                            return InkWell(
-                              onTap: () => onOpenTable(table),
-                              borderRadius: BorderRadius.circular(12),
+                            final tile = SizedBox(
+                              width: tileWidth,
                               child: Stack(
-                                clipBehavior: Clip.none,
                                 alignment: Alignment.bottomCenter,
                                 children: [
-                                  Container(
-                                    width: tileWidth,
-                                    constraints:
-                                        const BoxConstraints(minHeight: 126),
-                                    padding:
-                                        const EdgeInsets.fromLTRB(10, 12, 10, 24),
-                                    decoration: BoxDecoration(
-                                      color: bgColor,
-                                      borderRadius: BorderRadius.circular(12),
-                                      border: Border.all(
-                                        color: borderColor,
-                                        width: (isBlue || isGreen || isYellow)
-                                            ? 1.6
-                                            : 1.1,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        if (table.isOccupied &&
-                                            table.elapsedMinutes > 0) ...[
-                                          Text(
-                                            table.elapsedMinutes >= 60
-                                                ? '${table.elapsedMinutes ~/ 60}h ${table.elapsedMinutes % 60}m'
-                                                : '${table.elapsedMinutes}m',
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.w700,
-                                              color: Color(0xFF1F2937),
-                                            ),
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 15),
+                                    child: InkWell(
+                                      onTap: () => onOpenTable(table),
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: CustomPaint(
+                                        painter: isAvailable
+                                            ? const _DashedBorderPainter(
+                                                color: Color(0xFFBBBBBB),
+                                                strokeWidth: 1.5,
+                                                radius: 8,
+                                              )
+                                            : null,
+                                        child: Container(
+                                          width: tileWidth,
+                                          constraints: const BoxConstraints(
+                                              minHeight: 112),
+                                          padding: const EdgeInsets.fromLTRB(
+                                              8, 12, 8, 18),
+                                          decoration: BoxDecoration(
+                                            color: bgColor,
+                                            borderRadius:
+                                                BorderRadius.circular(8),
+                                            border: isAvailable
+                                                ? null
+                                                : Border.all(
+                                                    color: const Color(
+                                                        0xFF999999),
+                                                    width: 1.5,
+                                                  ),
                                           ),
-                                          const SizedBox(height: 3),
-                                        ],
-                                        Text(
-                                          table.displayShortName,
-                                          textAlign: TextAlign.center,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w800,
-                                            color: Color(0xFF111827),
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: [
+                                              if (table.isOccupied &&
+                                                  table.elapsedMinutes > 0) ...[
+                                                Text(
+                                                  table.elapsedMinutes >= 60
+                                                      ? '${table.elapsedMinutes ~/ 60}h ${table.elapsedMinutes % 60}m'
+                                                      : '${table.elapsedMinutes}m',
+                                                  style: const TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: Color(0xFF000000),
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                              ],
+                                              Text(
+                                                table.displayShortName,
+                                                textAlign: TextAlign.center,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 14.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: Color(0xFF000000),
+                                                ),
+                                              ),
+                                              if (table.mergedIntoTable !=
+                                                  null) ...[
+                                                const SizedBox(height: 3),
+                                                Text(
+                                                  'With ${table.mergedIntoTable}',
+                                                  textAlign: TextAlign.center,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: Color(0xFF6B21A8),
+                                                  ),
+                                                ),
+                                              ],
+                                              if (table.isOccupied &&
+                                                  table.runningBill > 0) ...[
+                                                const SizedBox(height: 3),
+                                                Text(
+                                                  priceText,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                    fontSize: 13.5,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Color(0xFF000000),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
                                           ),
                                         ),
-                                        if (table.runningBill > 0) ...[
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            state.formatCurrency(
-                                              table.runningBill,
-                                              respectHide: false,
-                                            ),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w800,
-                                              color: Color(0xFF111827),
-                                            ),
-                                          ),
-                                        ],
-                                      ],
+                                      ),
                                     ),
                                   ),
                                   if (table.isOccupied)
                                     Positioned(
-                                      bottom: -15,
-                                      child: table.status == 'bill_requested'
+                                      bottom: 0,
+                                      child: isGreen
                                           ? _TableActionMiniBtn(
                                               tooltip: 'Settle Payment',
                                               icon: Icons.credit_card_outlined,
-                                              onTap: () =>
-                                                  (onSettleTable ?? onOpenTable)(
-                                                      table),
+                                              onTap: () => (onSettleTable ??
+                                                  onOpenTable)(table),
                                             )
                                           : Row(
                                               mainAxisSize: MainAxisSize.min,
                                               children: [
                                                 _TableActionMiniBtn(
-                                                  tooltip: 'View Order',
+                                                  tooltip: 'View order details',
                                                   icon: Icons
                                                       .visibility_outlined,
                                                   onTap: () => (onViewTable ??
@@ -346,7 +412,7 @@ class TableViewSection extends StatelessWidget {
                                                 ),
                                                 const SizedBox(width: 10),
                                                 _TableActionMiniBtn(
-                                                  tooltip: 'Save & Print Bill',
+                                                  tooltip: 'Print bill',
                                                   icon: Icons.print_outlined,
                                                   onTap: () => (onPrintTable ??
                                                       onOpenTable)(table),
@@ -357,6 +423,10 @@ class TableViewSection extends StatelessWidget {
                                 ],
                               ),
                             );
+                            if (!table.zoneActive) {
+                              return Opacity(opacity: 0.7, child: tile);
+                            }
+                            return tile;
                           }).toList(),
                         ),
                       ],
@@ -389,29 +459,71 @@ class _TableActionMiniBtn extends StatelessWidget {
       message: tooltip,
       child: Material(
         color: Colors.white,
-        elevation: 1.5,
+        elevation: 1.0,
         shadowColor: const Color(0x22000000),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(6),
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(6),
           child: Container(
-            width: 44,
-            height: 34,
+            width: 34,
+            height: 30,
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF9CA3AF)),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: const Color(0xFF000000), width: 1.0),
             ),
             child: Icon(
               icon,
-              size: 20,
-              color: const Color(0xFF1F2937),
+              size: 18,
+              color: const Color(0xFF000000),
             ),
           ),
         ),
       ),
     );
   }
+}
+
+class _DashedBorderPainter extends CustomPainter {
+  const _DashedBorderPainter({
+    required this.color,
+    this.strokeWidth = 1.5,
+    this.radius = 8.0,
+  });
+
+  static const double _dashWidth = 5.0;
+  static const double _dashGap = 3.5;
+
+  final Color color;
+  final double strokeWidth;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = strokeWidth
+      ..style = PaintingStyle.stroke;
+    final rrect = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      Radius.circular(radius),
+    ).deflate(strokeWidth / 2);
+    final path = Path()..addRRect(rrect);
+    for (final metric in path.computeMetrics()) {
+      double distance = 0;
+      while (distance < metric.length) {
+        final next = (distance + _dashWidth).clamp(0.0, metric.length);
+        canvas.drawPath(metric.extractPath(distance, next), paint);
+        distance += _dashWidth + _dashGap;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedBorderPainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.strokeWidth != strokeWidth ||
+      oldDelegate.radius != radius;
 }
 
 /// Modal dialog for adding a new floor table to an existing or custom zone.

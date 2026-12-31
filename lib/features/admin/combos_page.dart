@@ -291,6 +291,15 @@ class _CombosPageState extends State<CombosPage> {
                                   id: c.id,
                                   isAvailable: v,
                                 );
+                                if (c.itemCode.startsWith('CMB') ||
+                                    c.category.toLowerCase() == 'combos') {
+                                  await state
+                                      .updateLiveCombo(
+                                        comboId: '${c.id}',
+                                        body: {'is_available': v ? 1 : 0},
+                                      )
+                                      .catchError((_) {});
+                                }
                                 await _load();
                               },
                             ),
@@ -299,6 +308,12 @@ class _CombosPageState extends State<CombosPage> {
                                   color: Color(0xFFDC2626)),
                               onPressed: () async {
                                 await state.deleteMenuItemAdmin(c.id);
+                                if (c.itemCode.startsWith('CMB') ||
+                                    c.category.toLowerCase() == 'combos') {
+                                  await state
+                                      .deleteLiveCombo('${c.id}')
+                                      .catchError((_) {});
+                                }
                                 await _load();
                                 if (context.mounted) {
                                   showAppToast(

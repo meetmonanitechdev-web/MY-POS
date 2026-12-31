@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 /// Domain models and mock data for LiveRestro Admin & POS.
 enum OrderType {
   dineIn('Dine-In'),
@@ -112,11 +114,21 @@ class OrderLineItem {
       };
 
   static OrderLineItem fromJson(Map<String, dynamic> i) {
-    final rawMods = i['modifications'] ?? i['modifications_json'];
+    final rawMods = i['modifications'] ?? i['modifiers'] ?? i['addons'] ?? i['modifications_json'];
     List<String> mods = const [];
-    if (rawMods is List) {
+    if (rawMods is String && rawMods.trim().startsWith('[')) {
+      try {
+        final decoded = jsonDecode(rawMods);
+        if (decoded is List) {
+          mods = decoded
+              .map((m) => m is Map ? (m['name'] ?? m.toString()).toString() : m.toString())
+              .where((m) => m.trim().isNotEmpty)
+              .toList();
+        }
+      } catch (_) {}
+    } else if (rawMods is List) {
       mods = rawMods
-          .map((m) => m.toString())
+          .map((m) => m is Map ? (m['name'] ?? m.toString()).toString() : m.toString())
           .where((m) => m.trim().isNotEmpty)
           .toList();
     }
@@ -127,7 +139,8 @@ class OrderLineItem {
       unitPrice: _asDouble(i['unit_price'] ?? i['price'] ?? i['Price']),
       modifications: mods,
       specialInstructions:
-          (i['special_instructions'] ?? i['notes'] ?? '').toString(),
+          (i['special_instructions'] ?? i['item_notes'] ?? i['notes'] ?? '')
+              .toString(),
     );
   }
 
@@ -361,9 +374,9 @@ class OrderRecord {
         .map(OrderLineItem.fromJson)
         .toList();
 
-    final parsedBillId = _asIntOrNull(json['bill_id']);
-    final parsedOrderId = _asIntOrNull(json['order_id']);
-    final parsedTableId = _asIntOrNull(json['table_id']);
+    final parsedBillId = _asIntOrNull(json['bill_id'] ?? json['billId']);
+    final parsedOrderId = _asIntOrNull(json['order_id'] ?? json['orderId']);
+    final parsedTableId = _asIntOrNull(json['table_id'] ?? json['tableId']);
     final rawId = (json['id'] ?? '').toString();
     final resolvedId = rawId.isNotEmpty
         ? rawId
@@ -379,13 +392,23 @@ class OrderRecord {
             ? _asDouble(json['tax_amount'])
             : (cgst + sgst));
 
+    final rawSubtotal = _asDouble(json['subtotal']);
+    final computedItemsSubtotal =
+        items.fold<double>(0.0, (s, i) => s + i.lineTotal);
+    final rawTotal = _asDouble(json['total']);
+    final resolvedSubtotal = rawSubtotal > 0
+        ? rawSubtotal
+        : (computedItemsSubtotal > 0 ? computedItemsSubtotal : rawTotal);
+
     return OrderRecord(
       id: resolvedId,
       billId: parsedBillId,
       orderId: parsedOrderId,
       tableId: parsedTableId,
       billNumber: (json['bill_number'] ??
+              json['billNumber'] ??
               json['order_number'] ??
+              json['orderNumber'] ??
               (resolvedId.isNotEmpty ? resolvedId : ''))
           .toString(),
       tableName: (json['table_name'] ??
@@ -411,7 +434,7 @@ class OrderRecord {
       paymentMethod: paymentMethod,
       itemsCount: _asIntOrNull(json['items_count'] ?? json['total_items']) ??
           items.fold<int>(0, (s, i) => s + i.quantity),
-      subtotal: _asDouble(json['subtotal']),
+      subtotal: resolvedSubtotal,
       discount: _asDouble(json['discount'] ?? json['discount_amount']),
       tax: tax,
       createdAt: DateTime.tryParse(
@@ -434,7 +457,20 @@ class OrderRecord {
           .toList(),
       isComplimentary: isComp,
       isLoyalty: json['is_loyalty'] == true || json['is_loyalty'] == 1,
-      isKotSent: json['kot_sent'] == true || json['kot_sent'] == 1,
+      isKotSent: json['kot_sent'] == true ||
+          json['kot_sent'] == 1 ||
+          rawBillStatus == 'in_progress' ||
+          rawBillStatus == 'kot_sent' ||
+          rawBillStatus == 'preparing' ||
+          rawBillStatus == 'ready' ||
+          rawItems.any((it) {
+            if (it is! Map) return false;
+            final ist = (it['status'] ?? '').toString().trim().toLowerCase();
+            return ist == 'sent_to_kitchen' ||
+                ist == 'preparing' ||
+                ist == 'ready' ||
+                ist == 'served';
+          }),
       isCancelled: isCanc,
       splitPayments: ((json['split_payments'] as List<dynamic>?) ?? const [])
           .whereType<Map>()

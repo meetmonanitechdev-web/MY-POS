@@ -216,7 +216,11 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   }
 
   Future<void> _viewTableOrder(AppState state, TableOption table) async {
-    final existing = _resolveActiveOrderForTable(state, table);
+    var existing = _resolveActiveOrderForTable(state, table);
+    if (existing == null && state.enableLiveSync && table.isOccupied) {
+      existing = await state.fetchLiveTableOrder(table);
+      if (!mounted) return;
+    }
     if (existing != null) {
       showOrderDetailSheet(context, existing);
     } else {
@@ -226,6 +230,10 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
   Future<void> _printTableBill(AppState state, TableOption table) async {
     var existing = _resolveActiveOrderForTable(state, table);
+    if (existing == null && state.enableLiveSync) {
+      existing = await state.fetchLiveTableOrder(table);
+      if (!mounted) return;
+    }
     if (existing == null && state.enableLiveSync) {
       await state.syncFromApi(silent: true);
       if (!mounted) return;
@@ -259,7 +267,11 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   }
 
   Future<void> _settleTableBill(AppState state, TableOption table) async {
-    final existing = _resolveActiveOrderForTable(state, table);
+    var existing = _resolveActiveOrderForTable(state, table);
+    if (existing == null && state.enableLiveSync && table.isOccupied) {
+      existing = await state.fetchLiveTableOrder(table);
+      if (!mounted) return;
+    }
     if (existing == null) {
       await _openTable(state, table);
       return;
@@ -271,7 +283,11 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
     if (_openingTable) return;
     _openingTable = true;
     try {
-      final existing = _resolveActiveOrderForTable(state, table);
+      var existing = _resolveActiveOrderForTable(state, table);
+      if (existing == null && state.enableLiveSync && table.isOccupied) {
+        existing = await state.fetchLiveTableOrder(table);
+        if (!mounted) return;
+      }
 
       if (existing == null && !table.isOccupied) {
         final held = _findHeldOrderForTable(state, table);
@@ -360,7 +376,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
           }
         }
 
-        _savedAlready = table.status == 'saved' || isPrintedTable;
+        _savedAlready = table.status == 'saved' ||
+            table.status == 'unsent_kot' ||
+            isPrintedTable;
         _savedSignature = _savedAlready ? _cartSignature() : '';
         _customerNameCtrl.text =
             existing != null && existing.customerName != 'Walk-in Guest'
@@ -880,6 +898,7 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
 
     if (_editingOrderId != null) {
       final isSavedOrPrinted = _selectedTable?.status == 'saved' ||
+          _selectedTable?.status == 'unsent_kot' ||
           _selectedTable?.status == 'bill_requested';
       final modEvents = isSavedOrPrinted &&
               (action == 'save' || action == 'save_print' || action == 'ebill')
