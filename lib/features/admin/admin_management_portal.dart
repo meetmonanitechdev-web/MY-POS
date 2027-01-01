@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/api/live_restro_api.dart';
@@ -1067,15 +1068,8 @@ class _PortalStaffManagementViewState
   bool _allowAllTables = true;
   String _shiftStart = '08:00';
   String _shiftEnd = '16:00';
-  final Set<String> _allowedDays = <String>{
-    'Mon',
-    'Tue',
-    'Wed',
-    'Thu',
-    'Fri',
-    'Sat',
-    'Sun',
-  };
+  static const _weekDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  final Set<String> _allowedDays = {..._weekDays};
   final Set<int> _selectedTableIds = <int>{};
 
   @override
@@ -1090,8 +1084,19 @@ class _PortalStaffManagementViewState
     super.dispose();
   }
 
-  void _openForm(PosStaffUser? user) {
+  Future<void> _openForm(PosStaffUser? user) async {
+    Map<String, dynamic>? limits;
+    if (user != null) {
+      // Without them the form would show, and save, "no limits"
+      final loaded = await savedOrToast(context,
+          () async => limits = await widget.state.fetchStaffLimits(user));
+      if (!loaded || !mounted) return;
+    }
     setState(() {
+      _shiftStart = '08:00';
+      _shiftEnd = '16:00';
+      _allowedDays.addAll(_weekDays);
+      _selectedTableIds.clear();
       _creating = true;
       _editing = user;
       if (user == null) {
@@ -1119,9 +1124,43 @@ class _PortalStaffManagementViewState
         _geofence = user.geofenceLogin;
         _shiftRestrictions = user.shiftRestrictions;
         _allowAllTables = user.allowAllTables;
+        if (limits != null) _useLimits(limits!);
       }
     });
   }
+
+  void _useLimits(Map<String, dynamic> l) {
+    bool on(String key) => l[key] == true || intOrNull(l[key]) == 1;
+    // The server has 08:00:00, the form 08:00
+    String time(String key, String otherwise) {
+      final v = '${l[key] ?? ''}';
+      return v.length >= 5 ? v.substring(0, 5) : otherwise;
+    }
+
+    _geofence = on('require_location_restriction');
+    _shiftRestrictions = on('shift_enabled');
+    _shiftStart = time('shift_start_time', _shiftStart);
+    _shiftEnd = time('shift_end_time', _shiftEnd);
+    final days = '${l['shift_days'] ?? ''}'.split(',').map((d) => d.trim());
+    if (_weekDays.any(days.contains)) _allowedDays.retainAll(days);
+    final tables = l['assigned_tables'];
+    final ids = tables is String && tables.isNotEmpty ? jsonDecode(tables) : tables;
+    if (ids is List) _selectedTableIds.addAll(ids.map(intOrNull).nonNulls);
+    _allowAllTables = _selectedTableIds.isEmpty;
+  }
+
+  Map<String, dynamic> get _limits => {
+        'requireLocationRestriction': _geofence,
+        'shiftEnabled': _shiftRestrictions,
+        'shiftStartTime': _shiftRestrictions ? _shiftStart : null,
+        'shiftEndTime': _shiftRestrictions ? _shiftEnd : null,
+        'shiftDays': _shiftRestrictions
+            ? _weekDays.where(_allowedDays.contains).join(',')
+            : null,
+        // For the server an empty list is every table
+        'assignedTableIds':
+            _allowAllTables ? const <int>[] : _selectedTableIds.toList(),
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -1415,8 +1454,9 @@ class _PortalStaffManagementViewState
                       title: const Text('Geofence Login',
                           style: TextStyle(
                               fontSize: 13.5, fontWeight: FontWeight.w700)),
-                      subtitle: const Text('Restrict to 100m radius',
-                          style: TextStyle(fontSize: 11.5)),
+                      subtitle: Text(
+                          'Restrict to ${state.restaurantLocation.radius.round()}m radius',
+                          style: const TextStyle(fontSize: 11.5)),
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -1703,6 +1743,20 @@ class _PortalStaffManagementViewState
                                       : 'Enter Name, 10-digit Phone & 4-digit PIN');
                               return;
                             }
+                            final wrongLimit = _shiftRestrictions &&
+                                    _allowedDays.isEmpty
+                                ? 'Choose at least one day of the shift'
+                                : _shiftRestrictions &&
+                                        _shiftStart.compareTo(_shiftEnd) >= 0
+                                    ? 'The shift must end later than it starts'
+                                    : !_allowAllTables &&
+                                            _selectedTableIds.isEmpty
+                                        ? 'Choose at least one table, or "Allow all tables"'
+                                        : null;
+                            if (wrongLimit != null) {
+                              showAppToast(context, wrongLimit, isError: true);
+                              return;
+                            }
                             final user = (_editing ??
                                     PosStaffUser(
                                       id: 'user_${DateTime.now().millisecondsSinceEpoch}',
@@ -1725,7 +1779,8 @@ class _PortalStaffManagementViewState
                               allowAllTables: _allowAllTables,
                             );
                             setState(() => _creating = false);
-                            final result = await state.upsertStaffUser(user);
+                            final result = await state.upsertStaffUser(user,
+                                limits: _limits);
                             if (!context.mounted || !result.saved) return;
                             if (result.setupCode.isNotEmpty) {
                               await showStaffSetupCode(

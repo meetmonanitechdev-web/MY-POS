@@ -1716,6 +1716,85 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
   bool _loaded = false;
   bool _uploadingQr = false;
 
+  double _radius = 1000;
+  bool _restrict = false;
+  late RestaurantLocation _shownLocation; // as it was before any edit here
+
+  RestaurantLocation get _location => (
+        latitude: _latCtrl.text.trim(),
+        longitude: _lngCtrl.text.trim(),
+        radius: _radius,
+        restrict: _restrict,
+      );
+
+  void _showLocation(RestaurantLocation l) {
+    _latCtrl.text = l.latitude;
+    _lngCtrl.text = l.longitude;
+    _radius = l.radius;
+    _restrict = l.restrict;
+    _shownLocation = l;
+  }
+
+  static const _noBackups =
+      'No backups found. Click "Create Backup Now" to start.';
+  List<Map<String, dynamic>> _backups = const [];
+  int _backupsTotal = 0;
+  String _backupsNote = _noBackups;
+  String _backupSchedule = '…';
+  bool _backingUp = false;
+
+  Future<void> _loadBackups(AppState state) async {
+    try {
+      final found = await state.fetchBackupsAdmin();
+      _backups = found.rows;
+      _backupsTotal = found.total;
+      _backupsNote = _noBackups;
+    } on Exception catch (e) {
+      _backupsNote = AppState.errorText(e);
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadBackupSchedule(AppState state) async {
+    try {
+      final s = await state.fetchBackupScheduleAdmin();
+      _backupSchedule = s == null ? 'Not connected' : _scheduleText(s);
+    } on Exception catch (e) {
+      _backupSchedule = AppState.errorText(e);
+    }
+    if (mounted) setState(() {});
+  }
+
+  static String _scheduleText(Map<String, dynamic> s) {
+    String mark(String key) =>
+        s[key] == true || intOrNull(s[key]) == 1 ? '✓' : '✗';
+    const days = [
+      'Sunday', 'Monday', 'Tuesday', 'Wednesday', //
+      'Thursday', 'Friday', 'Saturday', 'Sunday',
+    ];
+    final day = days[(intOrNull(s['weekly_day']) ?? 1).clamp(0, 7)];
+    return '${mark('daily_enabled')} Daily at ${s['daily_time']} • '
+        '${mark('weekly_enabled')} Weekly on $day at ${s['weekly_time']}\n'
+        '${mark('monthly_enabled')} Monthly on day ${s['monthly_day']} • '
+        'Keep up to ${s['max_backups_to_keep']} backups';
+  }
+
+  static String _backupText(Map<String, dynamic> b) {
+    final at = DateTime.tryParse('${b['created_at']}'.replaceFirst(' ', 'T'));
+    return 'Backup ${at == null ? '' : at.toLocal().toString().substring(0, 16)}'
+        ' • ${b['backup_type']}'
+        ' • ${(doubleOrNull(b['file_size_mb']) ?? 0).toStringAsFixed(2)} MB';
+  }
+
+  Future<void> _createBackup(AppState state) async {
+    setState(() => _backingUp = true);
+    final saved = await savedOrToast(context, state.createBackupAdmin);
+    if (saved && mounted) showAppToast(context, 'Backup created');
+    // Also after an error: the server may have finished it after the wait was over
+    await _loadBackups(state);
+    if (mounted) setState(() => _backingUp = false);
+  }
+
   Future<void> _pickAndSaveQr(AppState state) async {
     if (_uploadingQr) return;
     setState(() => _uploadingQr = true);
@@ -1738,9 +1817,15 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final state = AppStateScope.of(context);
     if (!_loaded) {
       _loaded = true;
-      _syncFromState(AppStateScope.of(context));
+      _syncFromState(state);
+      unawaited(_loadBackups(state));
+      unawaited(_loadBackupSchedule(state));
+    } else if (_location == _shownLocation &&
+        state.restaurantLocation != _shownLocation) {
+      _showLocation(state.restaurantLocation); // loaded after the page opened
     }
   }
 
@@ -1753,8 +1838,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
     _fssaiCtrl.text = state.restaurantFssai;
     _sgstCtrl.text = state.sgstPercent.toStringAsFixed(1);
     _cgstCtrl.text = state.cgstPercent.toStringAsFixed(1);
-    _latCtrl.text = state.restaurantLatitude;
-    _lngCtrl.text = state.restaurantLongitude;
+    _showLocation(state.restaurantLocation);
     _upiCtrl.text = state.merchantUpiId;
   }
 
@@ -1774,7 +1858,20 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
     super.dispose();
   }
 
-  void _saveAll(AppState state) {
+  Future<void> _saveAll(AppState state) async {
+    final location = _location;
+    var locationSaved = Future.value(true);
+    if (location != _shownLocation) {
+      final lat = double.tryParse(location.latitude);
+      final lng = double.tryParse(location.longitude);
+      if (lat == null || lng == null || lat.abs() > 90 || lng.abs() > 180) {
+        showAppToast(
+            context, 'Enter the latitude and longitude of the restaurant',
+            isError: true);
+        return;
+      }
+      locationSaved = state.saveRestaurantLocation(location);
+    }
     state.setRestaurantProfile(
       name: _nameCtrl.text,
       address: _addrCtrl.text,
@@ -1786,14 +1883,14 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
       upiId: _upiCtrl.text,
     );
     state.setRestaurantEmail(_emailCtrl.text.trim());
-    state.restaurantLatitude = _latCtrl.text.trim();
-    state.restaurantLongitude = _lngCtrl.text.trim();
     final sgst = (double.tryParse(_sgstCtrl.text.trim()) ?? 0) / 100.0;
     final cgst = (double.tryParse(_cgstCtrl.text.trim()) ?? 0) / 100.0;
     state.setCgstSgst(cgst: cgst, sgst: sgst);
     unawaited(state.saveBillingSettingsLive());
     state.notifyAdminSettingsChanged();
+    if (!await locationSaved) return; // the reason is already shown
     if (mounted) {
+      setState(() => _shownLocation = location);
       showAppToast(context, 'Admin settings saved');
     }
   }
@@ -2396,13 +2493,13 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: state.restrictStaffOnSite
+                  color: _shownLocation.restrict
                       ? const Color(0xFFFEF3C7)
                       : const Color(0xFFDCFCE7),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  state.restrictStaffOnSite
+                  _shownLocation.restrict
                       ? '⚠️ Staff Location Restrictions: ENABLED'
                       : '✓ Staff Location Restrictions: DISABLED\nStaff can login from anywhere.',
                   style: const TextStyle(
@@ -2439,26 +2536,24 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Geofence Radius: ${state.geofenceRadiusMeters.round()}m',
+                'Geofence Radius: ${_radius.round()}m',
                 style:
                     const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
               ),
               Slider(
-                value: state.geofenceRadiusMeters.clamp(200, 2000),
+                value: _radius.clamp(200, 2000),
                 min: 200,
                 max: 2000,
                 divisions: 18,
-                label: '${state.geofenceRadiusMeters.round()}m',
-                onChanged: (v) =>
-                    setState(() => state.geofenceRadiusMeters = v),
+                label: '${_radius.round()}m',
+                onChanged: (v) => setState(() => _radius = v),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Restrict Staff to On-Site Only',
                     style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
-                value: state.restrictStaffOnSite,
-                onChanged: (v) =>
-                    setState(() => state.restrictStaffOnSite = v),
+                value: _restrict,
+                onChanged: (v) => setState(() => _restrict = v),
               ),
               SizedBox(
                 width: double.infinity,
@@ -2547,12 +2642,10 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                         backgroundColor: const Color(0xFF16A34A)),
-                    onPressed: () {
-                      state.createBackupSnapshot();
-                      showAppToast(context, 'Backup snapshot created');
-                    },
+                    onPressed: _backingUp ? null : () => _createBackup(state),
                     icon: const Icon(Icons.backup_outlined, size: 16),
-                    label: const Text('Create Backup Now'),
+                    label: Text(
+                        _backingUp ? 'Creating…' : 'Create Backup Now'),
                   ),
                 ],
               ),
@@ -2564,28 +2657,31 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                   color: const Color(0xFFEFF6FF),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: const Text(
-                  '📅 Backup Schedule\n✓ Daily at 02:00:00 • ✓ Weekly on Monday at 02:00:00\n✓ Monthly on day 1 • Keep up to 30 backups',
-                  style: TextStyle(fontSize: 11.5, color: Color(0xFF1E3A8A)),
+                child: Text(
+                  '📅 Backup Schedule\n$_backupSchedule',
+                  style: const TextStyle(
+                      fontSize: 11.5, color: Color(0xFF1E3A8A)),
                 ),
               ),
               const SizedBox(height: 8),
-              Text('Backups (${state.backupRecords.length})',
+              Text('Backups ($_backupsTotal)',
                   style: const TextStyle(fontWeight: FontWeight.w700)),
-              if (state.backupRecords.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('No backups found. Click "Create Backup Now" to start.',
-                      style: TextStyle(fontSize: 12, color: Color(0xFF6B7280))),
+              if (_backups.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Text(_backupsNote,
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFF6B7280))),
                 )
               else
-                for (final b in state.backupRecords)
+                for (final b in _backups)
                   ListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.archive_outlined,
                         color: AppTheme.brandPlum),
-                    title: Text(b, style: const TextStyle(fontSize: 12)),
+                    title: Text(_backupText(b),
+                        style: const TextStyle(fontSize: 12)),
                   ),
             ],
           ),

@@ -105,7 +105,7 @@ void main() {
     // 3. Banquet payment & cancel/refund
     await api.recordBanquetPayment(
       id: '99',
-      paymentStage: 'balance',
+      paymentStage: 'remaining',
       amountPaid: 5000,
       paymentDate: '2027-01-01',
       paymentMethod: 'upi',
@@ -115,7 +115,7 @@ void main() {
     expect(recorded.any((r) =>
         r.method == 'POST' &&
         r.path == '/api/v1/banquets/99/payment' &&
-        jsonDecode(r.body)['payment_stage'] == 'balance' &&
+        jsonDecode(r.body)['payment_stage'] == 'remaining' &&
         jsonDecode(r.body)['amount_paid'] == 5000 &&
         jsonDecode(r.body)['payment_method'] == 'upi' &&
         jsonDecode(r.body)['reference_id'] == 'TXN123'), isTrue);

@@ -628,6 +628,7 @@ class OrderRecord {
   OrderRecord copyWith({
     String? tableName,
     int? billId,
+    String? billNumber,
     String? customerName,
     String? customerPhone,
     BillBucket? bucket,
@@ -659,7 +660,7 @@ class OrderRecord {
       billId: billId ?? this.billId,
       orderId: orderId,
       tableId: tableId,
-      billNumber: billNumber,
+      billNumber: billNumber ?? this.billNumber,
       tableName: tableName ?? this.tableName,
       customerName: customerName ?? this.customerName,
       customerPhone: customerPhone ?? this.customerPhone,

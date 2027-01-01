@@ -7,6 +7,7 @@ import '../api/live_restro_api.dart';
 import '../api/server_discovery.dart';
 import '../data/mock_data.dart';
 import '../data/rbac_models.dart';
+import '../location/device_location.dart';
 import '../storage/prefs_storage.dart';
 import '../voice/voice_announcer.dart';
 
@@ -25,6 +26,14 @@ enum PrinterDriverMode {
 }
 
 /// Global reactive state for LiveRestro Admin & POS, synced with the live API.
+/// Coordinates as typed (empty when not set), and the radius in meters staff may log in from.
+typedef RestaurantLocation = ({
+  String latitude,
+  String longitude,
+  double radius,
+  bool restrict,
+});
+
 class AppState extends ChangeNotifier {
   AppState({
     LiveRestroApi? api,
@@ -45,6 +54,7 @@ class AppState extends ChangeNotifier {
         _lastUpdated = DateTime.now() {
     _assignDailyTokens();
     _api.onApprovalNeeded = _askManager;
+    _api.onLocationNeeded = devicePosition;
     _api.taxRules = () => taxRules;
     _api.onSessionEnded = _endSession;
     if (enableLiveSync) {
@@ -935,6 +945,13 @@ class AppState extends ChangeNotifier {
     restaurantFssai = text('license_number') ?? restaurantFssai;
     merchantUpiId = text('upi_id') ?? merchantUpiId;
     googleReviewUrl = text('google_review_url') ?? googleReviewUrl;
+    restaurantLocation = (
+      latitude: '${doubleOrNull(row['latitude']) ?? ''}',
+      longitude: '${doubleOrNull(row['longitude']) ?? ''}',
+      radius: doubleOrNull(row['geofence_radius_meters']) ?? 1000,
+      restrict: row['location_restriction_enabled'] == true ||
+          intOrNull(row['location_restriction_enabled']) == 1,
+    );
     // The server has 09:00:00, the app 09:00
     final open = text('opening_time'), close = text('closing_time');
     if (open != null && open.length >= 5) openingTime = open.substring(0, 5);
@@ -1273,27 +1290,41 @@ class AppState extends ChangeNotifier {
   bool serviceChargeEnabled = false;
   double serviceChargePercent = 5.0;
   String timezone = 'Asia/Kolkata (IST)';
-  String restaurantLatitude = '';
-  String restaurantLongitude = '';
-  double geofenceRadiusMeters = 1000;
-  bool restrictStaffOnSite = false;
+  RestaurantLocation restaurantLocation =
+      (latitude: '', longitude: '', radius: 1000, restrict: false);
   bool notifyEmailOrders = true;
   bool notifyLowInventory = true;
   bool notifyDailySales = true;
-  final List<String> backupRecords = <String>[];
 
-  void createBackupSnapshot() {
-    final now = DateTime.now();
-    final label =
-        'Backup ${now.day.toString().padLeft(2, '0')}-${now.month.toString().padLeft(2, '0')}-${now.year} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')} (${_orders.length} orders)';
-    backupRecords.insert(0, label);
-    recordAuditAction(
-      action: 'backup.create',
-      resource: 'database',
-      status: 'Success',
-      value: '${_orders.length} orders',
-    );
-    notifyListeners();
+  /// Saves where the restaurant is. The server's reason is shown when it refuses.
+  Future<bool> saveRestaurantLocation(RestaurantLocation to) async {
+    final saved = await _push(() => _api.updateRestaurantLocation(
+          latitude: double.parse(to.latitude),
+          longitude: double.parse(to.longitude),
+          radiusMeters: to.radius,
+          restrict: to.restrict,
+        ));
+    if (saved) {
+      restaurantLocation = to;
+      notifyListeners();
+    }
+    return saved;
+  }
+
+  Future<({List<Map<String, dynamic>> rows, int total})>
+      fetchBackupsAdmin() async => enableLiveSync
+          ? await _api.fetchBackups()
+          : (rows: const <Map<String, dynamic>>[], total: 0);
+
+  /// Null without a server.
+  Future<Map<String, dynamic>?> fetchBackupScheduleAdmin() async =>
+      enableLiveSync ? await _api.fetchBackupSchedule() : null;
+
+  Future<void> createBackupAdmin() async {
+    if (!enableLiveSync) {
+      throw const ApiException(400, 'Backups are made on the server. Log in first.');
+    }
+    await _api.createBackup();
   }
 
   void notifyAdminSettingsChanged() {
@@ -2004,8 +2035,14 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// The lists come without items: those that were loaded before stay as long as the total did not change.
+  /// The lists come without bill number and items: the number stays with its bill,
+  /// the items that were loaded before as long as the total did not change.
   OrderRecord _withKnownItems(OrderRecord next, OrderRecord? prev) {
+    if (prev != null &&
+        next.billId == prev.billId &&
+        next.billNumber == next.id) {
+      next = next.copyWith(billNumber: prev.billNumber);
+    }
     if (prev == null ||
         next.items.isNotEmpty ||
         prev.items.isEmpty ||
@@ -3596,9 +3633,19 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The shift, location and tables of a staff member as the server has them; null for one only on this device.
+  Future<Map<String, dynamic>?> fetchStaffLimits(PosStaffUser user) async {
+    final serverId = _serverStaffIdFor(user.id);
+    if (!enableLiveSync || serverId == null) return null;
+    return _api.fetchStaffMember(serverId);
+  }
+
   /// Adds or saves a staff member. `setupCode` is what a new one needs for the first login.
+  /// [limits] is the shift, location and tables in the server's words; what is left out stays as it is.
   Future<({bool saved, String setupCode})> upsertStaffUser(
-      PosStaffUser user) async {
+    PosStaffUser user, {
+    Map<String, dynamic> limits = const {},
+  }) async {
     final scoped = user.outletId <= 0 || user.outletId == 79 && selectedOutletId != 79
         ? user.copyWith(
             outletId: selectedOutletId,
@@ -3631,6 +3678,7 @@ class AppState extends ChangeNotifier {
           assignedSection: scoped.assignedSection,
           salary: scoped.salary,
           joiningDate: scoped.joiningDate,
+          limits: limits,
         );
         return;
       }
@@ -3645,6 +3693,7 @@ class AppState extends ChangeNotifier {
         assignedSection: scoped.assignedSection,
         salary: scoped.salary,
         joiningDate: scoped.joiningDate,
+        limits: limits,
       );
     });
     return (saved: saved, setupCode: code);
@@ -5033,6 +5082,10 @@ class AppState extends ChangeNotifier {
       await _api.updateBanquetStatus(id, status);
     }
   }
+
+  Future<List<Map<String, dynamic>>> fetchBanquetPaymentsAdmin(
+          String id) async =>
+      enableLiveSync ? await _api.fetchBanquetPayments(id) : const [];
 
   Future<void> recordBanquetPaymentAdmin({
     required String id,

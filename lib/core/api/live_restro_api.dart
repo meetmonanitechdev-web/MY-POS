@@ -931,6 +931,9 @@ class LiveRestroApi {
   Future<String?> Function(String permissionCode, String message)?
       onApprovalNeeded;
 
+  /// Where this device is; asked only for staff who may log in only at the restaurant.
+  Future<({double latitude, double longitude})> Function()? onLocationNeeded;
+
   /// How the outlet charges tax, for orders that have no bill yet.
   BillTaxRules Function() taxRules = () => const BillTaxRules();
 
@@ -2395,6 +2398,15 @@ class LiveRestroApi {
         'shares': splits.length < 2 ? null : _sharesPayload(splits),
       });
 
+  /// The order as the server has it now; null when it could not be loaded, as the order itself is saved.
+  Future<OrderRecord?> _savedOrder(int orderId, String? tableName) async {
+    try {
+      return await fetchOrderById('ORD-$orderId', tableName: tableName);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Saves a new order; with [key] a repeat after a lost connection does not make a second one.
   /// Throws only when the order itself was refused; later steps that failed are in [lastWarning].
   Future<OrderRecord> createOrder({
@@ -2479,7 +2491,7 @@ class LiveRestroApi {
         lastWarning =
             'The order is saved and its bill is open: your role may not settle bills';
       }
-      return OrderRecord.fromJson({
+      return await _savedOrder(orderId, tableName) ?? OrderRecord.fromJson({
         ...data,
         'order_id': orderId,
         'order_type': orderType.name,
@@ -2559,7 +2571,7 @@ class LiveRestroApi {
         }
       });
     }
-    return OrderRecord.fromJson({
+    return await _savedOrder(orderId, tableName) ?? OrderRecord.fromJson({
       ...data,
       'order_id': orderId,
       'table_id': tableId,
@@ -2919,6 +2931,22 @@ class LiveRestroApi {
     );
   }
 
+  /// Posts a PIN login, and once more with the location when the server asks for it.
+  Future<Map<String, dynamic>> _postPinLogin(
+      String path, Map<String, dynamic> body) async {
+    try {
+      return await _postJson(path, body);
+    } on ApiException catch (e) {
+      if (e.code != 'LOCATION_RESTRICTION' || onLocationNeeded == null) rethrow;
+      final here = await onLocationNeeded!();
+      return _postJson(path, {
+        ...body,
+        'latitude': here.latitude,
+        'longitude': here.longitude,
+      });
+    }
+  }
+
   /// Logs in with phone and PIN, or with email and password. A PIN alone works only on a device the server knows
   /// (ApiException 401 "Device is not trusted" otherwise, see [loginWithTotp]).
   Future<Map<String, dynamic>> login({
@@ -2928,7 +2956,7 @@ class LiveRestroApi {
   }) async {
     if (!identifier.contains('@')) {
       try {
-        return _startSession(await _postJson('/api/v1/auth/staff/login/pin', {
+        return _startSession(await _postPinLogin('/api/v1/auth/staff/login/pin', {
           if (identifyToken.isNotEmpty) 'identify_token': identifyToken,
           'phone_number': identifier.replaceAll(RegExp(r'\D'), ''),
           'pin': pin,
@@ -3666,8 +3694,10 @@ class LiveRestroApi {
     String assignedSection = '',
     double salary = 0,
     String joiningDate = '',
+    Map<String, dynamic> limits = const {},
   }) async {
     final json = await _postJson('/api/v1/staff', {
+      ...limits,
       ..._staffBody(
         name: name,
         roleId: roleId,
@@ -3686,6 +3716,10 @@ class LiveRestroApi {
     return (data['setupCode'] ?? data['setup_code'] ?? '').toString();
   }
 
+  /// One staff member with the limits that the list leaves out: shift, location and tables.
+  Future<Map<String, dynamic>> fetchStaffMember(String id) async =>
+      _dataOf(await _getJson('/api/v1/staff/$id'));
+
   Future<void> updateStaff(
     int id, {
     required String name,
@@ -3693,16 +3727,20 @@ class LiveRestroApi {
     String assignedSection = '',
     double salary = 0,
     String joiningDate = '',
+    Map<String, dynamic> limits = const {},
   }) =>
       _putJson(
         '/api/v1/staff/$id',
-        _staffBody(
-          name: name,
-          roleId: roleId,
-          assignedSection: assignedSection,
-          salary: salary,
-          joiningDate: joiningDate,
-        ),
+        {
+          ...limits,
+          ..._staffBody(
+            name: name,
+            roleId: roleId,
+            assignedSection: assignedSection,
+            salary: salary,
+            joiningDate: joiningDate,
+          ),
+        },
       );
 
   /// Bookings under the names the banquet screens read.
@@ -3789,6 +3827,10 @@ class LiveRestroApi {
   Future<void> updateBanquetStatus(String id, String status) async {
     await _putJson('/api/v1/banquets/$id', {'status': status.toLowerCase()});
   }
+
+  /// The payment stages of a booking (advance, remaining, settlement), each with `amount_due` and `amount_paid`.
+  Future<List<Map<String, dynamic>>> fetchBanquetPayments(String id) async =>
+      _extractList(await _getJson('/api/v1/banquets/$id'), const ['payments']);
 
   /// Exact `pos.liverestro.com/banquets-admin` payment endpoint: POST /api/v1/banquets/{id}/payment
   Future<void> recordBanquetPayment({
@@ -4101,7 +4143,7 @@ class LiveRestroApi {
     required String pin,
   }) async {
     return _startSession(
-        await _postJson('/api/v1/auth/staff/login/pin-new-device', {
+        await _postPinLogin('/api/v1/auth/staff/login/pin-new-device', {
       'totp_session_token': totpSessionToken,
       'pin': pin,
     }));
@@ -4705,6 +4747,38 @@ class LiveRestroApi {
   Future<Map<String, dynamic>> fetchCompanyDetails(int restaurantId) async {
     return _getJson('/api/v1/company/$restaurantId');
   }
+
+  /// Where the restaurant is, and if staff with "Geofence Login" may log in only there. Owner only.
+  Future<void> updateRestaurantLocation({
+    required double latitude,
+    required double longitude,
+    required double radiusMeters,
+    required bool restrict,
+  }) =>
+      _putJson('/api/v1/restaurant/location', {
+        'latitude': latitude,
+        'longitude': longitude,
+        'radiusMeters': radiusMeters,
+        'enableRestriction': restrict,
+      });
+
+  /// The newest backups on the server, and how many there are.
+  Future<({List<Map<String, dynamic>> rows, int total})> fetchBackups() async {
+    final json = await _getJson('/api/v1/backup/list', const {'limit': '20'});
+    final rows = _extractList(json, const ['backups']);
+    return (rows: rows, total: intOrNull(_dataOf(json)['total']) ?? rows.length);
+  }
+
+  Future<Map<String, dynamic>> fetchBackupSchedule() async =>
+      _dataOf(await _getJson('/api/v1/backup/schedule/get'));
+
+  /// The server answers only when the whole backup is written, which can take long.
+  Future<void> createBackup() => _requestJson(
+        'POST',
+        '/api/v1/backup/create',
+        body: const {},
+        timeout: const Duration(minutes: 3),
+      );
 
   Future<bool> fetchQrOrdersOnline() async {
     try {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/api/live_restro_api.dart' show ApiException;
 import '../../core/data/mock_data.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
@@ -1555,13 +1556,29 @@ Future<bool?> _showBanquetPaymentDialog(
   required double remaining,
   required double alreadyPaid,
   required double totalDue,
-}) {
-  var stage = alreadyPaid > 0 ? 'balance' : 'advance';
+}) async {
+  // The server takes a payment only on a stage that this booking has
+  final due = <String, double>{};
+  final loaded = await savedOrToast(context, () async {
+    for (final p in await AppStateScope.of(context)
+        .fetchBanquetPaymentsAdmin(bookingId)) {
+      final left = (doubleOrNull(p['amount_due']) ?? 0) -
+          (doubleOrNull(p['amount_paid']) ?? 0);
+      if (left > 0) due['${p['payment_stage']}'] = left;
+    }
+    if (due.isEmpty) {
+      throw const ApiException(
+          400, 'This booking has no open payment on the server.');
+    }
+  });
+  if (!loaded || !context.mounted) return null;
+  var stage = due.keys.first;
   var method = 'cash';
   final today = DateTime.now();
   final defaultDate =
       '${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
-  final amountCtrl = TextEditingController(text: remaining.toStringAsFixed(2));
+  final amountCtrl =
+      TextEditingController(text: due[stage]!.toStringAsFixed(2));
   final dateCtrl = TextEditingController(text: defaultDate);
   final refCtrl = TextEditingController();
   final notesCtrl = TextEditingController();
@@ -1592,14 +1609,17 @@ Future<bool?> _showBanquetPaymentDialog(
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
-                items: const [
-                  DropdownMenuItem(value: 'advance', child: Text('Advance')),
-                  DropdownMenuItem(value: 'balance', child: Text('Balance')),
-                  DropdownMenuItem(
-                      value: 'settlement', child: Text('Settlement')),
+                items: [
+                  for (final s in due.keys)
+                    DropdownMenuItem(
+                      value: s,
+                      child: Text(s[0].toUpperCase() + s.substring(1)),
+                    ),
                 ],
                 onChanged: (v) {
-                  if (v != null) setModalState(() => stage = v);
+                  if (v == null) return;
+                  setModalState(() => stage = v);
+                  amountCtrl.text = due[v]!.toStringAsFixed(2);
                 },
               ),
               const SizedBox(height: 10),
@@ -1688,9 +1708,9 @@ Future<bool?> _showBanquetPaymentDialog(
                 ? null
                 : () async {
                     final amt = double.tryParse(amountCtrl.text.trim()) ?? 0;
-                    if (amt <= 0 || amt > remaining + 0.01) {
+                    if (amt <= 0 || amt > due[stage]! + 0.01) {
                       setModalState(() => error =
-                          'Enter an amount between 1 and ₹${remaining.toStringAsFixed(2)}');
+                          'Enter an amount between 1 and ₹${due[stage]!.toStringAsFixed(2)}');
                       return;
                     }
                     setModalState(() {
@@ -1723,12 +1743,7 @@ Future<bool?> _showBanquetPaymentDialog(
         ],
       ),
     ),
-  ).whenComplete(() {
-    amountCtrl.dispose();
-    dateCtrl.dispose();
-    refCtrl.dispose();
-    notesCtrl.dispose();
-  });
+  );
 }
 
 Future<bool?> _showBanquetCancelDialog(
