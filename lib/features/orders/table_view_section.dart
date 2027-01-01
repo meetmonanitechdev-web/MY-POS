@@ -390,7 +390,8 @@ class TableViewSection extends StatelessWidget {
                                       ),
                                     ),
                                   ),
-                                  if (table.isOccupied)
+                                  if (table.isOccupied &&
+                                      table.mergedIntoTable == null)
                                     Positioned(
                                       bottom: 0,
                                       child: isGreen

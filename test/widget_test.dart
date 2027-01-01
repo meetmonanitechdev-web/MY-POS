@@ -1669,7 +1669,7 @@ void main() {
     expect(find.text('₹168.00'), findsWidgets);
 
     // Disable BOGO via popup -> same 50% discount applies on original 640 (= 320), total = 336.00
-    await tester.tap(find.text('BOGO'));
+    await tester.tap(find.text('BOGO -₹320'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('-₹320.00'));
     await tester.pumpAndSettle();

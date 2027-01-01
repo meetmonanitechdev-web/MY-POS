@@ -28,6 +28,9 @@ enum AdminSidebarDestination {
   bogo,
   loyaltyProgram,
   expenses,
+  attendanceSalary,
+  recipes,
+  stockManagement,
   banquet,
   auditLogs,
   logs,
@@ -170,6 +173,24 @@ class AppSidebarDrawer extends StatelessWidget {
                           label: 'Expenses',
                           onTap: () => _pickAdmin(
                               context, AdminSidebarDestination.expenses),
+                        ),
+                        _DrawerItem(
+                          icon: Icons.event_available_outlined,
+                          label: 'Attendance & Salary',
+                          onTap: () => _pickAdmin(
+                              context, AdminSidebarDestination.attendanceSalary),
+                        ),
+                        _DrawerItem(
+                          icon: Icons.menu_book_outlined,
+                          label: 'Recipes',
+                          onTap: () => _pickAdmin(
+                              context, AdminSidebarDestination.recipes),
+                        ),
+                        _DrawerItem(
+                          icon: Icons.inventory_2_outlined,
+                          label: 'Stock Management',
+                          onTap: () => _pickAdmin(
+                              context, AdminSidebarDestination.stockManagement),
                         ),
                         _DrawerItem(
                           icon: Icons.celebration_outlined,

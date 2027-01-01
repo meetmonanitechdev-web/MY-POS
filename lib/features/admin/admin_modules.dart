@@ -1150,27 +1150,99 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 6,
-                        children: ['Confirmed', 'Completed', 'Cancelled']
-                            .where((s) => s != status)
-                            .map(
-                              (s) => OutlinedButton(
-                                onPressed: () async {
-                                  await savedOrToast(
-                                    context,
-                                    () => AppStateScope.of(context)
-                                        .updateBanquetStatusAdmin(
-                                      b['id'].toString(),
-                                      s,
-                                    ),
-                                  );
-                                  if (mounted) await _load();
-                                },
-                                child: Text(s),
-                              ),
-                            )
-                            .toList(),
+                      Builder(
+                        builder: (ctx) {
+                          final pkg = doubleOrNull(b['package_amount']) ?? 0;
+                          final paid = doubleOrNull(b['advance_paid']) ?? 0;
+                          final remaining = (pkg - paid).clamp(0.0, pkg);
+                          final isCancelled =
+                              status.toLowerCase() == 'cancelled';
+                          return Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              if (!isCancelled && remaining > 0)
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: const Color(0xFF16A34A),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 6),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () async {
+                                    final done = await _showBanquetPaymentDialog(
+                                      context,
+                                      bookingId: '${b['id'] ?? b['banquet_id']}',
+                                      remaining: remaining,
+                                      alreadyPaid: paid,
+                                      totalDue: pkg,
+                                    );
+                                    if (done == true && mounted) await _load();
+                                  },
+                                  icon: const Icon(Icons.payments_outlined,
+                                      size: 15),
+                                  label: const Text('Record Payment',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                              if (!isCancelled && status != 'Confirmed')
+                                OutlinedButton(
+                                  onPressed: () async {
+                                    await savedOrToast(
+                                      context,
+                                      () => AppStateScope.of(context)
+                                          .updateBanquetStatusAdmin(
+                                        '${b['id'] ?? b['banquet_id']}',
+                                        'Confirmed',
+                                      ),
+                                    );
+                                    if (mounted) await _load();
+                                  },
+                                  child: const Text('Confirmed'),
+                                ),
+                              if (!isCancelled && status != 'Completed')
+                                OutlinedButton(
+                                  onPressed: () async {
+                                    await savedOrToast(
+                                      context,
+                                      () => AppStateScope.of(context)
+                                          .updateBanquetStatusAdmin(
+                                        '${b['id'] ?? b['banquet_id']}',
+                                        'Completed',
+                                      ),
+                                    );
+                                    if (mounted) await _load();
+                                  },
+                                  child: const Text('Completed'),
+                                ),
+                              if (!isCancelled)
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: const Color(0xFFDC2626),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 6),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () async {
+                                    final done = await _showBanquetCancelDialog(
+                                      context,
+                                      bookingId: '${b['id'] ?? b['banquet_id']}',
+                                      totalAmount: pkg,
+                                      totalPaid: paid,
+                                    );
+                                    if (done == true && mounted) await _load();
+                                  },
+                                  icon: const Icon(Icons.cancel_outlined,
+                                      size: 15),
+                                  label: const Text('Cancel Booking',
+                                      style: TextStyle(fontSize: 12)),
+                                ),
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -1475,4 +1547,402 @@ class _SeparateGstCardState extends State<_SeparateGstCard> {
       ),
     );
   }
+}
+
+Future<bool?> _showBanquetPaymentDialog(
+  BuildContext context, {
+  required String bookingId,
+  required double remaining,
+  required double alreadyPaid,
+  required double totalDue,
+}) {
+  var stage = alreadyPaid > 0 ? 'balance' : 'advance';
+  var method = 'cash';
+  final today = DateTime.now();
+  final defaultDate =
+      '${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+  final amountCtrl = TextEditingController(text: remaining.toStringAsFixed(2));
+  final dateCtrl = TextEditingController(text: defaultDate);
+  final refCtrl = TextEditingController();
+  final notesCtrl = TextEditingController();
+  String? error;
+  var saving = false;
+
+  return showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setModalState) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: const Text('Record Payment',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Total: ₹${totalDue.toStringAsFixed(2)}  •  Paid: ₹${alreadyPaid.toStringAsFixed(2)}  •  Remaining: ₹${remaining.toStringAsFixed(2)}',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF4B5563)),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: stage,
+                decoration: const InputDecoration(
+                  labelText: 'Payment Stage',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'advance', child: Text('Advance')),
+                  DropdownMenuItem(value: 'balance', child: Text('Balance')),
+                  DropdownMenuItem(
+                      value: 'settlement', child: Text('Settlement')),
+                ],
+                onChanged: (v) {
+                  if (v != null) setModalState(() => stage = v);
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: amountCtrl,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Amount to Collect (₹) *',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: dateCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Payment Date (YYYY-MM-DD) *',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                initialValue: method,
+                decoration: const InputDecoration(
+                  labelText: 'Payment Method',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'cash', child: Text('Cash')),
+                  DropdownMenuItem(value: 'upi', child: Text('UPI')),
+                  DropdownMenuItem(
+                      value: 'credit_card', child: Text('Credit Card')),
+                  DropdownMenuItem(
+                      value: 'debit_card', child: Text('Debit Card')),
+                  DropdownMenuItem(
+                      value: 'bank_transfer', child: Text('Bank Transfer')),
+                  DropdownMenuItem(value: 'cheque', child: Text('Cheque')),
+                  DropdownMenuItem(value: 'other', child: Text('Other')),
+                ],
+                onChanged: (v) {
+                  if (v != null) setModalState(() => method = v);
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: refCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Reference ID (Optional)',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: notesCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Notes (Optional)',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              if (error != null) ...[
+                const SizedBox(height: 8),
+                Text(error!,
+                    style: const TextStyle(
+                        color: Color(0xFFB91C1C),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: saving ? null : () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF16A34A)),
+            onPressed: saving
+                ? null
+                : () async {
+                    final amt = double.tryParse(amountCtrl.text.trim()) ?? 0;
+                    if (amt <= 0 || amt > remaining + 0.01) {
+                      setModalState(() => error =
+                          'Enter an amount between 1 and ₹${remaining.toStringAsFixed(2)}');
+                      return;
+                    }
+                    setModalState(() {
+                      saving = true;
+                      error = null;
+                    });
+                    try {
+                      await AppStateScope.of(context)
+                          .recordBanquetPaymentAdmin(
+                        id: bookingId,
+                        paymentStage: stage,
+                        amountPaid: amt,
+                        paymentDate: dateCtrl.text.trim().isEmpty
+                            ? defaultDate
+                            : dateCtrl.text.trim(),
+                        paymentMethod: method,
+                        referenceId: refCtrl.text,
+                        notes: notesCtrl.text,
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx, true);
+                    } on Exception catch (e) {
+                      setModalState(() {
+                        saving = false;
+                        error = AppState.errorText(e);
+                      });
+                    }
+                  },
+            child: Text(saving ? 'Processing...' : 'Record Payment'),
+          ),
+        ],
+      ),
+    ),
+  ).whenComplete(() {
+    amountCtrl.dispose();
+    dateCtrl.dispose();
+    refCtrl.dispose();
+    notesCtrl.dispose();
+  });
+}
+
+Future<bool?> _showBanquetCancelDialog(
+  BuildContext context, {
+  required String bookingId,
+  required double totalAmount,
+  required double totalPaid,
+}) {
+  var refundMode = 'none';
+  var refundMethod = 'cash';
+  var feePercent = 50.0;
+  final refundCtrl =
+      TextEditingController(text: totalPaid.toStringAsFixed(2));
+  final feeCtrl = TextEditingController(
+      text: (totalAmount * 0.5).toStringAsFixed(0));
+  final reasonCtrl = TextEditingController();
+  String? error;
+  var saving = false;
+
+  return showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setModalState) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: const Text('Cancel Booking',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Total Package: ₹${totalAmount.toStringAsFixed(2)}  •  Paid: ₹${totalPaid.toStringAsFixed(2)}',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF4B5563)),
+              ),
+              if (totalPaid > 0) ...[
+                const SizedBox(height: 12),
+                const Text('Refund Options',
+                    style:
+                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('No Refund'),
+                      selected: refundMode == 'none',
+                      onSelected: (_) =>
+                          setModalState(() => refundMode = 'none'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Full Refund'),
+                      selected: refundMode == 'full',
+                      onSelected: (_) => setModalState(() {
+                        refundMode = 'full';
+                        refundCtrl.text = totalPaid.toStringAsFixed(2);
+                      }),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Partial'),
+                      selected: refundMode == 'partial',
+                      onSelected: (_) =>
+                          setModalState(() => refundMode = 'partial'),
+                    ),
+                  ],
+                ),
+              ],
+              if (refundMode == 'partial') ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: refundCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(
+                    labelText:
+                        'Refund Amount (Max: ₹${totalPaid.toStringAsFixed(0)})',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+              if (refundMode != 'none' && totalPaid > 0) ...[
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  initialValue: refundMethod,
+                  decoration: const InputDecoration(
+                    labelText: 'Refund Method',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'cash', child: Text('Cash')),
+                    DropdownMenuItem(value: 'upi', child: Text('UPI')),
+                    DropdownMenuItem(
+                        value: 'bank_transfer', child: Text('Bank Transfer')),
+                    DropdownMenuItem(value: 'card', child: Text('Card')),
+                    DropdownMenuItem(
+                        value: 'credit', child: Text('Credit Note')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setModalState(() => refundMethod = v);
+                  },
+                ),
+              ],
+              if (refundMode == 'none') ...[
+                const SizedBox(height: 12),
+                const Text('Cancellation Fee (%)',
+                    style:
+                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  children: [0.0, 25.0, 50.0, 100.0].map((p) {
+                    return ChoiceChip(
+                      label: Text('${p.toInt()}%'),
+                      selected: feePercent == p,
+                      onSelected: (_) => setModalState(() {
+                        feePercent = p;
+                        feeCtrl.text =
+                            (totalAmount * p / 100).toStringAsFixed(0);
+                      }),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: feeCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Cancellation Fee Amount (₹)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                controller: reasonCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Cancellation Reason *',
+                  hintText: 'e.g., Guest requested cancellation',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              if (error != null) ...[
+                const SizedBox(height: 8),
+                Text(error!,
+                    style: const TextStyle(
+                        color: Color(0xFFB91C1C),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: saving ? null : () => Navigator.pop(ctx, false),
+            child: const Text('Keep Booking'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626)),
+            onPressed: saving
+                ? null
+                : () async {
+                    final reason = reasonCtrl.text.trim();
+                    if (reason.isEmpty) {
+                      setModalState(
+                          () => error = 'Cancellation reason is required');
+                      return;
+                    }
+                    final refundAmt = refundMode == 'full'
+                        ? totalPaid
+                        : (refundMode == 'partial'
+                            ? (double.tryParse(refundCtrl.text.trim()) ?? 0)
+                                .clamp(0.0, totalPaid)
+                            : 0.0);
+                    final feeAmt = refundMode == 'none'
+                        ? (double.tryParse(feeCtrl.text.trim()) ?? 0)
+                        : 0.0;
+                    setModalState(() {
+                      saving = true;
+                      error = null;
+                    });
+                    try {
+                      await AppStateScope.of(context)
+                          .cancelBanquetBookingAdmin(
+                        id: bookingId,
+                        cancellationReason: reason,
+                        cancellationFee: feeAmt,
+                        refundAmount: refundAmt,
+                        refundMode: refundMode,
+                        refundMethod: refundAmt > 0 ? refundMethod : null,
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx, true);
+                    } on Exception catch (e) {
+                      setModalState(() {
+                        saving = false;
+                        error = AppState.errorText(e);
+                      });
+                    }
+                  },
+            child: Text(saving ? 'Cancelling...' : 'Confirm Cancel'),
+          ),
+        ],
+      ),
+    ),
+  ).whenComplete(() {
+    refundCtrl.dispose();
+    feeCtrl.dispose();
+    reasonCtrl.dispose();
+  });
 }

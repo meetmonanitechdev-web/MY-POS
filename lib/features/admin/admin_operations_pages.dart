@@ -850,39 +850,164 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
                       ],
                     ),
                     const SizedBox(height: 4),
-                    Text(
-                      '${e.vendor.isEmpty ? 'No vendor' : e.vendor} • ${e.dateLabel} • Status: ${e.status}',
-                      style: const TextStyle(
-                          fontSize: 12, color: Color(0xFF6B7280)),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${e.vendor.isEmpty ? 'No vendor' : e.vendor} • ${e.dateLabel}',
+                            style: const TextStyle(
+                                fontSize: 12, color: Color(0xFF6B7280)),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: switch (e.status.toLowerCase()) {
+                              'approved' => const Color(0xFFDBEAFE),
+                              'paid' => const Color(0xFFDCFCE7),
+                              'rejected' => const Color(0xFFFEE2E2),
+                              _ => const Color(0xFFF3F4F6),
+                            },
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            e.status,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: switch (e.status.toLowerCase()) {
+                                'approved' => const Color(0xFF1E40AF),
+                                'paid' => const Color(0xFF166534),
+                                'rejected' => const Color(0xFF991B1B),
+                                _ => const Color(0xFF374151),
+                              },
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                     Wrap(
                       spacing: 6,
+                      runSpacing: 6,
                       children: [
-                        if (e.status == 'Draft')
-                          OutlinedButton(
-                            onPressed: () =>
-                                state.updateExpenseStatus(e.id, 'Approved'),
-                            child: const Text('Approve'),
+                        if (e.status == 'Draft') ...[
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF2563EB),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () async {
+                              final reason = await _promptExpenseReason(
+                                context,
+                                title: 'Approve Expense',
+                                label: 'Approval reason (optional)',
+                                confirmLabel: 'Approve',
+                                confirmColor: const Color(0xFF2563EB),
+                              );
+                              if (reason != null) {
+                                state.updateExpenseStatus(e.id, 'Approved',
+                                    reason: reason);
+                              }
+                            },
+                            icon: const Icon(Icons.check_circle_outline,
+                                size: 15),
+                            label: const Text('Approve',
+                                style: TextStyle(fontSize: 12)),
                           ),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFFDC2626),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () async {
+                              final reason = await _promptExpenseReason(
+                                context,
+                                title: 'Reject Expense',
+                                label: 'Rejection reason',
+                                confirmLabel: 'Reject',
+                                confirmColor: const Color(0xFFDC2626),
+                              );
+                              if (reason != null) {
+                                state.updateExpenseStatus(e.id, 'Rejected',
+                                    reason: reason);
+                              }
+                            },
+                            icon: const Icon(Icons.cancel_outlined, size: 15),
+                            label: const Text('Reject',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFF4B5563),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () async {
+                              final ok = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Delete Expense?'),
+                                  content: const Text(
+                                      'Delete this expense? This cannot be undone.'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(ctx, false),
+                                      child: const Text('Cancel'),
+                                    ),
+                                    FilledButton(
+                                      style: FilledButton.styleFrom(
+                                          backgroundColor:
+                                              const Color(0xFFDC2626)),
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      child: const Text('Delete'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (ok == true) state.deleteExpense(e.id);
+                            },
+                            icon: const Icon(Icons.delete_outline, size: 15),
+                            label: const Text('Delete',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
                         if (e.status == 'Approved')
-                          OutlinedButton(
-                            onPressed: () =>
-                                state.updateExpenseStatus(e.id, 'Paid'),
-                            child: const Text('Mark Paid'),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF16A34A),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () async {
+                              final reason = await _promptExpenseReason(
+                                context,
+                                title: 'Mark as Paid',
+                                label: 'Payment note (optional)',
+                                confirmLabel: 'Mark as Paid',
+                                confirmColor: const Color(0xFF16A34A),
+                              );
+                              if (reason != null) {
+                                state.updateExpenseStatus(e.id, 'Paid',
+                                    reason: reason);
+                              }
+                            },
+                            icon: const Icon(Icons.payments_outlined, size: 15),
+                            label: const Text('Mark as Paid',
+                                style: TextStyle(fontSize: 12)),
                           ),
-                        if (e.status != 'Rejected')
-                          OutlinedButton(
-                            onPressed: () =>
-                                state.updateExpenseStatus(e.id, 'Rejected'),
-                            child: const Text('Reject'),
-                          ),
-                        OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                              foregroundColor: const Color(0xFFDC2626)),
-                          onPressed: () => state.deleteExpense(e.id),
-                          child: const Text('Delete'),
-                        ),
                       ],
                     ),
                   ],
@@ -2495,4 +2620,42 @@ Widget _card({required Widget child}) {
       child: child,
     ),
   );
+}
+
+Future<String?> _promptExpenseReason(
+  BuildContext context, {
+  required String title,
+  required String label,
+  required String confirmLabel,
+  required Color confirmColor,
+}) {
+  final ctrl = TextEditingController();
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: Text(title,
+          style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800)),
+      content: TextField(
+        controller: ctrl,
+        autofocus: true,
+        maxLines: 2,
+        decoration: InputDecoration(
+          labelText: label,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: confirmColor),
+          onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  ).whenComplete(ctrl.dispose);
 }

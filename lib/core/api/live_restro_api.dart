@@ -2170,6 +2170,28 @@ class LiveRestroApi {
     }
   }
 
+  /// Exact `pos.liverestro.com` bill search endpoint: GET /api/v1/orders/search/by-number/:number
+  Future<Map<String, dynamic>?> searchOrderByNumber(String orderNumber) async {
+    final cleaned = orderNumber.trim();
+    if (cleaned.isEmpty) return null;
+    try {
+      final res = await _getJson(
+        '/api/v1/orders/search/by-number/${Uri.encodeComponent(cleaned)}',
+      );
+      final data = _dataOf(res);
+      if (data['order'] is Map) {
+        return {
+          'order': Map<String, dynamic>.from(data['order'] as Map),
+          'items': _extractList(data, const ['items']),
+        };
+      }
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
   /// An order with its items, kitchen tickets and bill; null when there is no such order.
   Future<OrderRecord?> fetchOrderById(String orderId, {String? tableName}) async {
     final id = int.tryParse(_orderIdParam(orderId)) ?? 0;
@@ -2457,8 +2479,14 @@ class LiveRestroApi {
         lastWarning =
             'The order is saved and its bill is open: your role may not settle bills';
       }
-      return await _savedOrder(orderId, tableName) ??
-          OrderRecord.fromJson({...data, 'items': items.map((i) => i.toJson()).toList()});
+      return OrderRecord.fromJson({
+        ...data,
+        'order_id': orderId,
+        'order_type': orderType.name,
+        'customer_name': customerName,
+        'customer_phone': customerPhone,
+        'items': items.map((i) => i.toJson()).toList(),
+      });
     }
 
     final json = await _postJson(
@@ -2488,19 +2516,25 @@ class LiveRestroApi {
           json['order'] is Map<String, dynamic> ? json['order'] : data);
     }
 
-    if (action == 'kot' || action == 'kot_print' || paymentMethod != null) {
-      await _afterSaving(
-        'Not sent to the kitchen',
-        () => _postJson(
-          '/api/v1/orders/$orderId/submit-kot',
-          const {'items': [], 'print': false},
-          key: '$requestKey-kot',
+    final postSave = <Future<void>>[
+      if (action == 'kot' || action == 'kot_print' || paymentMethod != null)
+        _afterSaving(
+          'Not sent to the kitchen',
+          () => _postJson(
+            '/api/v1/orders/$orderId/submit-kot',
+            const {'items': [], 'print': false},
+            key: '$requestKey-kot',
+          ),
         ),
-      );
-    }
-    if (splitPayments.length > 1) {
-      await _afterSaving(
-          'Split not saved', () => saveBillSplit(orderId, splitPayments));
+      if (splitPayments.length > 1)
+        _afterSaving(
+            'Split not saved', () => saveBillSplit(orderId, splitPayments)),
+      if (action != 'save_print' && action != 'ebill' && discountAmount > 0)
+        _afterSaving('Discount not saved',
+            () => saveOrderDiscount(orderId, discountAmount)),
+    ];
+    if (postSave.isNotEmpty) {
+      await Future.wait(postSave);
     }
     if (action == 'save_print' || action == 'ebill') {
       await _afterSaving('Bill not made', () async {
@@ -2524,30 +2558,17 @@ class LiveRestroApi {
           await _afterBill(orderId, tableId, isComplimentary: isComplimentary);
         }
       });
-    } else if (discountAmount > 0) {
-      await _afterSaving('Discount not saved',
-          () => saveOrderDiscount(orderId, discountAmount));
     }
-    return await _savedOrder(orderId, tableName) ??
-        OrderRecord.fromJson({
-          ...data,
-          'order_id': orderId,
-          'table_id': tableId,
-          'table_name': tableName,
-          'order_type': orderType.name,
-          'customer_name': customerName,
-          'customer_phone': customerPhone,
-          'items': items.map((i) => i.toJson()).toList(),
-        });
-  }
-
-  /// The order as the server has it now; null when it could not be loaded, as the order itself is saved.
-  Future<OrderRecord?> _savedOrder(int orderId, String? tableName) async {
-    try {
-      return await fetchOrderById('ORD-$orderId', tableName: tableName);
-    } catch (_) {
-      return null;
-    }
+    return OrderRecord.fromJson({
+      ...data,
+      'order_id': orderId,
+      'table_id': tableId,
+      'table_name': tableName,
+      'order_type': orderType.name,
+      'customer_name': customerName,
+      'customer_phone': customerPhone,
+      'items': items.map((i) => i.toJson()).toList(),
+    });
   }
 
   /// A free bill is closed at once; for any other the table waits for its payment.
@@ -3769,6 +3790,47 @@ class LiveRestroApi {
     await _putJson('/api/v1/banquets/$id', {'status': status.toLowerCase()});
   }
 
+  /// Exact `pos.liverestro.com/banquets-admin` payment endpoint: POST /api/v1/banquets/{id}/payment
+  Future<void> recordBanquetPayment({
+    required String id,
+    required String paymentStage,
+    required double amountPaid,
+    required String paymentDate,
+    required String paymentMethod,
+    String? referenceId,
+    String? notes,
+  }) async {
+    await _postJson('/api/v1/banquets/$id/payment', {
+      'payment_stage': paymentStage,
+      'amount_paid': amountPaid,
+      'payment_date': paymentDate,
+      'payment_method': paymentMethod,
+      'reference_id':
+          (referenceId != null && referenceId.trim().isNotEmpty)
+              ? referenceId.trim()
+              : null,
+      'notes': (notes != null && notes.trim().isNotEmpty) ? notes.trim() : null,
+    });
+  }
+
+  /// Exact `pos.liverestro.com/banquets-admin` cancellation endpoint: POST /api/v1/banquets/{id}/cancel
+  Future<void> cancelBanquetBooking({
+    required String id,
+    required String cancellationReason,
+    required double cancellationFee,
+    required double refundAmount,
+    required String refundMode,
+    String? refundMethod,
+  }) async {
+    await _postJson('/api/v1/banquets/$id/cancel', {
+      'cancellation_reason': cancellationReason,
+      'cancellation_fee': refundMode == 'none' ? cancellationFee : 0,
+      'refund_amount': refundAmount,
+      'refund_mode': refundMode,
+      'refund_method': refundAmount > 0 ? refundMethod : null,
+    });
+  }
+
   /// Updates QR online/offline status; falls back cleanly to company settings
   /// when /api/v1/settings/qr-orders-online returns HTTP 404 on live server.
   Future<void> setStoreOnline({
@@ -4271,17 +4333,234 @@ class LiveRestroApi {
   }
 
   /// [status] is Approved, Rejected or Paid; the server only takes a draft to the first two, and an approved one to Paid.
-  Future<void> setExpenseStatus(String expenseId, String status) async {
+  Future<void> setExpenseStatus(
+    String expenseId,
+    String status, {
+    String reason = '',
+  }) async {
     final step = switch (status) {
       'Approved' => 'approve',
       'Rejected' => 'reject',
       _ => 'paid',
     };
-    await _postJson('/api/v1/expenses/$expenseId/$step', const {});
+    final effReason = (status == 'Rejected' && reason.trim().isEmpty)
+        ? 'No reason provided'
+        : reason.trim();
+    await _postJson('/api/v1/expenses/$expenseId/$step', {'reason': effReason});
   }
 
   Future<void> deleteExpense(String expenseId) async {
     await _requestJson('DELETE', '/api/v1/expenses/$expenseId');
+  }
+
+  // --- Attendance & Salary (/api/v1/attendance) ---
+
+  Future<List<Map<String, dynamic>>> fetchStaffRaw() async {
+    final json = await _getJson('/api/v1/staff');
+    return _extractList(json, const ['data', 'staff'])
+        .where((s) => '${s['status'] ?? ''}'.toLowerCase() != 'removed')
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> fetchMonthlyAttendance(
+      String yearMonth) async {
+    final json = await _getJson('/api/v1/attendance/monthly/$yearMonth');
+    final list = json['staff'];
+    if (list is List) {
+      return list
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    }
+    return const [];
+  }
+
+  Future<void> markAttendance({
+    required int staffId,
+    required String attendanceDate,
+    required String status,
+    double overtimeHours = 0,
+  }) async {
+    await _postJson('/api/v1/attendance/mark', {
+      'staffId': staffId,
+      'attendanceDate': attendanceDate,
+      'status': status,
+      'overtimeHours': overtimeHours,
+    });
+  }
+
+  Future<void> saveSalaryConfig({
+    required int staffId,
+    required double baseSalary,
+    required int workingDaysPerMonth,
+    required double overtimeRate,
+  }) async {
+    await _postJson('/api/v1/attendance/salary/config', {
+      'staffId': staffId,
+      'baseSalary': baseSalary,
+      'workingDaysPerMonth': workingDaysPerMonth,
+      'overtimeRate': overtimeRate,
+    });
+    await _putJson('/api/v1/staff/$staffId', {'salary': baseSalary});
+  }
+
+  Future<Map<String, dynamic>> calculateSalary({
+    required int staffId,
+    required String yearMonth,
+  }) async {
+    final json = await _postJson('/api/v1/attendance/salary/calculate', {
+      'staffId': staffId,
+      'yearMonth': yearMonth,
+    });
+    return json['slip'] is Map
+        ? Map<String, dynamic>.from(json['slip'] as Map)
+        : _dataOf(json);
+  }
+
+  Future<Map<String, dynamic>> fetchSalaryAdvancesSummary(
+      String yearMonth) async {
+    final json = await _getJson(
+      '/api/v1/attendance/salary/advances',
+      {'month': yearMonth},
+    );
+    return _dataOf(json);
+  }
+
+  Future<Map<String, dynamic>> fetchStaffSalaryAdvances(int staffId) async {
+    final json = await _getJson('/api/v1/attendance/salary/advances/$staffId');
+    return _dataOf(json);
+  }
+
+  Future<void> giveStaffSalaryAdvance({
+    required int staffId,
+    required double amount,
+    required String date,
+    required String paymentMethod,
+    String note = '',
+    required String ownerCode,
+  }) async {
+    await _postJson('/api/v1/attendance/salary/advances/$staffId', {
+      'amount': amount,
+      'date': date,
+      'paymentMethod': paymentMethod,
+      'note': note,
+      'ownerCode': ownerCode,
+    });
+  }
+
+  Future<void> deleteStaffSalaryAdvance({
+    required int staffId,
+    required dynamic advanceId,
+  }) async {
+    await _requestJson(
+      'DELETE',
+      '/api/v1/attendance/salary/advances/$staffId/$advanceId',
+    );
+  }
+
+  // --- Recipes (/api/v1/recipes) ---
+
+  Future<List<Map<String, dynamic>>> fetchRecipes() async {
+    final json = await _getJson('/api/v1/recipes');
+    return _extractList(json, const ['data', 'recipes']);
+  }
+
+  Future<Map<String, dynamic>> fetchRecipeById(dynamic id) async =>
+      _dataOf(await _getJson('/api/v1/recipes/$id'));
+
+  Future<Map<String, dynamic>> createRecipe({
+    required int menuItemId,
+    required double yieldAmount,
+    String prepNotes = '',
+  }) async =>
+      _dataOf(await _postJson('/api/v1/recipes', {
+        'menu_item_id': menuItemId,
+        'yield_amount': yieldAmount,
+        'prep_notes': prepNotes,
+      }));
+
+  Future<void> updateRecipe({
+    required dynamic id,
+    required double yieldAmount,
+    String prepNotes = '',
+  }) async {
+    await _putJson('/api/v1/recipes/$id', {
+      'yield_amount': yieldAmount,
+      'prep_notes': prepNotes,
+    });
+  }
+
+  Future<void> deleteRecipe(dynamic id) async {
+    await _requestJson('DELETE', '/api/v1/recipes/$id');
+  }
+
+  Future<List<Map<String, dynamic>>> fetchRecipeLines(dynamic recipeId) async {
+    final json = await _getJson('/api/v1/recipes/$recipeId/lines');
+    return _extractList(json, const ['data', 'lines']);
+  }
+
+  Future<void> addRecipeLine({
+    required dynamic recipeId,
+    required int stockItemId,
+    required double quantity,
+    required String unit,
+    bool isOptional = false,
+  }) async {
+    await _postJson('/api/v1/recipes/$recipeId/lines', {
+      'stock_item_id': stockItemId,
+      'quantity': quantity,
+      'unit': unit,
+      'is_optional': isOptional,
+    });
+  }
+
+  Future<void> deleteRecipeLine(dynamic recipeId, dynamic lineId) async {
+    await _requestJson('DELETE', '/api/v1/recipes/$recipeId/lines/$lineId');
+  }
+
+  Future<List<Map<String, dynamic>>> fetchRecipeModifiers(
+      dynamic recipeId) async {
+    final json = await _getJson('/api/v1/recipes/$recipeId/modifiers');
+    return _extractList(json, const ['data', 'modifiers']);
+  }
+
+  Future<Map<String, dynamic>> resolveRecipeDetailed({
+    required dynamic recipeId,
+    required double quantity,
+  }) async =>
+      _dataOf(await _postJson('/api/v1/recipes/$recipeId/resolve/detailed', {
+        'quantity': quantity,
+      }));
+
+  Future<Map<String, dynamic>> calculateRecipeCost({
+    required dynamic recipeId,
+    required double quantity,
+    List<int> modifierIds = const [],
+  }) async =>
+      _dataOf(await _postJson('/api/v1/recipes/$recipeId/cost', {
+        'quantity': quantity,
+        'modifier_ids': modifierIds,
+      }));
+
+  // --- Stock Management (/api/v1/stock) ---
+
+  Future<Map<String, dynamic>> fetchStockSummary() async =>
+      _dataOf(await _getJson('/api/v1/stock/dashboard/summary'));
+
+  Future<List<Map<String, dynamic>>> fetchStockItems({
+    String? category,
+    String? search,
+  }) async {
+    final q = <String, String>{};
+    if (category != null && category.isNotEmpty) q['category'] = category;
+    if (search != null && search.isNotEmpty) q['search'] = search;
+    final json = await _getJson('/api/v1/stock/items', q.isEmpty ? null : q);
+    return _extractList(json, const ['data', 'items']);
+  }
+
+  Future<List<Map<String, dynamic>>> fetchStockGrnHistory() async {
+    final json = await _getJson('/api/v1/stock/grn');
+    return _extractList(json, const ['data', 'grns', 'records']);
   }
 
   // --- Audit Logs (/api/v1/audit-logs) ---

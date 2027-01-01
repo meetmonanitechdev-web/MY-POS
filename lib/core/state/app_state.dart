@@ -495,6 +495,7 @@ class AppState extends ChangeNotifier {
       : (_menuItems.isEmpty ? _fallbackMenu : _menuItems);
   List<TableOption> get tables => _tables;
   String get authToken => _api.authToken;
+  LiveRestroApi get apiClient => _api;
   Future<bool> checkApiHealth() async {
     await syncFromApi(silent: true);
     return isApiConnected;
@@ -740,7 +741,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void updateExpenseStatus(String id, String nextStatus) {
+  void updateExpenseStatus(String id, String nextStatus, {String reason = ''}) {
     final idx = expenses.indexWhere((e) => e.id == id);
     if (idx >= 0) {
       expenses[idx] = expenses[idx].copyWith(status: nextStatus);
@@ -750,7 +751,7 @@ class AppState extends ChangeNotifier {
         status: 'Success',
         value: nextStatus,
       );
-      _push(() => _api.setExpenseStatus(id, nextStatus));
+      _push(() => _api.setExpenseStatus(id, nextStatus, reason: reason));
       notifyListeners();
     }
   }
@@ -2176,6 +2177,9 @@ class AppState extends ChangeNotifier {
     _pendingMutations.add(m);
     _persistOfflineQueue();
     notifyListeners();
+    if (enableLiveSync && isApiConnected && !_flushing) {
+      unawaited(_flushPendingMutations());
+    }
   }
 
   void _persistOfflineQueue() {
@@ -4410,6 +4414,52 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Searches a bill/order by number using `GET /api/v1/orders/search/by-number/{number}` on live.
+  /// Returns `{ 'order': Map, 'items': List<Map> }` when found, or null if not found.
+  Future<Map<String, dynamic>?> searchOrderByNumber(String orderNumber) async {
+    final cleaned = orderNumber.trim();
+    if (cleaned.isEmpty) return null;
+    if (enableLiveSync) {
+      return _api.searchOrderByNumber(cleaned);
+    }
+    final q = cleaned.toLowerCase();
+    final match = _orders.where((o) =>
+        o.billNumber.toLowerCase() == q ||
+        o.id.toLowerCase() == q ||
+        o.id.toLowerCase() == 'ord-$q');
+    if (match.isEmpty) return null;
+    final o = match.first;
+    return {
+      'order': {
+        'order_id': o.orderId ?? o.id,
+        'order_number': o.billNumber.isNotEmpty ? o.billNumber : o.id,
+        'status': o.bucket == BillBucket.settled
+            ? 'settled'
+            : (o.isCancelled ? 'cancelled' : 'open'),
+        'order_type': o.orderType.label,
+        'table_id': o.tableId,
+        'table_name': o.tableName,
+        'customer_name': o.customerName,
+        'customer_phone': o.customerPhone,
+        'subtotal': o.subtotal,
+        'tax_amount': o.tax,
+        'discount_amount': o.discount,
+        'service_charge': 0.0,
+        'total': o.total,
+        'created_at': o.createdAt.toIso8601String(),
+      },
+      'items': [
+        for (final it in o.items)
+          {
+            'ItemName': it.name,
+            'Price': it.unitPrice,
+            'quantity': it.quantity,
+            'notes': it.specialInstructions,
+          },
+      ],
+    };
+  }
+
   Future<TableOption> addTable({
     required String zone,
     required String tableName,
@@ -4981,6 +5031,48 @@ class AppState extends ChangeNotifier {
   Future<void> updateBanquetStatusAdmin(String id, String status) async {
     if (enableLiveSync) {
       await _api.updateBanquetStatus(id, status);
+    }
+  }
+
+  Future<void> recordBanquetPaymentAdmin({
+    required String id,
+    required String paymentStage,
+    required double amountPaid,
+    required String paymentDate,
+    required String paymentMethod,
+    String? referenceId,
+    String? notes,
+  }) async {
+    if (enableLiveSync) {
+      await _api.recordBanquetPayment(
+        id: id,
+        paymentStage: paymentStage,
+        amountPaid: amountPaid,
+        paymentDate: paymentDate,
+        paymentMethod: paymentMethod,
+        referenceId: referenceId,
+        notes: notes,
+      );
+    }
+  }
+
+  Future<void> cancelBanquetBookingAdmin({
+    required String id,
+    required String cancellationReason,
+    required double cancellationFee,
+    required double refundAmount,
+    required String refundMode,
+    String? refundMethod,
+  }) async {
+    if (enableLiveSync) {
+      await _api.cancelBanquetBooking(
+        id: id,
+        cancellationReason: cancellationReason,
+        cancellationFee: cancellationFee,
+        refundAmount: refundAmount,
+        refundMode: refundMode,
+        refundMethod: refundMethod,
+      );
     }
   }
 

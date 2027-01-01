@@ -6,10 +6,13 @@ import '../../features/admin/admin_management_portal.dart';
 import '../../features/admin/admin_modules.dart';
 import '../../features/admin/admin_operations_pages.dart';
 import '../../features/admin/admin_screens.dart';
+import '../../features/admin/attendance_salary_page.dart';
 import '../../features/admin/bogo_offers_screen.dart';
 import '../../features/admin/combos_page.dart';
 import '../../features/admin/menu_management_screen.dart';
 import '../../features/admin/printer_server_page.dart';
+import '../../features/admin/recipes_page.dart';
+import '../../features/admin/stock_management_page.dart';
 import '../../features/auth/user_profile_page.dart';
 import '../../features/bills/bills_screen.dart';
 import '../../features/dashboard/dashboard_screen.dart';
@@ -21,6 +24,7 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import 'app_drawer.dart';
 import 'app_toast.dart';
+import 'bill_search_dialog.dart';
 import 'code_dialog.dart';
 import 'pending_orders_dialog.dart';
 
@@ -290,6 +294,12 @@ class _AppShellState extends State<AppShell> {
         setState(() => _activeAdminModule = 'Loyalty Program');
       case AdminSidebarDestination.expenses:
         setState(() => _activeAdminModule = 'Expenses');
+      case AdminSidebarDestination.attendanceSalary:
+        setState(() => _activeAdminModule = 'Attendance & Salary');
+      case AdminSidebarDestination.recipes:
+        setState(() => _activeAdminModule = 'Recipes');
+      case AdminSidebarDestination.stockManagement:
+        setState(() => _activeAdminModule = 'Stock Management');
       case AdminSidebarDestination.auditLogs:
         setState(() => _activeAdminModule = 'Audit Logs');
       case AdminSidebarDestination.logs:
@@ -377,6 +387,33 @@ class _AppShellState extends State<AppShell> {
             ),
             actions: [
               if (!_isAdminMode) ...[
+                Tooltip(
+                  message: 'Search Bill by Number',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () => showBillSearchDialog(
+                      context,
+                      onBackToTables: () => setState(() => _bottomNavIndex = 2),
+                      onGoToDashboard: () => setState(() => _bottomNavIndex = 0),
+                    ),
+                    child: Container(
+                      width: 34,
+                      height: 34,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFDBEAFE),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Center(
+                        child: Icon(
+                          Icons.search_rounded,
+                          size: 19,
+                          color: Color(0xFF2563EB),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
                 SizedBox(
                   width: 34,
                   height: 34,
@@ -624,6 +661,11 @@ class _AppShellState extends State<AppShell> {
                           const LoyaltyProgramPage(embedded: true),
                         'Expenses' =>
                           const ExpenseManagementPage(embedded: true),
+                        'Attendance & Salary' =>
+                          const AttendanceSalaryPage(embedded: true),
+                        'Recipes' => const RecipesPage(embedded: true),
+                        'Stock Management' =>
+                          const StockManagementPage(embedded: true),
                         'Audit Logs' => const AuditLogsPage(embedded: true),
                         'Logs' => const LogsAndAuditsPage(embedded: true),
                         'Printer Server' =>

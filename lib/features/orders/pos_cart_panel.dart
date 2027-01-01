@@ -666,8 +666,10 @@ class PosCartPanel extends StatelessWidget {
                     child: _MiniOptionCheck(
                       label: 'Loyalty',
                       icon: Icons.loyalty_outlined,
-                      value: hasLoyalty,
-                      onTap: onPromptLoyalty,
+                      value: hasLoyalty && orderType != OrderType.pickup,
+                      onTap: orderType == OrderType.pickup
+                          ? null
+                          : onPromptLoyalty,
                     ),
                   ),
                   if (orderType == OrderType.dineIn &&
@@ -682,30 +684,41 @@ class PosCartPanel extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                           decoration: BoxDecoration(
                             color: hasBogo
-                                ? const Color(0xFFDC2626)
+                                ? const Color(0xFF16A34A)
                                 : const Color(0xFFFEE2E2),
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: const Color(0xFFEF4444)),
+                            border: Border.all(
+                              color: hasBogo
+                                  ? const Color(0xFF15803D)
+                                  : const Color(0xFFEF4444),
+                            ),
                           ),
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
                               Icon(
-                                Icons.card_giftcard,
+                                hasBogo
+                                    ? Icons.check_circle_outline
+                                    : Icons.card_giftcard,
                                 size: 17,
                                 color: hasBogo
                                     ? Colors.white
                                     : const Color(0xFFB91C1C),
                               ),
                               const SizedBox(width: 6),
-                              Text(
-                                'BOGO',
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: hasBogo
-                                      ? Colors.white
-                                      : const Color(0xFFB91C1C),
+                              Flexible(
+                                child: Text(
+                                  hasBogo && bogoDiscount > 0
+                                      ? 'BOGO -₹${bogoDiscount.toStringAsFixed(0)}'
+                                      : 'BOGO',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: hasBogo
+                                        ? Colors.white
+                                        : const Color(0xFFB91C1C),
+                                  ),
                                 ),
                               ),
                             ],
@@ -714,7 +727,11 @@ class PosCartPanel extends StatelessWidget {
                       ),
                     ),
                   ],
-                  if (hasAnyItems && onSplitBill != null) ...[
+                  if (hasAnyItems &&
+                      !isComplimentary &&
+                      total > 1 &&
+                      orderType == OrderType.dineIn &&
+                      onSplitBill != null) ...[
                     const SizedBox(width: 8),
                     Expanded(
                       child: InkWell(
@@ -788,30 +805,6 @@ class PosCartPanel extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (isPartPayment) ...[
-                  const SizedBox(height: 8),
-                  _InlinePartPaymentCard(totalBill: total),
-                ],
-                if (splitSummary.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFEDE9FE),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      splitSummary,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFF5B21B6),
-                      ),
-                    ),
-                  ),
-                ],
               ],
               if (isDirectOrder && onDirectPaymentChanged != null) ...[
                 const SizedBox(height: 8),
@@ -1529,11 +1522,14 @@ class _MiniOptionCheck extends StatelessWidget {
   final String label;
   final IconData icon;
   final bool value;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    final disabled = onTap == null;
+    return Opacity(
+      opacity: disabled ? 0.5 : 1.0,
+      child: InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
       child: Container(
@@ -1572,6 +1568,7 @@ class _MiniOptionCheck extends StatelessWidget {
           ],
         ),
       ),
+    ),
     );
   }
 }
