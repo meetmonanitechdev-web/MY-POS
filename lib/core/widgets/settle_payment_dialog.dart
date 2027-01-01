@@ -16,18 +16,31 @@ Future<bool> showSettlePaymentDialog(
   final overlay = Overlay.maybeOf(context, rootOverlay: true);
 
   final confirmed =
-      await showDialog<({PaymentMethodType method, double extraDisc})>(
+      await showDialog<
+          ({PaymentMethodType method, double extraDisc, double? part})>(
     context: context,
     builder: (_) => _SettlePaymentDialog(order: order),
   );
 
   if (confirmed == null) return false;
+  final part = confirmed.part;
+  if (part != null) {
+    final refused = await state.payPartOfDue(order, part, confirmed.method);
+    showAppToastWithOverlay(
+      overlay,
+      refused ??
+          '₹${part.toStringAsFixed(2)} taken for ${order.billNumber}, '
+              '₹${(order.total - part).toStringAsFixed(2)} still due',
+      isError: refused != null,
+    );
+    return refused == null;
+  }
   // The dialog takes the discount off the total, the bill takes it off before the tax
   final extra = confirmed.extraDisc / (1 + state.taxRate);
   final refused = await state.settleOrder(
     order.id,
     paymentMethod: confirmed.method,
-    discountAmount: extra > 0 ? order.discount + extra : null,
+    discountAmount: extra > 0 ? order.typedDiscount + extra : null,
   );
   if (refused != null) return false;
   showAppToastWithOverlay(
@@ -86,6 +99,14 @@ class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
     final ro = BillMath.roundOffPaise(rawGrand);
     final grandTotal = ro.grandTotal;
     final received = double.tryParse(_recvCtrl.text.trim()) ?? grandTotal;
+    // A due bill can be paid bit by bit; any other bill is closed by its payment
+    final isPart = state.enableLiveSync &&
+        order.bucket == BillBucket.hold &&
+        order.billId != null &&
+        _selectedMethod != PaymentMethodType.due &&
+        extraDisc == 0 &&
+        received > 0 &&
+        received < grandTotal - 1;
     final tip =
         (double.tryParse(_tipCtrl.text.trim()) ?? 0.0).clamp(0.0, double.infinity);
     final totalRate = state.cgstRate + state.sgstRate;
@@ -377,6 +398,16 @@ class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
                       color: Color(0xFF047857)),
                 ),
               ],
+              if (isPart) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Part payment: ₹${(order.total - received).toStringAsFixed(2)} stays due',
+                  style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFB45309)),
+                ),
+              ],
               const SizedBox(height: 8),
               InkWell(
                 onTap: () => setState(() => _showBreakdown = !_showBreakdown),
@@ -423,10 +454,14 @@ class _SettlePaymentDialogState extends State<_SettlePaymentDialog> {
             backgroundColor: AppTheme.primaryOrange,
           ),
           onPressed: () => Navigator.of(context).pop(
-            (method: _selectedMethod, extraDisc: extraDisc),
+            (
+              method: _selectedMethod,
+              extraDisc: extraDisc,
+              part: isPart ? received : null,
+            ),
           ),
           child: Text(
-            'Confirm (${state.formatCurrency(grandTotal, respectHide: false)})',
+            'Confirm (${state.formatCurrency(isPart ? received : grandTotal, respectHide: false)})',
           ),
         ),
       ],

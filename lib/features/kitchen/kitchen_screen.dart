@@ -4,6 +4,7 @@ import '../../core/data/mock_data.dart';
 import '../../core/printing/receipt_printer.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/widgets/app_toast.dart';
 import '../../core/widgets/order_detail_sheet.dart';
 
 enum _KitchenTab {
@@ -54,12 +55,30 @@ class _KitchenScreenState extends State<KitchenScreen> {
   String _itemKey(String orderId, String itemName, int idx) =>
       '$orderId::$idx::$itemName';
 
-  void _toggleItemCheck(String key) {
-    setState(() {
-      if (!_checkedItemKeys.remove(key)) {
-        _checkedItemKeys.add(key);
-      }
-    });
+  /// Dishes whose tick is on its way to the server, as it will be.
+  final Map<int, bool> _sendingReady = {};
+
+  bool _isChecked(String key, OrderLineItem item) => item.orderItemId == null
+      ? _checkedItemKeys.contains(key)
+      : _sendingReady[item.orderItemId] ??
+          const {'ready', 'served'}.contains(item.status);
+
+  Future<void> _toggleItemCheck(String key, OrderLineItem item) async {
+    final state = AppStateScope.of(context);
+    final row = item.orderItemId;
+    if (!state.enableLiveSync || row == null) {
+      setState(() {
+        if (!_checkedItemKeys.remove(key)) _checkedItemKeys.add(key);
+      });
+      return;
+    }
+    if (_sendingReady.containsKey(row)) return;
+    final ready = !_isChecked(key, item);
+    setState(() => _sendingReady[row] = ready);
+    final refused = await state.setDishReady(row, ready);
+    if (!mounted) return;
+    setState(() => _sendingReady.remove(row));
+    if (refused != null) showAppToast(context, refused, isError: true);
   }
 
   String _formatElapsed(DateTime createdAt) {
@@ -839,9 +858,9 @@ class _KitchenScreenState extends State<KitchenScreen> {
                   children: List.generate(ticket.kitchenDisplayItems.length, (idx) {
                     final item = ticket.kitchenDisplayItems[idx];
                     final key = _itemKey(ticket.id, item.name, idx);
-                    final checked = _checkedItemKeys.contains(key);
+                    final checked = _isChecked(key, item);
                     return InkWell(
-                      onTap: () => _toggleItemCheck(key),
+                      onTap: () => _toggleItemCheck(key, item),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 5),
                         child: Row(

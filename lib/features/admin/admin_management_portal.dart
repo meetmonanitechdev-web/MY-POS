@@ -580,6 +580,17 @@ class _PortalRolesManagementViewState
   final _nameCtrl = TextEditingController();
   final _descCtrl = TextEditingController();
   Set<AppPermission> _selected = {};
+  List<PosRole> _templates = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.state.enableLiveSync) return;
+    // Without them a new role can still start blank or from another role
+    widget.state.apiClient.fetchRoleTemplates().then((t) {
+      if (mounted) setState(() => _templates = t);
+    }, onError: (_) {});
+  }
 
   @override
   void dispose() {
@@ -665,6 +676,10 @@ class _PortalRolesManagementViewState
                     items: [
                       const DropdownMenuItem(
                           value: 'blank', child: Text('Blank')),
+                      for (final t in _templates)
+                        DropdownMenuItem(
+                            value: 'template ${t.name}',
+                            child: Text('${t.name} (ready-made)')),
                       ...state.roles.map((r) => DropdownMenuItem(
                           value: r.id, child: Text('Copy from ${r.name}'))),
                     ],
@@ -674,6 +689,14 @@ class _PortalRolesManagementViewState
                         _templateId = v;
                         if (v == 'blank') {
                           _selected = {};
+                        } else if (v.startsWith('template ')) {
+                          final t = _templates
+                              .firstWhere((t) => 'template ${t.name}' == v);
+                          _selected = t.permissions.toSet();
+                          if (_nameCtrl.text.trim().isEmpty) {
+                            _nameCtrl.text = t.name;
+                            _descCtrl.text = t.description;
+                          }
                         } else {
                           final src = state.roles.firstWhere((r) => r.id == v);
                           _selected = src.permissions.toSet();
@@ -1127,6 +1150,53 @@ class _PortalStaffManagementViewState
         if (limits != null) _useLimits(limits!);
       }
     });
+  }
+
+  Future<void> _remove(PosStaffUser u) async {
+    final state = widget.state;
+    // Only a warning: when it cannot be loaded the question is still asked
+    final open = await state.fetchOpenSalary(u).then((o) => o,
+        onError: (_) => null);
+    if (!mounted) return;
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove ${u.name}?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+                'They can no longer log in. Their records are kept, and "Enable" under Removed brings them back.'),
+            if (open != null && (open.slipMissing || open.advance > 0)) ...[
+              const SizedBox(height: 12),
+              Text(
+                [
+                  'Salary still open',
+                  if (open.slipMissing)
+                    'The salary slip of ${open.month} is not made yet.',
+                  if (open.advance > 0)
+                    'Advance not yet taken off a salary: ₹${open.advance.toStringAsFixed(0)}',
+                ].join('\n'),
+                style: const TextStyle(
+                    color: Color(0xFFB91C1C), fontWeight: FontWeight.w600),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style:
+                FilledButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (sure == true) await state.upsertStaffUser(u.copyWith(isRemoved: true));
   }
 
   void _useLimits(Map<String, dynamic> l) {
@@ -1817,9 +1887,9 @@ class _PortalStaffManagementViewState
     }
 
     final activeList =
-        state.staffUsers.where((u) => u.isActive && !u.isRemoved).toList();
+        state.staffUsers.where((u) => (u.isActive || u.isInvited) && !u.isRemoved).toList();
     final disabledList =
-        state.staffUsers.where((u) => !u.isActive && !u.isRemoved).toList();
+        state.staffUsers.where((u) => !u.isActive && !u.isInvited && !u.isRemoved).toList();
     final removedList = state.staffUsers.where((u) => u.isRemoved).toList();
     final shown = (switch (_tab) {
       1 => disabledList,
@@ -1946,7 +2016,9 @@ class _PortalStaffManagementViewState
                         child: Text(
                           u.isRemoved
                               ? 'Removed'
-                              : (u.isActive ? 'Active' : 'Disabled'),
+                              : u.isInvited
+                                  ? 'Invited'
+                                  : (u.isActive ? 'Active' : 'Disabled'),
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -1974,6 +2046,14 @@ class _PortalStaffManagementViewState
                         icon: const Icon(Icons.edit_outlined, size: 15),
                         label: const Text('Edit'),
                       ),
+                      if (u.isInvited && u.setupCode.isNotEmpty)
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              showStaffSetupCode(context, u.name, u.setupCode),
+                          icon: const Icon(Icons.key_outlined, size: 15),
+                          label: const Text('Setup Code'),
+                        ),
+                      if (!u.isInvited)
                       OutlinedButton.icon(
                         onPressed: () async {
                           final newPinCtrl = TextEditingController();
@@ -2026,7 +2106,7 @@ class _PortalStaffManagementViewState
                         icon: const Icon(Icons.lock_reset, size: 15),
                         label: const Text('Change PIN'),
                       ),
-                      if (u.id != 'user_admin')
+                      if (u.id != 'user_admin' && !u.isInvited)
                         OutlinedButton(
                           onPressed: () =>
                               state.setStaffActiveStatus(u, !u.isActive),
@@ -2034,8 +2114,7 @@ class _PortalStaffManagementViewState
                         ),
                       if (u.id != 'user_admin' && !u.isRemoved)
                         TextButton(
-                          onPressed: () => state
-                              .upsertStaffUser(u.copyWith(isRemoved: true)),
+                          onPressed: () => _remove(u),
                           child: const Text('Remove',
                               style: TextStyle(color: Colors.red)),
                         ),

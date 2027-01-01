@@ -375,8 +375,8 @@ void main() {
             'data': [
               {
                 'id': 10,
-                'grn_number': 'GRN-101',
-                'supplier_name': 'Fresh Farm',
+                'invoice_number': 'GRN-101',
+                'supplier': 'Fresh Farm',
                 'total_amount': 1250,
               },
             ],

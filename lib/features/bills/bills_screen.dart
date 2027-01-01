@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/data/mock_data.dart';
 import '../../core/printing/receipt_printer.dart';
+import '../../core/data/rbac_models.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
@@ -307,6 +308,21 @@ class _BillsList extends StatelessWidget {
                       runSpacing: 6,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (state.enableLiveSync &&
+                            order.orderId != null &&
+                            state.hasPermission(AppPermission.createOrder))
+                          OutlinedButton.icon(
+                            onPressed: () => _repeat(context, state, order),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 6,
+                              ),
+                            ),
+                            icon: const Icon(Icons.repeat, size: 14),
+                            label: const Text('Repeat'),
+                          ),
                         OutlinedButton.icon(
                           onPressed: () async {
                             (PaymentMethodType, String)? picked;
@@ -508,10 +524,11 @@ class _BillsList extends StatelessWidget {
                         ),
                         OutlinedButton.icon(
                           onPressed: () async {
-                            String mode = order.discount > 0 ? 'flat' : 'none';
+                            String mode =
+                                order.typedDiscount > 0 ? 'flat' : 'none';
                             final ctrl = TextEditingController(
-                              text: order.discount > 0
-                                  ? order.discount.toStringAsFixed(0)
+                              text: order.typedDiscount > 0
+                                  ? order.typedDiscount.toStringAsFixed(0)
                                   : '',
                             );
                             final result = await showDialog<double>(
@@ -999,5 +1016,39 @@ class _SettledBillsTabState extends State<_SettledBillsTab> {
         ),
       ],
     );
+  }
+}
+
+/// Makes the same order again, on the same table. It goes to the kitchen from the order screen.
+Future<void> _repeat(
+    BuildContext context, AppState state, OrderRecord order) async {
+  final table = state.tables.where((t) => t.id == order.tableId).firstOrNull;
+  if (table != null && (table.activeOrderId ?? '').isNotEmpty) {
+    showAppToast(context,
+        '${table.name} has an open order. Settle it first, then repeat this one.',
+        isError: true);
+    return;
+  }
+  final yes = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Repeat order?'),
+      content: Text('A new order with the same dishes is made'
+          '${table == null ? '' : ' on ${table.name}'}. '
+          'Open it to send it to the kitchen.'),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Repeat')),
+      ],
+    ),
+  );
+  if (yes != true) return;
+  final refused = await state.repeatOrder(order);
+  if (context.mounted) {
+    showAppToast(context, refused ?? 'New order made',
+        isError: refused != null);
   }
 }

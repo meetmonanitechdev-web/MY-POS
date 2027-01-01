@@ -482,6 +482,7 @@ class AppState extends ChangeNotifier {
     _liveDashboard = null;
     _orders = <OrderRecord>[];
     _pendingQrOrders = <QrOrder>[];
+    refundsDue = const [];
     _heldCartOrders = const [];
     _tables = const [];
     _menuItems = const [];
@@ -548,6 +549,50 @@ class AppState extends ChangeNotifier {
 
   List<OrderRecord> get allOrders => List.unmodifiable(_orders);
   List<QrOrder> get pendingQrOrders => List.unmodifiable(_pendingQrOrders);
+
+  /// Paid QR orders that were rejected or cancelled and whose money still has to be sent back.
+  List<Map<String, dynamic>> refundsDue = const [];
+
+  Future<String?> markQrRefunded(Map<String, dynamic> refund) => _sendNow(
+      () => _api.markQrRefunded(intOrNull(refund['order_id']) ?? 0));
+
+  /// Takes a part of what a due bill still owes. Returns null, or why it was refused.
+  Future<String?> payPartOfDue(
+          OrderRecord order, double amount, PaymentMethodType method) =>
+      _sendNow(() => _api.recordDuePayment(order.billId!, amount, method,
+          key: _api.newRequestKey()));
+
+  Future<String?> repeatOrder(OrderRecord order) => _sendNow(() async {
+        await _api.repeatOrder(order.orderId ?? 0, key: _api.newRequestKey());
+      });
+
+  Future<String?> setDishReady(int orderItemId, bool ready) => _sendNow(
+      () => _api.setDishStatus(orderItemId, ready ? 'ready' : 'preparing'));
+
+  /// Sends a change that is not kept for later, and loads what the server has now. Null, or why it was refused.
+  Future<String?> _sendNow(Future<void> Function() send) async {
+    String? refused;
+    try {
+      await send();
+    } on Exception catch (e) {
+      refused = _reasonOf(e);
+    }
+    await syncFromApi(silent: true, forceFullCatalog: true);
+    return refused;
+  }
+
+  /// What a BOGO offer takes off this cart, at menu prices.
+  BogoEvaluation bogoFor(BogoOfferRule rule, List<OrderLineItem> cart) =>
+      rule.evaluateForCart(
+        cart,
+        {for (final m in _menuItems) m.id: m.name},
+        categoryById: {for (final m in _menuItems) m.id: m.category},
+        sizeById: {
+          for (final m in _menuItems)
+            for (final v in m.variants)
+              if (int.tryParse(v.id) != null) int.parse(v.id): v.name,
+        },
+      );
   List<BogoOfferRule> get bogoOffers => List.unmodifiable(_bogoOffers);
   List<HeldCartOrder> get heldCartOrders => List.unmodifiable(_heldCartOrders);
 
@@ -1049,6 +1094,7 @@ class AppState extends ChangeNotifier {
         allowAllTables: old?.allowAllTables ?? true,
         isActive: isActive,
         isRemoved: r['status'] == 'removed',
+        isInvited: r['status'] == 'invited',
       ));
     }
     _staffUsers
@@ -1108,6 +1154,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setPrinterModeLive(String id, String mode) async {
+    await _api.setPrinterMode(id, mode);
+    livePrinters = await _api.fetchPrinters(outletId: selectedOutletId);
+    notifyListeners();
+  }
+
   Future<void> deletePrinterLive(String id) async {
     await _api.deletePrinter(id);
     livePrinters = await _api.fetchPrinters(outletId: selectedOutletId);
@@ -1117,6 +1169,7 @@ class AppState extends ChangeNotifier {
   Future<({bool online, List<Map<String, dynamic>> jobs})> fetchPrintServer() =>
       _api.fetchPrintServer();
   Future<void> cancelPrintJob(String jobId) => _api.cancelPrintJob(jobId);
+  Future<void> retryPrintJob(String jobId) => _api.retryPrintJob(jobId);
   Future<void> testPrinter(String id) => _api.testPrinter(id);
   Future<String> fetchPrinterToken() => _api.fetchPrinterToken();
 
@@ -1167,6 +1220,13 @@ class AppState extends ChangeNotifier {
       await _api.resetStaffPin(id);
       _tell('PIN reset: ${user.name} chooses a new PIN at the next login');
     });
+  }
+
+  /// What is still open with somebody who is about to be removed; null when the server does not know them.
+  Future<({String month, bool slipMissing, double advance})?> fetchOpenSalary(
+      PosStaffUser user) async {
+    final id = _serverStaffIdFor(user.id);
+    return !enableLiveSync || id == null ? null : _api.fetchOpenSalary(id);
   }
 
   String? _serverStaffIdFor(String localId) {
@@ -1391,16 +1451,16 @@ class AppState extends ChangeNotifier {
     return m == 0 ? '${h}h' : '${h}h ${m}m';
   }
 
-  /// Maps any timestamp to its logical business day (1 full day = opening -> closing).
+  /// Maps any timestamp to its logical business day. Like on the server, a night that ends after midnight belongs to
+  /// the day it began, and the day changes halfway through the closed hours: a bill made just after closing still
+  /// counts for that night.
   DateTime businessDateFor(DateTime dt) {
     final cal = DateTime(dt.year, dt.month, dt.day);
     if (!isOvernightOperatingHours) return cal;
     final mins = dt.hour * 60 + dt.minute;
-    if (mins < closingMinutes ||
-        (mins == closingMinutes && dt.second == 0)) {
-      return cal.subtract(const Duration(days: 1));
-    }
-    return cal;
+    return mins < (openingMinutes + closingMinutes) ~/ 2
+        ? DateTime(dt.year, dt.month, dt.day - 1)
+        : cal;
   }
 
   DateTime get currentBusinessDayStart {
@@ -1824,6 +1884,9 @@ class AppState extends ChangeNotifier {
           _api.fetchQrOrdersOnline().catchError((_) => isOnline)
         else
           Future<bool>.value(isOnline),
+        needFullCatalog
+            ? _api.fetchRefundsDue().catchError((_) => refundsDue)
+            : Future<List<Map<String, dynamic>>>.value(refundsDue),
       ]);
       if (needFullCatalog && okCount > 0) {
         _lastCatalogSync = nowSync;
@@ -2002,6 +2065,7 @@ class AppState extends ChangeNotifier {
         _resetPollTimer(seconds: 4);
       }
       _pendingQrOrders = results[4] as List<QrOrder>;
+      refundsDue = results[9] as List<Map<String, dynamic>>;
       _outlets = results[5] as List<OutletOption>;
       _heldCartOrders = [
         ..._heldCartOrders.where((h) => h.id.startsWith('HELD-')),
@@ -2091,6 +2155,8 @@ class AppState extends ChangeNotifier {
           orderType: m.orderType!,
           items: m.items!,
           discountAmount: m.discountAmount ?? 0,
+          promotionIds: m.promotionIds,
+          promotionDiscount: m.promotionDiscount ?? 0,
           isComplimentary: m.isComplimentary ?? false,
           guestCount: m.guestCount ?? 1,
           action: m.action ?? 'kot',
@@ -2132,6 +2198,7 @@ class AppState extends ChangeNotifier {
           kotItems: m.kotItems ?? const [],
           discountAmount: m.discountAmount,
           previousDiscount: m.previousDiscount ?? 0,
+          promotionIds: m.promotionIds,
           isComplimentary: m.isComplimentary,
           action: m.action,
           tableId: m.tableId,
@@ -4135,6 +4202,8 @@ class AppState extends ChangeNotifier {
     List<OrderLineItem>? previousItems,
     List<OrderLineItem> kotItems = const [],
     double? discountAmount,
+    List<int>? promotionIds,
+    double promotionDiscount = 0,
     bool? isComplimentary,
     bool? isLoyalty,
     String? action,
@@ -4150,7 +4219,7 @@ class AppState extends ChangeNotifier {
     }
     final cleanItems = updatedItems.where((i) => i.quantity > 0).toList();
     final cleanKotItems = kotItems.where((i) => i.quantity > 0).toList();
-    final disc = discountAmount ?? 0.0;
+    final disc = (discountAmount ?? 0.0) + promotionDiscount;
     final comp = isComplimentary ?? false;
     final bill = taxRules.amounts(
       taxRules.baseOf(cleanItems.fold<double>(0, (s, i) => s + i.lineTotal)),
@@ -4212,7 +4281,9 @@ class AppState extends ChangeNotifier {
             isNewKotDispatch ? KitchenStatus.newOrder : prev.kitchenStatus,
         itemsCount: newCount,
         subtotal: bill.subtotal,
-        discount: discountAmount ?? prev.discount,
+        discount: discountAmount == null ? prev.discount : disc,
+        promotionIds: promotionIds,
+        promotionDiscount: discountAmount == null ? null : promotionDiscount,
         tax: comp ? 0.0 : bill.tax,
         serverTotal: bill.total,
         isComplimentary: isComplimentary ?? prev.isComplimentary,
@@ -4271,6 +4342,8 @@ class AppState extends ChangeNotifier {
     if (!enableLiveSync) return null;
     final inQueue = _editQueuedOrder(id, cleanItems, {
       if (discountAmount != null) 'discount_amount': discountAmount,
+      if (discountAmount != null) 'promotion_discount': promotionDiscount,
+      if (promotionIds != null) 'promotion_ids': promotionIds,
       if (isComplimentary != null) 'is_complimentary': isComplimentary,
       if (splitPayments.isNotEmpty) 'split_payments': splitPayments,
       if (customerName != null) 'customer_name': customerName,
@@ -4293,7 +4366,8 @@ class AppState extends ChangeNotifier {
           previousItems: known,
           kotItems: cleanKotItems,
           discountAmount: discountAmount,
-          previousDiscount: before?.discount ?? 0,
+          previousDiscount: before?.typedDiscount ?? 0,
+          promotionIds: promotionIds,
           isComplimentary: isComplimentary,
           action: action,
           tableId: before?.tableId,
@@ -4317,7 +4391,8 @@ class AppState extends ChangeNotifier {
         previousItems: known,
         kotItems: inQueue ? const [] : cleanKotItems,
         discountAmount: discountAmount,
-        previousDiscount: before?.discount ?? 0,
+        previousDiscount: before?.typedDiscount ?? 0,
+        promotionIds: promotionIds,
         isComplimentary: isComplimentary,
         action: action,
         tableId: before?.tableId,
@@ -5059,10 +5134,14 @@ class AppState extends ChangeNotifier {
     required String customerName,
     String phone = '',
     required String eventDate,
+    required String eventTime,
+    String eventTitle = '',
     required String hallName,
     int guestCount = 50,
     double packageAmount = 0,
     double advancePaid = 0,
+    String email = '',
+    String notes = '',
   }) async {
     if (!enableLiveSync) return null;
     return _api.createBanquet(
@@ -5070,10 +5149,14 @@ class AppState extends ChangeNotifier {
       customerName: customerName,
       phone: phone,
       eventDate: eventDate,
+      eventTime: eventTime,
+      eventTitle: eventTitle,
       hallName: hallName,
       guestCount: guestCount,
       packageAmount: packageAmount,
       advancePaid: advancePaid,
+      email: email,
+      notes: notes,
     );
   }
 
@@ -5085,7 +5168,12 @@ class AppState extends ChangeNotifier {
 
   Future<List<Map<String, dynamic>>> fetchBanquetPaymentsAdmin(
           String id) async =>
-      enableLiveSync ? await _api.fetchBanquetPayments(id) : const [];
+      enableLiveSync
+          ? [
+              for (final p in (await _api.fetchBanquet(id))['payments'] as List? ?? const [])
+                Map<String, dynamic>.from(p as Map),
+            ]
+          : const [];
 
   Future<void> recordBanquetPaymentAdmin({
     required String id,
@@ -5236,9 +5324,10 @@ class AppState extends ChangeNotifier {
       _correctBill(
         id,
         (o) {
-          final bill = taxRules.amounts(o.subtotal, discount: rupees);
+          final off = rupees + o.promotionDiscount;
+          final bill = taxRules.amounts(o.subtotal, discount: off);
           return o.copyWith(
-            discount: rupees,
+            discount: off,
             tax: bill.tax,
             serverTotal: bill.total,
           );
@@ -5290,6 +5379,8 @@ class AppState extends ChangeNotifier {
     required OrderType orderType,
     required List<OrderLineItem> items,
     double discountAmount = 0,
+    List<int>? promotionIds,
+    double promotionDiscount = 0,
     bool isComplimentary = false,
     bool isLoyalty = false,
     int guestCount = 1,
@@ -5316,6 +5407,8 @@ class AppState extends ChangeNotifier {
           orderType: orderType,
           items: items,
           discountAmount: discountAmount,
+          promotionIds: promotionIds,
+          promotionDiscount: promotionDiscount,
           isComplimentary: isComplimentary,
           guestCount: guestCount,
           action: action,
@@ -5349,7 +5442,7 @@ class AppState extends ChangeNotifier {
       orderType: orderType,
       itemsCount: itemsCount,
       subtotal: subtotal,
-      discount: discountAmount,
+      discount: discountAmount + promotionDiscount,
       paymentMethod: isDirectSettled ? paymentMethod : PaymentMethodType.due,
       items: items,
       splitPayments: splitPayments,
@@ -5405,6 +5498,8 @@ class AppState extends ChangeNotifier {
           orderType: orderType,
           items: items,
           discountAmount: discountAmount,
+          promotionIds: promotionIds,
+          promotionDiscount: promotionDiscount,
           isComplimentary: isComplimentary,
           guestCount: guestCount,
           action: action,
@@ -5538,6 +5633,8 @@ class _PendingMutation {
     this.previousDiscount,
     this.splitPayments,
     this.kotIds,
+    this.promotionIds,
+    this.promotionDiscount,
     this.clientKey,
   });
 
@@ -5566,6 +5663,8 @@ class _PendingMutation {
   final double? previousDiscount;
   final List<Map<String, dynamic>>? splitPayments;
   final List<int>? kotIds;
+  final List<int>? promotionIds;
+  final double? promotionDiscount;
 
   /// Sent with every try, so the server does the change once
   final String? clientKey;
@@ -5600,6 +5699,8 @@ class _PendingMutation {
         if (previousDiscount != null) 'previous_discount': previousDiscount,
         if (splitPayments != null) 'split_payments': splitPayments,
         if (kotIds != null) 'kot_ids': kotIds,
+        if (promotionIds != null) 'promotion_ids': promotionIds,
+        if (promotionDiscount != null) 'promotion_discount': promotionDiscount,
         if (clientKey != null) 'client_key': clientKey,
         if (auditEvents != null)
           'audit_events': auditEvents!.map((e) => e.toJson()).toList(),
@@ -5618,6 +5719,7 @@ class _PendingMutation {
     final rawPrevious = json['previous_items'] as List<dynamic>?;
     final rawSplits = json['split_payments'] as List<dynamic>?;
     final rawKots = json['kot_ids'] as List<dynamic>?;
+    final rawOffers = json['promotion_ids'] as List<dynamic>?;
 
     return _PendingMutation(
       type: matched.first,
@@ -5668,6 +5770,8 @@ class _PendingMutation {
       previousDiscount: doubleOrNull(json['previous_discount']),
       splitPayments: rawSplits?.whereType<Map<String, dynamic>>().toList(),
       kotIds: rawKots?.map(intOrNull).nonNulls.toList(),
+      promotionIds: rawOffers?.map(intOrNull).nonNulls.toList(),
+      promotionDiscount: doubleOrNull(json['promotion_discount']),
       clientKey: json['client_key']?.toString(),
       auditEvents: rawAudits
           ?.whereType<Map<String, dynamic>>()

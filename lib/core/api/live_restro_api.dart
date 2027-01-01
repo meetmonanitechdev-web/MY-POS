@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import '../data/mock_data.dart';
 import '../data/rbac_models.dart';
@@ -911,11 +912,9 @@ class LiveRestroApi {
   final bool _hasCustomClient;
   http.Client _client;
 
+  /// New connections after a stuck one. The old client is not closed: a payment may still be on its way in it.
   void _resetClient() {
     if (_hasCustomClient) return;
-    try {
-      _client.close();
-    } catch (_) {}
     _client = http.Client();
   }
   ApiEndpointConfig endpoints;
@@ -1258,6 +1257,22 @@ class LiveRestroApi {
     Map<String, String>? query,
   ]) =>
       _requestJson('GET', path, query: query);
+
+  /// A file of the server (PDF, CSV), as it comes.
+  Future<Uint8List> _getBytes(
+    String path, {
+    Map<String, String>? query,
+    bool retryAuth = true,
+  }) async {
+    final resp = await _client
+        .get(_uri(path, query), headers: _headers())
+        .timeout(_writeTimeout);
+    if (resp.statusCode == 401 && retryAuth && await _tryRefreshAuth()) {
+      return _getBytes(path, query: query, retryAuth: false);
+    }
+    if (resp.statusCode < 200 || resp.statusCode >= 300) throw _errorOf(resp);
+    return resp.bodyBytes;
+  }
 
   Future<Map<String, dynamic>> _postJson(
     String path,
@@ -1873,6 +1888,11 @@ class LiveRestroApi {
   Map<String, dynamic> _orderOfTable(Map<String, dynamic> t) {
     final bill = _amountsOfTable(t);
     final total = bill?.total ?? doubleOrNull(t['running_bill']);
+    final bogo = bill == null
+        ? 0.0
+        : taxRules()
+            .baseOf(doubleOrNull(t['bogo_discount']) ?? 0)
+            .clamp(0.0, bill.discount);
     return {
       'order_id': t['order_id'],
       'bill_id': t['bill_id'],
@@ -1889,12 +1909,24 @@ class LiveRestroApi {
         'sgst': t['sgst'],
       } else ...{
         'subtotal': bill.subtotal,
-        'discount_amount': bill.discount,
+        'discount_amount': bill.discount - bogo,
+        'promotion_discount': bogo,
         'tax': bill.tax,
       },
+      'promotion_ids': _offerIds(t),
       'created_at': t['order_created_at'],
       'split_payments': _shares(t['bill_split'], total ?? 0),
     };
+  }
+
+  /// The BOGO offers saved on a row of an order or its bill.
+  List<int> _offerIds(Map<String, dynamic> row) {
+    final onBill = row['bill_bogo_offers'];
+    final list = onBill is List && onBill.isNotEmpty
+        ? [for (final o in onBill) o is Map ? o['id'] : o]
+        : '${row['applied_promotion_ids'] ?? row['applied_promotion_id'] ?? ''}'
+            .split(',');
+    return list.map(intOrNull).nonNulls.where((id) => id > 0).toList();
   }
 
   /// Saved shares of a bill; a share without an amount is an equal part of what is left.
@@ -2030,12 +2062,15 @@ class LiveRestroApi {
   Future<List<MenuItemOption>> fetchMenu({required int outletId}) async {
     final query = _outletQuery(outletId);
     Map<String, dynamic> json = const {};
+    // Only for the order of the categories: without it the menu still loads
+    final order = _getJson('/api/v1/orders/staff/menu/categories', query)
+        .catchError((_) => <String, dynamic>{});
     try {
       json = await _getJson('/api/v1/orders/staff/menu/items', query);
     } on ApiException catch (e) {
       if (e.statusCode != 404) rethrow;
     }
-    var rows = _extractList(json, const ['items']);
+    var rows = _byCategory(_extractList(json, const ['items']), await order);
     var categories = const <int, String>{};
     if (json['success'] == null) {
       final results = await Future.wait([
@@ -2062,6 +2097,60 @@ class LiveRestroApi {
       ...items,
       // shortcut: combos with choices are left out, add them when the app has a screen to pick the choices
       ...combos.where((c) => c.isAvailable && c.pricingMode != 'dynamic'),
+    ];
+  }
+
+  /// Categories and dishes in the order the owner gave them, for the "Change order" window.
+  Future<
+      ({
+        List<Map<String, dynamic>> categories,
+        List<Map<String, dynamic>> dishes,
+      })> fetchMenuOrder() async {
+    final results = await Future.wait([
+      _getJson('/api/v1/admin/menu/categories'),
+      _getJson('/api/v1/admin/menu/items'),
+    ]);
+    return (
+      categories: _extractList(results[0], const ['categories']),
+      dishes: _extractList(results[1], const ['items']),
+    );
+  }
+
+  /// Gives the rows their place in the list; only what moved is sent.
+  Future<void> saveMenuOrder(
+    List<Map<String, dynamic>> rows, {
+    required bool areCategories,
+  }) async {
+    final path = '/api/v1/admin/menu/${areCategories ? 'categories' : 'items'}';
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      if (intOrNull(row['display_order']) == i) continue;
+      await _putJson('$path/${row['id']}', {
+        // The server empties what a category is saved without
+        if (areCategories) ...{
+          'category_name': row['category_name'],
+          'category_description': row['category_description'],
+        },
+        'display_order': i,
+      });
+      row['display_order'] = i;
+    }
+  }
+
+  /// [rows] grouped by category, the categories in the owner's order; unknown ones last.
+  List<Map<String, dynamic>> _byCategory(
+      List<Map<String, dynamic>> rows, Map<String, dynamic> categories) {
+    final place = <int?, int>{};
+    for (final c in _extractList(categories, const ['categories'])) {
+      place[intOrNull(c['category_id'] ?? c['id'])] = place.length;
+    }
+    final groups = <int, List<Map<String, dynamic>>>{};
+    for (final r in rows) {
+      (groups[place[intOrNull(r['category_id'])] ?? place.length] ??= [])
+          .add(r);
+    }
+    return [
+      for (final g in groups.keys.toList()..sort()) ...groups[g]!,
     ];
   }
 
@@ -2239,12 +2328,27 @@ class LiveRestroApi {
     }
 
     final hasBill = intOrNull(order['bill_id']) != null;
+    final offers = _offerIds(order);
+    var offerOff = 0.0;
+    if (!hasBill && offers.isNotEmpty) {
+      // Until there is a bill the server prices the offers apart from the order
+      try {
+        final promo = _dataOf(
+            await _getJson('/api/v1/orders/$id/promotion'))['promotion'];
+        offerOff = taxRules()
+            .baseOf(promo is Map ? doubleOrNull(promo['discount']) ?? 0 : 0);
+      } on ApiException {
+        // The order is still right without the amount of its offer
+      }
+    }
     final json = <String, dynamic>{
       ...order,
       'items': items,
       'kots': kots,
       'bill_status': order['bill_status'] ?? order['status'],
       'discount_amount': order['discount'] ?? order['discount_amount'],
+      'promotion_ids': offers,
+      'promotion_discount': hasBill ? order['bill_promotion_discount'] : offerOff,
       if (tableName != null) 'table_name': tableName,
     };
     if (hasBill) {
@@ -2267,9 +2371,10 @@ class LiveRestroApi {
     final base = rules.baseOf(itemsTotal);
     final bill = rules.amounts(
       base,
-      discount: json['discount_type'] == 'percentage' && typed <= 100
-          ? base * typed / 100
-          : typed,
+      discount: offerOff +
+          (json['discount_type'] == 'percentage' && typed <= 100
+              ? base * typed / 100
+              : typed),
     );
     return rec.copyWith(
       subtotal: bill.subtotal,
@@ -2324,14 +2429,47 @@ class LiveRestroApi {
     });
   }
 
-  Future<int> fetchQrPendingCount({required int outletId}) async {
-    final json = await _getJson('/api/v1/orders/qr/pending/count', {
-      'outlet_id': '$outletId',
-      if (outletId > 0) 'RestroID': '$outletId',
-    });
-    final data = json['data'] is Map ? (json['data'] as Map) : json;
-    return intOrNull(data['count']) ?? 0;
+  /// Paid QR orders that were rejected or cancelled: the money still has to be sent back by hand.
+  Future<List<Map<String, dynamic>>> fetchRefundsDue() async =>
+      _extractList(await _getJson('/api/v1/orders/qr/refunds-due'), const []);
+
+  Future<void> markQrRefunded(int orderId) async {
+    try {
+      await _postJson('/api/v1/orders/$orderId/qr/refunded', const {});
+    } on ApiException catch (e) {
+      if (e.code != 'NOTHING_DUE') rethrow; // another screen marked it already
+    }
   }
+
+  /// Takes money for a due bill; it stays due until all of it is paid.
+  Future<void> recordDuePayment(
+    int billId,
+    double amount,
+    PaymentMethodType method, {
+    String? key,
+  }) =>
+      _postJson(
+        '/api/v1/customers/$billId/record-payment',
+        {'amount': _money(amount), 'payment_method': method.name},
+        key: key,
+      );
+
+  /// Makes a new order with the same dishes on the same table; it is not in the kitchen yet.
+  Future<int> repeatOrder(int orderId, {String? key}) async {
+    final data = _dataOf(await _postJson(
+        '/api/v1/orders/$orderId/repeat', const {},
+        key: key));
+    return intOrNull(data['new_order_id']) ?? 0;
+  }
+
+  /// [status]: preparing, ready or served.
+  Future<void> setDishStatus(int orderItemId, String status) =>
+      _requestJson('PATCH', '/api/v1/orders/item/$orderItemId',
+          body: {'status': status});
+
+  /// Saves the BOGO offers of an open order; an empty list takes them off. They cannot go with another discount.
+  Future<void> saveOrderPromotion(int orderId, List<int> ids) =>
+      _putJson('/api/v1/orders/$orderId/promotion', {'promotion_ids': ids});
 
   Future<Map<String, dynamic>> fetchWhatsAppStatus() async {
     return _getJson('/api/v1/whatsapp/status');
@@ -2355,11 +2493,14 @@ class LiveRestroApi {
     bool isComplimentary = false,
     String? customerName,
     String? customerPhone,
+    List<int>? promotionIds,
     String? key,
   }) async {
     final json = await _postJson(
       endpoints.resolve(endpoints.billGenerate, {'orderId': '$orderId'}),
       {
+        // Left out: the offers stay as they are saved
+        if (promotionIds != null) 'promotion_ids': promotionIds,
         'discount_type': discountAmount > 0 ? 'flat' : null,
         'discount_amount': _money(discountAmount),
         'is_complimentary': isComplimentary ? 1 : 0,
@@ -2419,6 +2560,8 @@ class LiveRestroApi {
     required OrderType orderType,
     required List<OrderLineItem> items,
     double discountAmount = 0,
+    List<int>? promotionIds,
+    double promotionDiscount = 0,
     bool isComplimentary = false,
     int guestCount = 1,
     String action = 'kot',
@@ -2436,7 +2579,8 @@ class LiveRestroApi {
         !isDue;
 
     if (paysNow) {
-      // One call makes the order, its KOT and its bill, and settles it
+      // One call makes the order, its KOT and its bill, and settles it. It knows no offers: they go in as a discount
+      discountAmount += promotionDiscount;
       final isPart = splitPayments.length > 1 && !isComplimentary;
       final json = await _postJson(
         '/api/v1/orders/saveprint/takeaway',
@@ -2544,6 +2688,11 @@ class LiveRestroApi {
       if (action != 'save_print' && action != 'ebill' && discountAmount > 0)
         _afterSaving('Discount not saved',
             () => saveOrderDiscount(orderId, discountAmount)),
+      if (action != 'save_print' &&
+          action != 'ebill' &&
+          (promotionIds ?? const []).isNotEmpty)
+        _afterSaving('BOGO offer not saved',
+            () => saveOrderPromotion(orderId, promotionIds!)),
     ];
     if (postSave.isNotEmpty) {
       await Future.wait(postSave);
@@ -2556,6 +2705,7 @@ class LiveRestroApi {
           isComplimentary: isComplimentary,
           customerName: customerName,
           customerPhone: customerPhone,
+          promotionIds: promotionIds,
           key: '$requestKey-bill',
         );
         if (isDue) {
@@ -2688,6 +2838,15 @@ class LiveRestroApi {
             100
         : typed;
     final discount = discountAmount ?? savedDiscount;
+    if (billId != null && !isDue && order['bill_status'] == 'due' && paid > 0) {
+      // The normal payment call refuses a bill that has a payment already
+      if (isComplimentary || (discount - savedDiscount).abs() > 0.5) {
+        throw const ApiException(400,
+            'Part of this bill is paid already: its discount can no longer change.');
+      }
+      await recordDuePayment(billId, total - paid, paymentMethod, key: key);
+      return;
+    }
     final isFree = intOrNull(order['is_complimentary']) == 1;
     if (billId == null ||
         isFree != isComplimentary ||
@@ -2793,6 +2952,7 @@ class LiveRestroApi {
     List<OrderLineItem> kotItems = const [],
     double? discountAmount,
     double previousDiscount = 0,
+    List<int>? promotionIds,
     bool? isComplimentary,
     String? action,
     int? tableId,
@@ -2895,12 +3055,33 @@ class LiveRestroApi {
           isComplimentary: isComplimentary ?? false,
           customerName: customerName,
           customerPhone: customerPhone,
+          promotionIds: promotionIds,
           key: '$requestKey-bill',
         );
         await _afterBill(orderId, tableId,
             isComplimentary: isComplimentary ?? false);
       });
-    } else if (discountAmount != null &&
+      return;
+    }
+    if (promotionIds != null) {
+      await _afterSaving('BOGO offer not saved', () async {
+        final data = _dataOf(await _getJson(base));
+        final order = data['order'] is Map ? data['order'] as Map : data;
+        if (intOrNull(order['bill_id']) == null) {
+          await saveOrderPromotion(orderId, promotionIds);
+        } else {
+          // A bill has its own copy of the offers
+          await generateBill(
+            orderId: orderId,
+            discountAmount: discountAmount ?? 0,
+            isComplimentary: isComplimentary ?? false,
+            promotionIds: promotionIds,
+            key: '$requestKey-bill',
+          );
+        }
+      });
+    }
+    if (discountAmount != null &&
         (discountAmount - previousDiscount).abs() > 0.01) {
       await _afterSaving('Discount not saved',
           () => saveOrderDiscount(orderId, discountAmount));
@@ -3199,7 +3380,7 @@ class LiveRestroApi {
     final body = {
       for (final key in const [
         'description', 'start_date', 'end_date', //
-        'days_of_week', 'start_time', 'end_time',
+        'days_of_week', 'start_time', 'end_time', 'variant_names',
       ])
         if (kept[key] != null) key: kept[key],
       'name': rule.name,
@@ -3246,13 +3427,15 @@ class LiveRestroApi {
       final results = await Future.wait([
         _getJson('/api/v1/admin/menu/items', query),
         _getJson('/api/v1/admin/menu/variants', query),
+        _getJson('/api/v1/admin/menu/categories', query),
       ]);
       final sizes = <int, List<Map<String, dynamic>>>{};
       for (final v in _extractList(results[1], const ['variants'])) {
         (sizes[intOrNull(v['menu_item_id']) ?? 0] ??= []).add(v);
       }
       rows = [
-        for (final r in _extractList(results[0], const ['items']))
+        for (final r in _byCategory(
+            _extractList(results[0], const ['items']), results[2]))
           {...r, 'variants': sizes[intOrNull(r['id'])] ?? const []},
       ];
     } on ApiException {
@@ -3749,8 +3932,13 @@ class LiveRestroApi {
   }) async {
     final json = await _getJson(
         '/api/v1/banquets', {..._outletQuery(outletId), 'limit': '500'});
+    // The server counts each payment once per item of the booking
     double sum(Map<String, dynamic> b, List<String> keys) =>
-        keys.fold(0, (s, k) => s + (doubleOrNull(b[k]) ?? 0));
+        keys.fold(0.0, (s, k) => s + (doubleOrNull(b[k]) ?? 0)) /
+        switch (intOrNull(b['item_count'])) {
+          final n? when n > 1 => n,
+          _ => 1,
+        };
     return [
       for (final b in _extractList(json, const ['bookings', 'banquets']))
         {
@@ -3784,10 +3972,14 @@ class LiveRestroApi {
     required String customerName,
     String phone = '',
     required String eventDate,
+    String eventTime = '12:00:00',
+    String eventTitle = '',
     required String hallName,
     int guestCount = 50,
     double packageAmount = 0,
     double advancePaid = 0,
+    String email = '',
+    String notes = '',
   }) async {
     if (phone.trim().isEmpty) {
       throw const ApiException(400, 'Enter the phone number of the customer.');
@@ -3797,14 +3989,14 @@ class LiveRestroApi {
       'guest_name': customerName,
       'guest_phone': phone,
       'event_date': eventDate,
-      // The app does not ask for these two, and the server wants them
-      'event_time': '12:00:00',
-      'event_title': 'Banquet at $hallName',
+      'event_time': eventTime,
+      'event_title': eventTitle.isEmpty ? 'Banquet at $hallName' : eventTitle,
+      if (email.isNotEmpty) 'guest_email': email,
       'location_address': hallName,
       'party_size': guestCount,
       'estimated_amount': packageAmount,
       'advance_payment': advancePaid,
-      'notes': 'Booked in the POS app: event time not entered',
+      'notes': notes,
     });
     final id = intOrNull(json['banquet_id'] ?? _dataOf(json)['banquet_id']);
     if (id == null || advancePaid <= 0) return null;
@@ -3824,13 +4016,37 @@ class LiveRestroApi {
     }
   }
 
-  Future<void> updateBanquetStatus(String id, String status) async {
-    await _putJson('/api/v1/banquets/$id', {'status': status.toLowerCase()});
+  Future<void> updateBanquetStatus(String id, String status) =>
+      updateBanquet(id, {'status': status.toLowerCase()});
+
+  /// Changes a booking. Fields that are left out stay as they are; '' empties a text.
+  Future<void> updateBanquet(String id, Map<String, dynamic> fields) async {
+    await _putJson('/api/v1/banquets/$id', fields);
   }
 
-  /// The payment stages of a booking (advance, remaining, settlement), each with `amount_due` and `amount_paid`.
-  Future<List<Map<String, dynamic>>> fetchBanquetPayments(String id) async =>
-      _extractList(await _getJson('/api/v1/banquets/$id'), const ['payments']);
+  /// One booking: `banquet`, its `items`, and its `payments` by stage (advance, remaining, settlement),
+  /// each with `amount_due` and `amount_paid`.
+  Future<Map<String, dynamic>> fetchBanquet(String id) =>
+      _getJson('/api/v1/banquets/$id');
+
+  /// The invoice of a booking as PDF, the same as on the website.
+  Future<Uint8List> fetchBanquetInvoice(String id) =>
+      _getBytes('/api/v1/banquets/$id/invoice');
+
+  /// `summary`, `bookings`, `cancellations`, `refunds`, `settlements` (payments) and `due_payments`
+  /// of the bookings made in a period (YYYY-MM-DD).
+  Future<Map<String, dynamic>> fetchBanquetReport({
+    required int outletId,
+    required String from,
+    required String to,
+    String status = 'all',
+  }) =>
+      _getJson('/api/v1/banquets/reports/comprehensive', {
+        ..._outletQuery(outletId),
+        'start_date': from,
+        'end_date': to,
+        'status': status,
+      });
 
   /// Exact `pos.liverestro.com/banquets-admin` payment endpoint: POST /api/v1/banquets/{id}/payment
   Future<void> recordBanquetPayment({
@@ -3964,6 +4180,18 @@ class LiveRestroApi {
 
   // ── Management Roles, Staff, Auth PIN & Company Tax (pos-api routes) ──
 
+  /// Changes the PIN of the person who is logged in.
+  Future<void> changeOwnPin({required String oldPin, required String newPin}) =>
+      _postJson('/api/v1/auth/pin/change', {
+        'old_pin': oldPin,
+        'new_pin': newPin,
+        'new_pin_confirm': newPin,
+      });
+
+  /// Other devices need the authenticator code at their next login. One that is logged in now stays logged in.
+  Future<void> forgetOtherDevices() => _postJson(
+      '/api/v1/auth/devices/logout-all-others', {'current_device_id': deviceId});
+
   Future<bool> verifyManagementPin(String pin) async {
     try {
       final res = await _postJson('/api/v1/auth/verify-pin', {'pin': pin});
@@ -4051,6 +4279,18 @@ class LiveRestroApi {
         }(),
     ]);
   }
+
+  /// Ready-made roles (Waiter, Cashier, …) to start a new one from.
+  Future<List<PosRole>> fetchRoleTemplates() async => [
+        for (final t in _extractList(
+            await _getJson('/api/v1/roles/templates'), const ['templates']))
+          PosRole.fromServer(t, [
+            for (final c in t['permissions'] is List
+                ? t['permissions'] as List
+                : const [])
+              '$c',
+          ]),
+      ];
 
   /// Creates a role, or saves it when [roleId] is given. Only the owner may.
   Future<void> saveRole(
@@ -4459,6 +4699,31 @@ class LiveRestroApi {
         : _dataOf(json);
   }
 
+  /// What is still open with somebody who leaves: this month's slip and advances not yet taken off a salary.
+  Future<({String month, bool slipMissing, double advance})> fetchOpenSalary(
+      String staffId) async {
+    final data = _dataOf(await _getJson('/api/v1/staff/$staffId/open-salary'));
+    return (
+      month: '${data['month'] ?? ''}',
+      slipMissing: data['slipMissing'] == true,
+      advance: doubleOrNull(data['pendingAdvance']) ?? 0,
+    );
+  }
+
+  /// The salary slips made for [yearMonth] (2027-01).
+  Future<List<Map<String, dynamic>>> fetchSalarySlips(String yearMonth) async =>
+      _extractList(
+          await _getJson('/api/v1/attendance/salary/slips/$yearMonth'),
+          const ['slips']);
+
+  Future<void> approveSalarySlip(int staffId, String yearMonth) => _putJson(
+      '/api/v1/attendance/salary/slip/$staffId/$yearMonth/approve', const {});
+
+  Future<void> rejectSalarySlip(
+          int staffId, String yearMonth, String reason) =>
+      _putJson('/api/v1/attendance/salary/slip/$staffId/$yearMonth/reject',
+          {'reason': reason});
+
   Future<Map<String, dynamic>> fetchSalaryAdvancesSummary(
       String yearMonth) async {
     final json = await _getJson(
@@ -4556,6 +4821,25 @@ class LiveRestroApi {
     });
   }
 
+  Future<void> updateRecipeLine({
+    required dynamic recipeId,
+    required dynamic lineId,
+    required double quantity,
+    required String unit,
+    required bool isOptional,
+  }) =>
+      _putJson('/api/v1/recipes/$recipeId/lines/$lineId', {
+        'quantity': quantity,
+        'unit': unit,
+        'is_optional': isOptional,
+      });
+
+  /// `recipe_cost`, `food_cost_percent` and `margin` of one portion of a dish sold at [price].
+  Future<Map<String, dynamic>> fetchFoodCost(
+          int menuItemId, double price) async =>
+      _dataOf(await _getJson(
+          '/api/v1/recipes/menu/$menuItemId/cost', {'sale_price': '$price'}));
+
   Future<void> deleteRecipeLine(dynamic recipeId, dynamic lineId) async {
     await _requestJson('DELETE', '/api/v1/recipes/$recipeId/lines/$lineId');
   }
@@ -4600,10 +4884,146 @@ class LiveRestroApi {
     return _extractList(json, const ['data', 'items']);
   }
 
+  Future<void> createStockItem(Map<String, dynamic> item) =>
+      _postJson('/api/v1/stock/items', item);
+
+  /// One stock item; `batches` too when it is perishable.
+  Future<Map<String, dynamic>> fetchStockItem(int id) async =>
+      _dataOf(await _getJson('/api/v1/stock/items/$id'));
+
+  /// `total_used`, `days`, `dishes` and `changes` of an item in a period (YYYY-MM-DD).
+  Future<Map<String, dynamic>> fetchStockUsage(
+          int id, String from, String to) async =>
+      _dataOf(await _getJson(
+          '/api/v1/stock/items/$id/usage', {'from': from, 'to': to}));
+
+  /// How long the stock lasts, worked out from the last 7 days.
+  Future<Map<String, dynamic>> fetchStockForecast(int id) async =>
+      _dataOf(await _getJson('/api/v1/stock/items/$id/consumption'));
+
+  Future<List<Map<String, dynamic>>> fetchStockRecipes(int id) async =>
+      _extractList(
+          await _getJson('/api/v1/stock/items/$id/recipes'), const ['recipes']);
+
+  /// The last 20 purchases of an item.
+  Future<List<Map<String, dynamic>>> fetchStockPurchases(int id) async =>
+      _extractList(await _getJson('/api/v1/stock/items/$id/conversion-details'),
+          const ['purchase_lines']);
+
+  Future<List<Map<String, dynamic>>> fetchExpiringStock() async =>
+      _extractList(
+          await _getJson(
+              '/api/v1/stock/alerts/expiry', const {'daysThreshold': '7'}),
+          const ['items']);
+
+  /// Corrects the stock by [quantity] base units: below zero for a loss.
+  Future<void> adjustStock({
+    required int itemId,
+    required String reason,
+    required double quantity,
+    required double unitCost,
+    String description = '',
+  }) =>
+      _postJson('/api/v1/stock/adjust', {
+        'stock_item_id': itemId,
+        'reason': reason,
+        'quantity_adjusted': quantity,
+        'unit_cost': unitCost,
+        'description': description,
+      });
+
+  Future<List<Map<String, dynamic>>> fetchStockAdjustments() async =>
+      _extractList(
+          await _getJson('/api/v1/stock/adjust'), const ['adjustments']);
+
+  /// Goods received: a new note, or with [id] a changed one. The stock follows.
+  Future<void> saveGrn(Map<String, dynamic> grn, {int? id}) => id == null
+      ? _postJson('/api/v1/stock/grn', grn)
+      : _requestJson('PATCH', '/api/v1/stock/grn/$id', body: grn);
+
+  Future<Map<String, dynamic>> fetchGrn(int id) async =>
+      _dataOf(await _getJson('/api/v1/stock/grn/$id'));
+
+  Future<List<Map<String, dynamic>>> fetchGrnChanges(int id) async =>
+      _extractList(
+          await _getJson('/api/v1/stock/grn/$id/history'), const ['history']);
+
+  Future<void> deleteGrn(int id, String reason) =>
+      _requestJson('DELETE', '/api/v1/stock/grn/$id',
+          body: {'delete_reason': reason});
+
+  /// Reads a supplier's bill from a photo: `supplier`, `invoice_date`, `confidence` and `items`.
+  /// Names the server does not know yet become stock items.
+  Future<Map<String, dynamic>> readBillPhoto(
+    Uint8List photo, {
+    bool retryAuth = true,
+  }) async {
+    final isPng = photo.length > 1 && photo[0] == 0x89 && photo[1] == 0x50;
+    const line = '----LiveRestroBillPhoto';
+    final resp = await _client
+        .post(
+          _uri('/api/v1/stock/upload', null),
+          headers: {
+            ..._headers(),
+            'Content-Type': 'multipart/form-data; boundary=$line',
+          },
+          body: Uint8List.fromList([
+            ...utf8.encode('--$line\r\n'
+                'Content-Disposition: form-data; name="file"; filename="bill.${isPng ? 'png' : 'jpg'}"\r\n'
+                'Content-Type: image/${isPng ? 'png' : 'jpeg'}\r\n\r\n'),
+            ...photo,
+            ...utf8.encode('\r\n--$line--\r\n'),
+          ]),
+        )
+        .timeout(const Duration(minutes: 1));
+    if (resp.statusCode == 401 && retryAuth && await _tryRefreshAuth()) {
+      return readBillPhoto(photo, retryAuth: false);
+    }
+    if (resp.statusCode < 200 || resp.statusCode >= 300) throw _errorOf(resp);
+    final saved = _dataOf(jsonDecode(resp.body) as Map<String, dynamic>);
+    return _dataOf(await _requestJson(
+      'POST',
+      '/api/v1/stock/process-grn-photo',
+      body: {'photoPath': saved['filePath']},
+      timeout: const Duration(minutes: 2),
+    ));
+  }
+
   Future<List<Map<String, dynamic>>> fetchStockGrnHistory() async {
     final json = await _getJson('/api/v1/stock/grn');
     return _extractList(json, const ['data', 'grns', 'records']);
   }
+
+  // --- Reports worked out by the server (/reports, /stock/reports, /cogs) ---
+  /// The whole answer: `data` with totals and rows, and for GSTR-1 also `validation`.
+  Future<Map<String, dynamic>> fetchServerReport(
+    String path, {
+    required int outletId,
+    Map<String, String> query = const {},
+  }) =>
+      _getJson('/api/v1/$path', {..._outletQuery(outletId), ...query});
+
+  /// A report as a file: CSV, and for GSTR-1 also Excel, PDF and JSON.
+  Future<Uint8List> fetchReportFile(
+    String path, {
+    required int outletId,
+    Map<String, String> query = const {},
+  }) =>
+      _getBytes('/api/v1/$path', query: {..._outletQuery(outletId), ...query});
+
+  /// Saves the cash of a day and gives its closing report. [actualCash] null = not counted yet.
+  Future<Map<String, dynamic>> saveCashierClosing({
+    required String date,
+    required double openingCash,
+    required double? actualCash,
+    required String notes,
+  }) async =>
+      _dataOf(await _postJson('/api/v1/reports/cashier-closing', {
+        'date': date,
+        'openingCash': openingCash,
+        'actualCash': actualCash,
+        'notes': notes,
+      }));
 
   // --- Audit Logs (/api/v1/audit-logs) ---
   Future<List<Map<String, dynamic>>> fetchAuditLogs({
@@ -4622,10 +5042,34 @@ class LiveRestroApi {
         : data;
   }
 
+  Future<Map<String, dynamic>> fetchLoyaltyStats() async {
+    final data = _dataOf(await _getJson('/api/v1/loyalty/stats'));
+    return data['stats'] is Map
+        ? Map<String, dynamic>.from(data['stats'] as Map)
+        : data;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchLoyaltyCustomers() async =>
+      _extractList(
+          await _getJson('/api/v1/loyalty/customers'), const ['customers']);
+
+  /// Points earned and used by one customer, newest first.
+  Future<List<Map<String, dynamic>>> fetchLoyaltyTransactions(
+          String phone) async =>
+      _extractList(
+          await _getJson(
+              '/api/v1/loyalty/customer/${Uri.encodeComponent(phone)}/transactions'),
+          const ['transactions']);
+
   /// The server overwrites every field, so [body] has to hold all of them.
   Future<void> updateLoyaltyProgram(Map<String, dynamic> body) async {
     await _putJson('/api/v1/loyalty/program', body);
   }
+
+  /// Everything that happened to one order, oldest first.
+  Future<List<Map<String, dynamic>>> fetchOrderHistory(int orderId) async =>
+      _extractList(await _getJson('/api/v1/logs/order-audit-trail/$orderId'),
+          const ['events']);
 
   // --- Printers (/api/v1/printers) ---
   /// Printers under the names the printer page reads.
@@ -4641,6 +5085,7 @@ class LiveRestroApi {
           'role': switch ('${p['print_type']}') {
             'bill' => 'Bill Only',
             'kot' => 'KOT Only',
+            'kot-item' => 'Item Wise KOT',
             _ => 'Bill & KOT',
           },
           'type': p['printer_type'] ?? 'thermal',
@@ -4673,6 +5118,7 @@ class LiveRestroApi {
       'print_type': switch (role) {
         'Bill Only' => 'bill',
         'KOT Only' => 'kot',
+        'Item Wise KOT' => 'kot-item',
         _ => 'all',
       },
       'enabled': enabled ? 1 : 0,
@@ -4709,6 +5155,31 @@ class LiveRestroApi {
 
   Future<void> cancelPrintJob(String jobId) =>
       _postJson('/api/v1/printer-server/jobs/$jobId/cancel', const {});
+
+  /// Prints a slip again that failed.
+  Future<void> retryPrintJob(String jobId) =>
+      _postJson('/api/v1/printer-server/jobs/$jobId/retry', const {});
+
+  /// 'complete': the printer gets every dish. 'category-wise': only the dishes chosen for it.
+  Future<void> setPrinterMode(String printerId, String mode) => _putJson(
+      '/api/v1/printers/$printerId/mode', {'print_mode': mode});
+
+  /// The menu by category with what prints on this printer.
+  Future<Map<String, dynamic>> fetchPrinterDishes(String printerId) async =>
+      _dataOf(await _getJson('/api/v1/printers/$printerId/items'));
+
+  /// Takes one dish, or without [itemId] the whole category, to this printer or away from it. Returns the new state.
+  Future<Map<String, dynamic>> choosePrinterDishes(
+    String printerId, {
+    required int categoryId,
+    int? itemId,
+    required bool selected,
+  }) async =>
+      _dataOf(await _putJson('/api/v1/printers/$printerId/items', {
+        'category_id': categoryId,
+        if (itemId != null) 'item_ids': [itemId],
+        'selected': selected,
+      }));
 
   Future<void> testPrinter(String printerId) =>
       _postJson('/api/v1/printers/$printerId/test', const {});
@@ -4771,6 +5242,33 @@ class LiveRestroApi {
 
   Future<Map<String, dynamic>> fetchBackupSchedule() async =>
       _dataOf(await _getJson('/api/v1/backup/schedule/get'));
+
+  /// [schedule] needs every field: the server puts its standard value where one is missing.
+  Future<void> saveBackupSchedule(Map<String, dynamic> schedule) =>
+      _putJson('/api/v1/backup/schedule/update', schedule);
+
+  // --- WhatsApp e-bills (owner) ---
+  Future<Map<String, dynamic>> fetchWhatsAppSettings() async =>
+      _dataOf(await _getJson('/api/v1/whatsapp/settings'));
+
+  Future<void> setWhatsAppEnabled(bool enabled) =>
+      _putJson('/api/v1/whatsapp/enabled', {'enabled': enabled});
+
+  Future<void> setWhatsAppReview(bool include) =>
+      _putJson('/api/v1/whatsapp/settings', {'include_review': include});
+
+  Future<void> sendWhatsAppTest(String phone) =>
+      _postJson('/api/v1/whatsapp/test', {'phone': phone});
+
+  /// The e-bill wallet: balance, price of one e-bill and the last 50 movements.
+  Future<({Map<String, dynamic> wallet, List<Map<String, dynamic>> moves})>
+      fetchWallet() async {
+    final json = await _getJson('/api/v1/wallet');
+    return (
+      wallet: _dataOf(json),
+      moves: _extractList(json, const ['transactions']),
+    );
+  }
 
   /// The server answers only when the whole backup is written, which can take long.
   Future<void> createBackup() => _requestJson(

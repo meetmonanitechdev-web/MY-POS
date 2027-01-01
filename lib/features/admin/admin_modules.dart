@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/api/live_restro_api.dart' show ApiException;
 import '../../core/data/mock_data.dart';
+import '../../core/data/rbac_models.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/csv_downloader.dart';
 import '../../core/widgets/app_toast.dart';
 import '../../core/widgets/code_dialog.dart';
 import '../order_details/order_details_screen.dart';
@@ -27,6 +29,16 @@ class MenuPricingScreen extends StatelessWidget {
   }
 }
 
+typedef _ReportCard = ({
+  String id,
+  String title,
+  String subtitle,
+  IconData icon,
+  Color border,
+  Color bg,
+  Color iconColor,
+});
+
 /// 2. Available Reports Hub (matches POS Web Reports Grid + Quick Access + Tips + Live Report Detail)
 class ReportsScreen extends StatelessWidget {
   const ReportsScreen({super.key, this.embedded = false});
@@ -34,15 +46,16 @@ class ReportsScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final reports = <({
-      String id,
-      String title,
-      String subtitle,
-      IconData icon,
-      Color border,
-      Color bg,
-      Color iconColor,
-    })>[
+    final reports = <_ReportCard>[
+      (
+        id: 'cashier_closing',
+        title: 'Cashier Closing (Z-Report)',
+        subtitle: 'Money received on a day and the cash that was counted',
+        icon: Icons.point_of_sale_outlined,
+        border: const Color(0xFFBBF7D0),
+        bg: const Color(0xFFF0FDF4),
+        iconColor: const Color(0xFF15803D),
+      ),
       (
         id: 'daily',
         title: 'Daily Sales Report',
@@ -176,6 +189,7 @@ class ReportsScreen extends StatelessWidget {
         AppStateScope.of(context).setDateFilter(presetFilter);
       }
       final Widget page = switch (id) {
+        'cashier_closing' => const CashierClosingPage(),
         'order_details' => const OrderDetailsScreen(),
         'items' => const ItemWiseSalesReportPage(),
         'payments' => const PaymentBreakdownReportPage(),
@@ -191,6 +205,90 @@ class ReportsScreen extends StatelessWidget {
       );
     }
 
+    Widget grid(List<_ReportCard> cards, ValueChanged<_ReportCard> onOpen) =>
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cols = constraints.maxWidth >= 900
+                ? 3
+                : (constraints.maxWidth >= 520 ? 2 : 1);
+            return GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: cols,
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 12,
+                mainAxisExtent: 138,
+              ),
+              itemCount: cards.length,
+              itemBuilder: (_, idx) {
+                final r = cards[idx];
+                return InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => onOpen(r),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: r.border, width: 1.2),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(7),
+                              decoration: BoxDecoration(
+                                color: r.bg,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Icon(r.icon, size: 18, color: r.iconColor),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                r.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: Text(
+                            r.subtitle,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFF4B5563),
+                            ),
+                          ),
+                        ),
+                        const Text(
+                          'View Report →',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF2563EB),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        );
+
     final body = ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -205,88 +303,54 @@ class ReportsScreen extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final cols = constraints.maxWidth >= 900
-                  ? 3
-                  : (constraints.maxWidth >= 520 ? 2 : 1);
-              return GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cols,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  mainAxisExtent: 138,
+          grid(reports, (r) => openReport(r.id, r.title)),
+          for (final (name, icon, group) in [
+            ...serverReports,
+            if (AppStateScope.of(context)
+                .hasPermission(AppPermission.viewInventory))
+              ('Stock and Food Cost', Icons.inventory_2_outlined, stockReports),
+          ])
+            Container(
+              margin: const EdgeInsets.only(top: 12),
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFE5E7EB)),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: ExpansionTile(
+                  shape: const Border(),
+                  leading: Icon(icon, size: 20, color: const Color(0xFF4338CA)),
+                  title: Text('$name (${group.length})',
+                      style: const TextStyle(
+                          fontSize: 14.5, fontWeight: FontWeight.w800)),
+                  childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                  children: [
+                    grid([
+                      for (final r in group)
+                        (
+                          id: '',
+                          title: r.title,
+                          subtitle: r.subtitle,
+                          icon: icon,
+                          border: const Color(0xFFC7D2FE),
+                          bg: const Color(0xFFEEF2FF),
+                          iconColor: const Color(0xFF4338CA),
+                        ),
+                    ], (card) {
+                      Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => ServerReportPage(
+                          report:
+                              group.firstWhere((r) => r.title == card.title),
+                        ),
+                      ));
+                    }),
+                  ],
                 ),
-                itemCount: reports.length,
-                itemBuilder: (_, idx) {
-                  final r = reports[idx];
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () => openReport(r.id, r.title),
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: r.border, width: 1.2),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(7),
-                                decoration: BoxDecoration(
-                                  color: r.bg,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Icon(r.icon, size: 18, color: r.iconColor),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  r.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Expanded(
-                            child: Text(
-                              r.subtitle,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: Color(0xFF4B5563),
-                              ),
-                            ),
-                          ),
-                          const Text(
-                            'View Report →',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF2563EB),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              );
-            },
-          ),
+              ),
+            ),
           const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.all(14),
@@ -819,6 +883,30 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
     }
   }
 
+  /// Shows one booking with its items and payments; from there to the invoice and the edit form.
+  Future<void> _openBooking(Map<String, dynamic> row) async {
+    Map<String, dynamic>? found;
+    final loaded = await savedOrToast(context, () async {
+      found = await AppStateScope.of(context)
+          .apiClient
+          .fetchBanquet('${row['id'] ?? row['banquet_id']}');
+    });
+    if (!loaded || !mounted) return;
+    final edit = await showDialog<bool>(
+      context: context,
+      builder: (_) => _BanquetDetailsDialog(detail: found!),
+    );
+    if (edit != true || !mounted) return;
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => NewBanquetBookingPage(
+          booking: Map<String, dynamic>.from(found!['banquet'] as Map),
+        ),
+      ),
+    );
+    if (changed == true && mounted) await _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     const monthNames = [
@@ -1162,6 +1250,10 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
                             spacing: 6,
                             runSpacing: 6,
                             children: [
+                              OutlinedButton(
+                                onPressed: () => _openBooking(b),
+                                child: const Text('Details'),
+                              ),
                               if (!isCancelled && remaining > 0)
                                 FilledButton.icon(
                                   style: FilledButton.styleFrom(
@@ -1261,7 +1353,7 @@ class _BanquetManagementScreenState extends State<BanquetManagementScreen> {
           FilledButton.icon(
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute<void>(
-                builder: (_) => BanquetReportsPage(bookings: _bookings),
+                builder: (_) => const BanquetReportsPage(),
               ),
             ),
             icon: const Icon(Icons.bar_chart, size: 17),
@@ -1546,6 +1638,178 @@ class _SeparateGstCardState extends State<_SeparateGstCard> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// One booking as the server has it. Closes with true to change the booking.
+class _BanquetDetailsDialog extends StatefulWidget {
+  const _BanquetDetailsDialog({required this.detail});
+
+  final Map<String, dynamic> detail;
+
+  @override
+  State<_BanquetDetailsDialog> createState() => _BanquetDetailsDialogState();
+}
+
+class _BanquetDetailsDialogState extends State<_BanquetDetailsDialog> {
+  bool _downloading = false;
+
+  Future<void> _invoice(Map booking) async {
+    setState(() => _downloading = true);
+    final overlay = Overlay.of(context, rootOverlay: true);
+    await savedOrToast(context, () async {
+      final bytes = await AppStateScope.of(context)
+          .apiClient
+          .fetchBanquetInvoice('${booking['id']}');
+      final message = await downloadFile(
+        filename: 'Invoice_${booking['booking_reference'] ?? booking['id']}.pdf',
+        bytes: bytes,
+        mimeType: 'application/pdf',
+      );
+      showAppToastWithOverlay(overlay, message);
+    });
+    if (mounted) setState(() => _downloading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final b = widget.detail['banquet'] as Map;
+    final items = [
+      ...widget.detail['items'] as List? ?? const [],
+    ].whereType<Map>();
+    final payments = [
+      ...widget.detail['payments'] as List? ?? const [],
+    ].whereType<Map>();
+    final total = doubleOrNull(b['estimated_amount']) ?? 0;
+    final paid = payments.fold<double>(
+        0, (s, p) => s + (doubleOrNull(p['amount_paid']) ?? 0));
+    final status = '${b['status'] ?? 'pending'}';
+    String day(Object? v) => '${v ?? ''}'.split(RegExp('[T ]')).first;
+    String money(Object? v) => '₹${(doubleOrNull(v) ?? 0).toStringAsFixed(2)}';
+    const heading = TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800);
+
+    Widget line(String label, String value) => value.isEmpty
+        ? const SizedBox.shrink()
+        : Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 92,
+                  child: Text(label,
+                      style: const TextStyle(
+                          fontSize: 12.5, color: Color(0xFF6B7280))),
+                ),
+                Expanded(
+                  child: Text(value,
+                      style: const TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w600)),
+                ),
+              ],
+            ),
+          );
+
+    Widget amount(String label, String value, [String? note]) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label, style: const TextStyle(fontSize: 12.5)),
+                    if (note != null && note.isNotEmpty)
+                      Text(note,
+                          style: const TextStyle(
+                              fontSize: 11, color: Color(0xFF6B7280))),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(value,
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                        fontSize: 12.5, fontWeight: FontWeight.w700)),
+              ),
+            ],
+          ),
+        );
+
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: Text('${b['booking_reference'] ?? 'Booking'}',
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              line('Guest', '${b['guest_name'] ?? ''}'),
+              line('Phone', '${b['guest_phone'] ?? ''}'),
+              line('Email', '${b['guest_email'] ?? ''}'),
+              line('Event', '${b['event_title'] ?? ''}'),
+              line('Date', day(b['event_date'])),
+              line('Time', '${b['event_time'] ?? ''}'.split(':').take(2).join(':')),
+              line('Hall', '${b['location_address'] ?? ''}'),
+              line('Guests', '${b['party_size'] ?? 0}'),
+              line('Status', status[0].toUpperCase() + status.substring(1)),
+              line('Notes', '${b['notes'] ?? ''}'),
+              if (items.isNotEmpty) ...[
+                const Divider(height: 20),
+                const Text('Items', style: heading),
+                for (final i in items)
+                  amount(
+                    '${i['item_name'] ?? 'Item'}',
+                    money(i['amount']),
+                    '${doubleOrNull(i['quantity'])?.toStringAsFixed(0) ?? 0} x ${money(i['rate'])}',
+                  ),
+              ],
+              const Divider(height: 20),
+              const Text('Payments', style: heading),
+              for (final p in payments)
+                amount(
+                  '${p['payment_stage'] ?? ''}'.replaceFirstMapped(
+                      RegExp('^.'), (m) => m[0]!.toUpperCase()),
+                  '${money(p['amount_paid'])} of ${money(p['amount_due'])}',
+                  [
+                    if (day(p['payment_date']).isNotEmpty) day(p['payment_date']),
+                    if ('${p['payment_method'] ?? ''}'.isNotEmpty)
+                      '${p['payment_method']}'.replaceAll('_', ' '),
+                    if ('${p['reference_id'] ?? ''}'.isNotEmpty)
+                      '${p['reference_id']}',
+                    if ('${p['notes'] ?? ''}'.isNotEmpty) '${p['notes']}',
+                  ].join(' • '),
+                ),
+              const Divider(height: 20),
+              amount('Total', money(total)),
+              amount('Paid', money(paid)),
+              if (status != 'cancelled')
+                amount('Still to pay', money((total - paid).clamp(0, total))),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _downloading ? null : () => _invoice(b),
+          child: Text(_downloading ? 'Downloading...' : 'Invoice'),
+        ),
+        if (status != 'cancelled')
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Edit'),
+          ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+      ],
     );
   }
 }

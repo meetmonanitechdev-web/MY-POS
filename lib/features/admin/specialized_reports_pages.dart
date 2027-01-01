@@ -1,9 +1,14 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../core/data/mock_data.dart';
+import '../../core/data/rbac_models.dart';
 import '../../core/state/app_state.dart';
 import '../../core/utils/csv_downloader.dart';
 import '../../core/widgets/app_toast.dart';
+import 'stock_forms.dart';
+
+part 'cashier_closing_page.dart';
+part 'server_reports.dart';
 
 String _dmy(DateTime d) =>
     '${d.day.toString().padLeft(2, '0')}-${d.month.toString().padLeft(2, '0')}-${d.year}';
@@ -1022,12 +1027,38 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
   late DateTime _fromDate;
   late DateTime _toDate;
 
+  /// From the server, with the orders of Zomato and Swiggy. Null while loading and in the demo.
+  Map<String, dynamic>? _report;
+  String? _error;
+
   @override
   void initState() {
     super.initState();
     final now = DateTime.now();
     _toDate = DateTime(now.year, now.month, now.day);
     _fromDate = _toDate.subtract(const Duration(days: 7));
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    final state = AppStateScope.of(context);
+    if (!state.enableLiveSync) return;
+    final (from, to) = (_fromDate, _toDate);
+    setState(() {
+      _report = null;
+      _error = null;
+    });
+    try {
+      final answer = await state.apiClient.fetchServerReport(
+        'reports/order-types',
+        outletId: state.selectedOutletId,
+        query: {'startDate': _iso(from), 'endDate': _iso(to)},
+      );
+      if (!mounted || from != _fromDate || to != _toDate) return;
+      setState(() => _report = answer['data'] as Map<String, dynamic>);
+    } on Exception catch (e) {
+      if (mounted) setState(() => _error = AppState.errorText(e));
+    }
   }
 
   @override
@@ -1037,16 +1068,38 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
     final end = DateTime(_toDate.year, _toDate.month, _toDate.day, 23, 59, 59);
     final valid = state.reportSales(start, end);
 
-    final totalOrders = valid.length;
-    final totalRev = valid.fold<double>(0, (s, o) => s + o.total);
-
-    final typeStats = OrderType.values.map((t) {
-      final list = valid.where((o) => o.orderType == t).toList();
-      final rev = list.fold<double>(0, (s, o) => s + o.total);
-      final pct = totalOrders > 0 ? (list.length / totalOrders) * 100 : 0.0;
-      final avg = list.isNotEmpty ? rev / list.length : 0.0;
-      return (type: t, count: list.length, rev: rev, pct: pct, avg: avg);
-    }).toList();
+    final counted = state.enableLiveSync
+        ? [
+            for (final r in (_report?['orderTypes'] as List? ?? const [])
+                .whereType<Map>())
+              (
+                type: '${r['type']}',
+                count: intOrNull(r['count']) ?? 0,
+                rev: doubleOrNull(r['revenue']) ?? 0,
+              ),
+          ]
+        : [
+            for (final t in OrderType.values)
+              (
+                type: t.label,
+                count: valid.where((o) => o.orderType == t).length,
+                rev: valid
+                    .where((o) => o.orderType == t)
+                    .fold<double>(0, (s, o) => s + o.total),
+              ),
+          ];
+    final totalOrders = counted.fold<int>(0, (s, t) => s + t.count);
+    final totalRev = counted.fold<double>(0, (s, t) => s + t.rev);
+    final typeStats = [
+      for (final t in counted)
+        (
+          type: t.type,
+          count: t.count,
+          rev: t.rev,
+          pct: totalOrders > 0 ? t.count / totalOrders * 100 : 0.0,
+          avg: t.count > 0 ? t.rev / t.count : 0.0,
+        ),
+    ];
 
     return Scaffold(
       appBar: AppBar(title: const Text('Order Types')),
@@ -1064,18 +1117,28 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
                     _DateBox(
                       label: 'From',
                       date: _fromDate,
-                      onPick: (d) => setState(() => _fromDate = d),
+                      onPick: (d) {
+                        _fromDate = d;
+                        if (_toDate.isBefore(d)) _toDate = d;
+                        setState(() {});
+                        _load();
+                      },
                     ),
                     _DateBox(
                       label: 'To',
                       date: _toDate,
-                      onPick: (d) => setState(() => _toDate = d),
+                      onPick: (d) {
+                        _toDate = d;
+                        if (_fromDate.isAfter(d)) _fromDate = d;
+                        setState(() {});
+                        _load();
+                      },
                     ),
                   ],
                 ),
                 const SizedBox(height: 10),
                 FilledButton.icon(
-                  onPressed: () => state.syncFromApi(),
+                  onPressed: _load,
                   style: FilledButton.styleFrom(backgroundColor: const Color(0xFF2563EB)),
                   icon: const Icon(Icons.search, size: 17),
                   label: const Text('Refresh'),
@@ -1089,63 +1152,82 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
             ('Total Revenue', '₹${totalRev.toStringAsFixed(0)}', 'Combined sales', const Color(0xFFF0FDF4), const Color(0xFF15803D)),
           ]),
           const SizedBox(height: 14),
+          if (_error != null)
+            Text(_error!, style: const TextStyle(color: Color(0xFFB91C1C)))
+          else if (state.enableLiveSync && _report == null)
+            const Center(child: CircularProgressIndicator())
+          else if (typeStats.isEmpty)
+            const Center(child: Text('No orders in this period')),
           for (final s in typeStats)
-            Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: const Color(0xFFEFF6FF),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFF93C5FD)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        s.type.label,
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF1E3A8A),
+            InkWell(
+              onTap: !state.enableLiveSync
+                  ? null
+                  : () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => ServerReportPage(
+                            report: orderTypeOrders(s.type),
+                            from: _fromDate,
+                            to: _toDate,
+                          ),
                         ),
                       ),
-                      Text(
-                        '${s.pct.toStringAsFixed(0)}%',
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF1D4ED8),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFF93C5FD)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          s.type,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF1E3A8A),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Orders: ${s.count}',
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        Text(
+                          '${s.pct.toStringAsFixed(0)}%',
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF1D4ED8),
+                          ),
                         ),
-                      ),
-                      Expanded(
-                        child: Text(
-                          'Revenue: ₹${s.rev.toStringAsFixed(0)}',
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Orders: ${s.count}',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  LinearProgressIndicator(
-                    value: (s.pct / 100).clamp(0.0, 1.0),
-                    minHeight: 6,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                ],
+                        Expanded(
+                          child: Text(
+                            'Revenue: ₹${s.rev.toStringAsFixed(0)}',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    LinearProgressIndicator(
+                      value: (s.pct / 100).clamp(0.0, 1.0),
+                      minHeight: 6,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                  ],
+                ),
               ),
             ),
           const SizedBox(height: 6),
@@ -1162,7 +1244,7 @@ class _OrderTypesReportPageState extends State<OrderTypesReportPage> {
                 ],
                 rows: typeStats.map((s) {
                   return DataRow(cells: [
-                    DataCell(Text(s.type.label)),
+                    DataCell(Text(s.type)),
                     DataCell(Text('${s.count}')),
                     DataCell(Text('₹${s.rev.toStringAsFixed(0)}')),
                     DataCell(Text('₹${s.avg.toStringAsFixed(0)}')),

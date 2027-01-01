@@ -6,6 +6,7 @@ import '../../core/widgets/app_toast.dart';
 import 'add_menu_item_page.dart';
 import 'bulk_sizes_dialog.dart';
 import 'combos_page.dart';
+import 'menu_order_dialog.dart';
 
 class _MenuPalette {
   static const Color ink = Color(0xFF111827);
@@ -202,6 +203,16 @@ class _MenuManagementScreenState extends State<MenuManagementScreen> {
                       context, appState, realCategories),
                 ),
                 const SizedBox(width: 8),
+                if (appState.enableLiveSync) ...[
+                  _HeaderActionButton(
+                    label: 'Order',
+                    color: const Color(0xFF2563EB),
+                    onTap: () async {
+                      if (await showMenuOrder(context)) await _loadItems();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 _HeaderActionButton(
                   label: 'Import',
                   color: const Color(0xFFC2410C),

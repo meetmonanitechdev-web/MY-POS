@@ -7,3 +7,10 @@ Future<String> downloadCsvFile({
   await Clipboard.setData(ClipboardData(text: csvContent));
   return 'Copied $filename CSV to clipboard';
 }
+
+Future<String> downloadFile({
+  required String filename,
+  required Uint8List bytes,
+  required String mimeType,
+}) async =>
+    'Files cannot be saved on this device';

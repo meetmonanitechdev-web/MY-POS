@@ -9,7 +9,7 @@ import '../admin/bogo_offers_screen.dart';
 Future<String?> showBogoOfferDialog(
   BuildContext context, {
   required List<OrderLineItem> cart,
-  required String? selectedOfferId,
+  required List<String> selectedOfferIds,
 }) {
   return showDialog<String>(
     context: context,
@@ -17,7 +17,6 @@ Future<String?> showBogoOfferDialog(
       final state = AppStateScope.of(dCtx);
       final enabledRules =
           state.bogoOffers.where((r) => r.enabled && r.runningNow).toList();
-      final menuNamesById = {for (final m in state.menuItems) m.id: m.name};
 
       return Dialog(
         backgroundColor: Colors.white,
@@ -109,8 +108,8 @@ Future<String?> showBogoOfferDialog(
                       separatorBuilder: (_, __) => const SizedBox(height: 10),
                       itemBuilder: (_, idx) {
                         final rule = enabledRules[idx];
-                        final eval = rule.evaluateForCart(cart, menuNamesById);
-                        final isSelected = selectedOfferId == rule.id;
+                        final eval = state.bogoFor(rule, cart);
+                        final isSelected = selectedOfferIds.contains(rule.id);
                         final borderColor = eval.isEligible
                             ? (isSelected
                                 ? const Color(0xFF16A34A)

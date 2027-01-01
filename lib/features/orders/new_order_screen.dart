@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/api/live_restro_api.dart';
@@ -58,8 +59,11 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   double _discountAmount = 0;
   bool _isComplimentary = false;
   bool _hasLoyalty = false;
-  bool _hasBogo = false;
-  String? _selectedBogoOfferId;
+
+  /// The BOGO offers on the cart, and those the order has on the server.
+  List<String> _bogoIds = const [];
+  List<String> _savedBogoIds = const [];
+  double _savedBogoDiscount = 0;
   PaymentMethodType _directPaymentMethod = PaymentMethodType.cash;
   bool _submitting = false;
   bool _openingTable = false;
@@ -204,13 +208,14 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
   void _fillCart(OrderRecord? order, {bool isPrinted = false}) {
     _editingOrderId = order?.id;
     _editingBillNumber = order?.billNumber;
-    _hasDiscount = (order?.discount ?? 0) > 0;
-    _discountAmount = order?.discount ?? 0;
+    _hasDiscount = (order?.typedDiscount ?? 0) > 0;
+    _discountAmount = order?.typedDiscount ?? 0;
     _discountIsPercent = false;
     _isComplimentary = order?.isComplimentary ?? false;
     _hasLoyalty = order?.isLoyalty ?? false;
-    _hasBogo = false;
-    _selectedBogoOfferId = null;
+    _bogoIds = [for (final id in order?.promotionIds ?? const []) '$id'];
+    _savedBogoIds = _bogoIds;
+    _savedBogoDiscount = order?.promotionDiscount ?? 0;
     _splitEntries = const [];
     _guestCount = 1;
     _lockKotBatches = isPrinted;
@@ -378,7 +383,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       final refused = await state.updateBillItems(
         resolvedOrder.id,
         resolvedOrder.items,
-        discountAmount: resolvedOrder.discount,
+        discountAmount: resolvedOrder.typedDiscount,
+        promotionDiscount: resolvedOrder.promotionDiscount,
         isComplimentary: resolvedOrder.isComplimentary,
         isLoyalty: resolvedOrder.isLoyalty,
         action: 'save_print',
@@ -681,11 +687,17 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         _editingOrderId!,
         remainingAll,
         previousItems: _loadedItems,
-        discountAmount: _effectiveDiscount,
+        discountAmount: _typedDiscount,
+        promotionIds: _offersToSave,
+        promotionDiscount: _offerDiscount,
         isComplimentary: _isComplimentary,
         isLoyalty: _hasLoyalty,
         auditEvents: [ev],
       );
+      if (refused == null && mounted) {
+        _savedBogoIds = _bogoByName ? _bogoIds : const [];
+        _savedBogoDiscount = _offerDiscount;
+      }
     } else {
       await state.recordAuditEvents(
         orderRef: orderRef,
@@ -729,16 +741,38 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       _allCartItems.fold<double>(0, (s, i) => s + i.lineTotal));
 
   double get _bogoDiscount {
-    if (!_hasBogo || _selectedBogoOfferId == null) return 0.0;
+    if (_bogoIds.isEmpty) return 0.0;
     final state = AppStateScope.of(context);
-    final menuNamesById = {for (final m in state.menuItems) m.id: m.name};
-    for (final rule in state.bogoOffers) {
-      if (rule.id == _selectedBogoOfferId && rule.enabled && rule.runningNow) {
-        return state.taxRules.baseOf(
-            rule.evaluateForCart(_allCartItems, menuNamesById).discount);
-      }
+    final rules = state.bogoOffers.where((r) =>
+        _bogoIds.contains(r.id) &&
+        (_savedBogoIds.contains(r.id) || (r.enabled && r.runningNow)));
+    if (rules.length < _bogoIds.length) {
+      // An offer this login cannot load: what the server gave for it
+      return listEquals(_bogoIds, _savedBogoIds) ? _savedBogoDiscount : 0.0;
     }
-    return 0.0;
+    // shortcut: two offers on the same dish both count here; the bill on the server has the exact amount
+    final off = rules.fold<double>(
+        0, (s, r) => s + state.bogoFor(r, _allCartItems).discount);
+    return state.taxRules.baseOf(off).clamp(0.0, _subtotal);
+  }
+
+  /// The server keeps an offer by its name, but only without another discount; with one they go in as one discount.
+  bool get _bogoByName =>
+      _bogoDiscount > 0 &&
+      _manualDiscount <= 0 &&
+      !_isComplimentary &&
+      _bogoIds.every((id) => int.tryParse(id) != null);
+
+  double get _typedDiscount => _bogoByName ? 0.0 : _effectiveDiscount;
+
+  double get _offerDiscount => _bogoByName ? _bogoDiscount : 0.0;
+
+  /// The offers to save, or null when they are on the order already.
+  List<int>? get _offersToSave {
+    final ids = _bogoByName ? _bogoIds : const <String>[];
+    return listEquals(ids, _savedBogoIds)
+        ? null
+        : [for (final id in ids) int.parse(id)];
   }
 
   /// Subtotal remaining after BOGO (BOGO always applies to original item prices).
@@ -1057,8 +1091,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
         _discountAmount = 0;
         _isComplimentary = false;
         _hasLoyalty = false;
-        _hasBogo = false;
-        _selectedBogoOfferId = null;
+        _bogoIds = const [];
+        _savedBogoIds = const [];
       });
       await showHeldOrdersDialog(
         context,
@@ -1103,7 +1137,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
                 : const []),
         customerName: enteredName.isNotEmpty ? enteredName : null,
         customerPhone: enteredPhone.isNotEmpty ? enteredPhone : null,
-        discountAmount: _effectiveDiscount,
+        discountAmount: _typedDiscount,
+        promotionIds: _offersToSave,
+        promotionDiscount: _offerDiscount,
         isComplimentary: _isComplimentary,
         isLoyalty: _hasLoyalty,
         action: action,
@@ -1135,7 +1171,9 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
           customerPhone: enteredPhone.isNotEmpty ? enteredPhone : null,
           orderType: _orderType,
           items: itemsSnapshot,
-          discountAmount: _effectiveDiscount,
+          discountAmount: _typedDiscount,
+          promotionIds: _offersToSave,
+          promotionDiscount: _offerDiscount,
           isComplimentary: _isComplimentary,
           isLoyalty: _hasLoyalty,
           guestCount: _guestCount,
@@ -1187,8 +1225,8 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       _discountAmount = 0;
       _isComplimentary = false;
       _hasLoyalty = false;
-      _hasBogo = false;
-      _selectedBogoOfferId = null;
+      _bogoIds = const [];
+      _savedBogoIds = const [];
       _splitEntries = const [];
     });
 
@@ -1797,23 +1835,15 @@ class _NewOrderScreenState extends State<NewOrderScreen> {
       onDiscountValueChanged: (val) => refreshBoth(() {
         _discountAmount = val;
       }),
-      hasBogo: _hasBogo && _bogoDiscount > 0,
+      hasBogo: _bogoDiscount > 0,
       onToggleBogo: (_) async {
         final chosen = await showBogoOfferDialog(
           context,
           cart: _allCartItems,
-          selectedOfferId: _hasBogo ? _selectedBogoOfferId : null,
+          selectedOfferIds: _bogoIds,
         );
         if (!mounted || chosen == null) return;
-        refreshBoth(() {
-          if (chosen.isEmpty) {
-            _hasBogo = false;
-            _selectedBogoOfferId = null;
-          } else {
-            _hasBogo = true;
-            _selectedBogoOfferId = chosen;
-          }
-        });
+        refreshBoth(() => _bogoIds = chosen.isEmpty ? const [] : [chosen]);
       },
       onOpenCustomerLookup: () =>
           _promptCustomerLookup(onAfter: onLocalStateChanged),

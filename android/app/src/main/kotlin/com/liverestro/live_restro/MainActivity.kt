@@ -72,6 +72,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     private var pendingScanCallback: ScanCallback? = null
     private var pendingScanStopper: Runnable? = null
     private var pendingQrImageResult: MethodChannel.Result? = null
+    private var pickingPhoto = false
     private var cachedBtAddress: String? = null
     private var cachedBtSocket: BluetoothSocket? = null
 
@@ -176,6 +177,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
             }
             try {
                 val uri = data.data!!
+                if (pickingPhoto) {
+                    val photo = readPhoto(uri)
+                    res?.success(android.util.Base64.encodeToString(photo, android.util.Base64.NO_WRAP))
+                    return
+                }
                 val bmp = contentResolver.openInputStream(uri)?.use { stream ->
                     android.graphics.BitmapFactory.decodeStream(stream)
                 }
@@ -203,6 +209,39 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                 res?.success(null)
             }
         }
+    }
+
+    /** A photo as an upright JPEG, small enough to send and large enough to read its text. */
+    private fun readPhoto(uri: android.net.Uri): ByteArray {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)!!.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+        }
+        val longSide = maxOf(bounds.outWidth, bounds.outHeight)
+        val options = android.graphics.BitmapFactory.Options().apply {
+            inSampleSize = 1
+            while (longSide / inSampleSize > 4000) inSampleSize *= 2
+        }
+        val bmp = contentResolver.openInputStream(uri)!!.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, options)
+        }!!
+        val turn = contentResolver.openInputStream(uri)!!.use {
+            when (android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 0)) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        }
+        val scale = minOf(1f, 2400f / maxOf(bmp.width, bmp.height))
+        val matrix = android.graphics.Matrix().apply {
+            postScale(scale, scale)
+            postRotate(turn)
+        }
+        val upright = android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+        val out = java.io.ByteArrayOutputStream()
+        upright.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+        return out.toByteArray()
     }
 
     private fun hasBtConnectPermission(): Boolean {
@@ -616,6 +655,7 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     "pickImageBase64" -> {
                         pendingQrImageResult?.success(null)
                         pendingQrImageResult = result
+                        pickingPhoto = call.argument<Boolean>("photo") == true
                         try {
                             val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                                 type = "image/*"
@@ -623,7 +663,10 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                             }
                             @Suppress("DEPRECATION")
                             startActivityForResult(
-                                Intent.createChooser(intent, "Select Payment QR Code"),
+                                Intent.createChooser(
+                                    intent,
+                                    if (pickingPhoto) "Select a photo of the bill" else "Select Payment QR Code"
+                                ),
                                 REQ_PICK_QR_IMAGE
                             )
                         } catch (_: Exception) {
@@ -662,14 +705,15 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.liverestro/downloads")
             .setMethodCallHandler { call, result ->
-                if (call.method == "saveCsvToDownloads") {
+                if (call.method == "saveToDownloads") {
                     val filename = call.argument<String>("filename") ?: "report.csv"
-                    val content = call.argument<String>("content") ?: ""
+                    val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
+                    val mimeType = call.argument<String>("mimeType") ?: "text/csv"
                     try {
-                        val savedLocation = saveCsvFileToDownloads(filename, content)
+                        val savedLocation = saveFileToDownloads(filename, bytes, mimeType)
                         result.success(savedLocation)
                     } catch (e: Exception) {
-                        result.error("CSV_SAVE_ERROR", e.message, null)
+                        result.error("FILE_SAVE_ERROR", e.message, null)
                     }
                 } else {
                     result.notImplemented()
@@ -1394,14 +1438,13 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun saveCsvFileToDownloads(filename: String, content: String): String {
+    private fun saveFileToDownloads(filename: String, bytes: ByteArray, mimeType: String): String {
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val bytes = content.toByteArray(Charsets.UTF_8)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = applicationContext.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }

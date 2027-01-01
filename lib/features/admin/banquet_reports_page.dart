@@ -1,107 +1,210 @@
 import 'package:flutter/material.dart';
 import '../../core/data/mock_data.dart';
+import '../../core/state/app_state.dart';
 import '../../core/utils/csv_downloader.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/date_range_button.dart';
 
-/// Full Banquet Financial & Booking Report Page (replaces the old dialog).
-class BanquetReportsPage extends StatelessWidget {
-  const BanquetReportsPage({super.key, required this.bookings});
+/// Banquet report of the server: bookings made in a period, with their payments and refunds.
+class BanquetReportsPage extends StatefulWidget {
+  const BanquetReportsPage({super.key});
 
-  final List<Map<String, dynamic>> bookings;
+  @override
+  State<BanquetReportsPage> createState() => _BanquetReportsPageState();
+}
+
+class _BanquetReportsPageState extends State<BanquetReportsPage> {
+  late DateTimeRange _range;
+  String _status = 'all';
+  Map<String, dynamic>? _report;
+  bool _loading = true;
+  int _asked = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _range = DateTimeRange(
+      start: DateTime(now.year, now.month, 1),
+      end: DateTime(now.year, now.month, now.day),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    final ask = ++_asked;
+    setState(() => _loading = true);
+    Map<String, dynamic>? report;
+    await savedOrToast(context, () async {
+      final state = AppStateScope.of(context);
+      report = await state.apiClient.fetchBanquetReport(
+        outletId: state.selectedOutletId,
+        from: isoDay(_range.start),
+        to: isoDay(_range.end),
+        status: _status,
+      );
+    });
+    if (!mounted || ask != _asked) return;
+    setState(() {
+      _report = report;
+      _loading = false;
+    });
+  }
+
+  List<Map> _rows(String name) =>
+      [...?(_report?[name] as List?)].whereType<Map>().toList();
 
   @override
   Widget build(BuildContext context) {
-    final active = bookings.where((b) => b['status'] != 'Cancelled').toList();
-    final cancelled = bookings.where((b) => b['status'] == 'Cancelled').toList();
-
-    final totalEstimated = active.fold<double>(
-      0,
-      (s, b) => s + (doubleOrNull(b['package_amount']) ?? 0.0),
-    );
-    final advanceCollected = active.fold<double>(
-      0,
-      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
-    );
-    final totalCollected = active.fold<double>(0, (s, b) {
-      final pkg = doubleOrNull(b['package_amount']) ?? 0.0;
-      final adv = doubleOrNull(b['advance_paid']) ?? 0.0;
-      return s + (b['status'] == 'Completed' ? pkg : adv);
-    });
-    final pendingAmt =
-        (totalEstimated - totalCollected).clamp(0.0, totalEstimated);
-    final refundedAmt = cancelled.fold<double>(
-      0,
-      (s, b) => s + (doubleOrNull(b['advance_paid']) ?? 0.0),
-    );
-    final confirmedCount =
-        active.where((b) => b['status'] == 'Confirmed').length;
-    final completedCount =
-        active.where((b) => b['status'] == 'Completed').length;
+    final summary = _report?['summary'] as Map? ?? const {};
+    final bookings = _rows('bookings');
+    final cancellations = _rows('cancellations');
+    final refunds = _rows('refunds');
+    final payments = _rows('settlements')
+        .where((p) => (doubleOrNull(p['payment_amount']) ?? 0) > 0)
+        .toList();
+    final due = _rows('due_payments');
+    double sum(List<Map> rows, String key) =>
+        rows.fold(0, (s, r) => s + (doubleOrNull(r[key]) ?? 0));
+    String money(Object? v) => '₹${(doubleOrNull(v) ?? 0).toStringAsFixed(2)}';
+    String day(Object? v) => '${v ?? ''}'.split(RegExp('[T ]')).first;
+    String word(Object? v) => '${v ?? ''}'
+        .replaceAll('_', ' ')
+        .replaceFirstMapped(RegExp('^.'), (m) => m[0]!.toUpperCase());
+    int count(String status) =>
+        bookings.where((b) => b['status'] == status).length;
 
     final cards = [
       (
-        'Total Estimated',
-        '₹${totalEstimated.toStringAsFixed(2)}',
-        'Bookings: ${bookings.length}',
+        'Total Bookings',
+        '${intOrNull(summary['total_bookings']) ?? 0}',
+        'Booked in this period',
         const Color(0xFFEFF6FF),
         const Color(0xFF1D4ED8),
       ),
       (
-        'Total Collected',
-        '₹${totalCollected.toStringAsFixed(2)}',
-        '✓ $confirmedCount confirmed',
-        const Color(0xFFF0FDF4),
-        const Color(0xFF15803D),
-      ),
-      (
-        'Advance Collected',
-        '₹${advanceCollected.toStringAsFixed(2)}',
-        'First payment received',
+        'Total Amount',
+        money(summary['total_revenue']),
+        'Without cancelled bookings',
         const Color(0xFFEEF2FF),
         const Color(0xFF4338CA),
       ),
       (
+        'Payments Received',
+        money(sum(payments, 'payment_amount')),
+        '${payments.length} payments',
+        const Color(0xFFF0FDF4),
+        const Color(0xFF15803D),
+      ),
+      (
         'Pending Amount',
-        '₹${pendingAmt.toStringAsFixed(2)}',
+        money(summary['total_due']),
         'Still to be collected',
         const Color(0xFFFFFBEB),
         const Color(0xFFD97706),
       ),
       (
         'Cancelled Bookings',
-        '${cancelled.length}',
-        'Refunded: ₹${refundedAmt.toStringAsFixed(2)}',
+        '${intOrNull(summary['total_cancelled']) ?? 0}',
+        'Booked in this period',
         const Color(0xFFFEF2F2),
         const Color(0xFFDC2626),
       ),
       (
         'Refunded Amount',
-        '₹${refundedAmt.toStringAsFixed(2)}',
-        'From cancelled bookings',
+        money(sum(refunds, 'refund_amount')),
+        'Cancelled in this period',
         const Color(0xFFF5F3FF),
         const Color(0xFF7C3AED),
       ),
     ];
 
     String buildCsv() {
+      String cell(Object? v) => '"${'${v ?? ''}'.replaceAll('"', '""')}"';
       final buf = StringBuffer()
-        ..writeln('Customer,Phone,Event Date,Hall,Guests,Package,Advance,Status');
+        ..writeln('Reference,Customer,Phone,Event Date,Time,Amount,Payment,Status');
       for (final b in bookings) {
-        buf.writeln(
-          '"${b['customer_name']}","${b['customer_phone'] ?? ''}","${b['event_date']}","${b['hall_name']}",${b['guest_count']},${b['package_amount']},${b['advance_paid']},"${b['status']}"',
-        );
+        buf.writeln([
+          cell(b['booking_reference']),
+          cell(b['guest_name']),
+          cell(b['guest_phone']),
+          cell(day(b['event_date'])),
+          cell(b['event_time']),
+          (doubleOrNull(b['estimated_amount']) ?? 0).toStringAsFixed(2),
+          cell(word(b['payment_status'])),
+          cell(word(b['status'])),
+        ].join(','));
       }
       return buf.toString();
     }
+
+    Widget list(String title, List<Map> rows, String none,
+            (String, String, String, String) Function(Map) of) =>
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.w800),
+                ),
+                const Divider(height: 16),
+                if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Center(
+                      child: Text(
+                        none,
+                        style: const TextStyle(color: Color(0xFF6B7280)),
+                      ),
+                    ),
+                  )
+                else
+                  for (final row in rows.map(of))
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        row.$1,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(row.$2),
+                      trailing: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            row.$3,
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                          Text(
+                            row.$4,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF4B5563),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        );
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Banquet Reports'),
         actions: [
           FilledButton.icon(
-            onPressed: () async {
+            onPressed: bookings.isEmpty
+                ? null
+                : () async {
               final msg = await downloadCsvFile(
-                filename: 'banquet_report.csv',
+                filename:
+                    'banquet_report_${isoDay(_range.start)}_${isoDay(_range.end)}.csv',
                 csvContent: buildCsv(),
               );
               if (context.mounted) showAppToast(context, msg);
@@ -118,6 +221,36 @@ class BanquetReportsPage extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              DateRangeButton(
+                range: _range,
+                onPick: (r) {
+                  _range = r;
+                  _load();
+                },
+              ),
+              for (final s in const [
+                'all', 'pending', 'confirmed', 'completed', 'cancelled',
+              ])
+                ChoiceChip(
+                  label: Text(word(s)),
+                  selected: _status == s,
+                  onSelected: (_) {
+                    _status = s;
+                    _load();
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_loading) ...[
+            const LinearProgressIndicator(),
+            const SizedBox(height: 12),
+          ],
           LayoutBuilder(
             builder: (context, constraints) {
               final cols = constraints.maxWidth >= 1000
@@ -194,72 +327,68 @@ class BanquetReportsPage extends StatelessWidget {
                     style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
                   ),
                   const Divider(height: 16),
-                  _StatLine('Confirmed Bookings', '$confirmedCount'),
-                  _StatLine('Completed Bookings', '$completedCount'),
-                  _StatLine('Cancelled Bookings', '${cancelled.length}'),
-                  _StatLine(
-                    'Total Guests Booked',
-                    '${active.fold<int>(0, (s, b) => s + (intOrNull(b['guest_count']) ?? 0))}',
-                  ),
+                  _StatLine('Pending Bookings', '${count('pending')}'),
+                  _StatLine('Confirmed Bookings', '${count('confirmed')}'),
+                  _StatLine('Completed Bookings', '${count('completed')}'),
+                  _StatLine('Cancelled Bookings', '${count('cancelled')}'),
                 ],
               ),
             ),
           ),
           const SizedBox(height: 14),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'All Banquet Bookings',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
-                  ),
-                  const Divider(height: 16),
-                  if (bookings.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: Center(
-                        child: Text(
-                          'No banquet bookings recorded yet.',
-                          style: TextStyle(color: Color(0xFF6B7280)),
-                        ),
-                      ),
-                    )
-                  else
-                    for (final b in bookings)
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          '${b['customer_name']} • ${b['hall_name']}',
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        subtitle: Text(
-                          '${b['event_date']} • ${b['guest_count']} guests • Adv ₹${b['advance_paid']}',
-                        ),
-                        trailing: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              '₹${(doubleOrNull(b['package_amount']) ?? 0).toStringAsFixed(0)}',
-                              style: const TextStyle(fontWeight: FontWeight.w800),
-                            ),
-                            Text(
-                              '${b['status']}',
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                color: Color(0xFF4B5563),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                ],
-              ),
+          list(
+            'All Banquet Bookings',
+            bookings,
+            'No bookings were made in this period.',
+            (b) => (
+              '${b['guest_name']} • ${b['booking_reference']}',
+              '${day(b['event_date'])} • ${word(b['payment_status'])}',
+              money(b['estimated_amount']),
+              word(b['status']),
             ),
           ),
+          if (due.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            list(
+              'Due Payments',
+              due,
+              '',
+              (d) => (
+                '${d['guest_name']} • ${d['booking_reference']}',
+                'Event on ${day(d['due_date'])}',
+                money(d['due_amount']),
+                word(d['booking_type']),
+              ),
+            ),
+          ],
+          if (payments.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            list(
+              'Payments',
+              payments,
+              '',
+              (p) => (
+                '${p['guest_name']} • ${p['booking_reference']}',
+                '${day(p['payment_date'])} • ${word(p['payment_method'])}',
+                money(p['payment_amount']),
+                word(p['payment_stage']),
+              ),
+            ),
+          ],
+          if (cancellations.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            list(
+              'Cancellations',
+              cancellations,
+              '',
+              (c) => (
+                '${c['guest_name']} • ${c['booking_reference']}',
+                '${day(c['cancellation_date'])} • ${c['cancellation_reason'] ?? ''}',
+                money(c['refund_issued']),
+                word(c['status']),
+              ),
+            ),
+          ],
         ],
       ),
     );

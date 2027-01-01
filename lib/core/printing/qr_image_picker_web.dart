@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 
+/// The browser gives the original file.
+Future<String?> pickPhotoBase64() => pickQrImageBase64();
+
 Future<String?> pickQrImageBase64() {
   final completer = Completer<String?>();
   final input = web.document.createElement('input') as web.HTMLInputElement;

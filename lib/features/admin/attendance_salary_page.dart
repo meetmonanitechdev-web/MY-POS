@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import 'salary_slips_page.dart';
 
 /// Attendance & Salary page matching `pos.liverestro.com/management/attendance`.
 /// Uses exact backend routes:
@@ -592,6 +593,20 @@ class _AttendanceSalaryPageState extends State<AttendanceSalaryPage>
               fontWeight: FontWeight.w600,
               color: AppTheme.brandPlum,
             ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).push<void>(
+              MaterialPageRoute<void>(
+                builder: (_) =>
+                    SalarySlipsPage(month: _selectedMonth, staff: _staff),
+              ),
+            ),
+            icon: const Icon(Icons.receipt_long_outlined, size: 16),
+            label: const Text('Salary slips of the month'),
           ),
         ),
         const SizedBox(height: 12),

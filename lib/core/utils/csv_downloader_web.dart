@@ -9,9 +9,20 @@ Future<String> downloadCsvFile({
   final crlf = csvContent.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
   final normalized = crlf.startsWith('\uFEFF') ? crlf : '\uFEFF$crlf';
   await Clipboard.setData(ClipboardData(text: csvContent));
-  final b64 = base64Encode(utf8.encode(normalized));
+  return downloadFile(
+    filename: filename,
+    bytes: utf8.encode(normalized),
+    mimeType: 'text/csv;charset=utf-8',
+  );
+}
+
+Future<String> downloadFile({
+  required String filename,
+  required Uint8List bytes,
+  required String mimeType,
+}) async {
   final anchor = web.document.createElement('a') as web.HTMLAnchorElement;
-  anchor.href = 'data:text/csv;charset=utf-8;base64,$b64';
+  anchor.href = 'data:$mimeType;base64,${base64Encode(bytes)}';
   anchor.download = filename;
   web.document.body?.append(anchor);
   anchor.click();

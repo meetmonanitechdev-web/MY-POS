@@ -249,6 +249,7 @@ class PosStaffUser {
     this.allowAllTables = true,
     this.isActive = true,
     this.isRemoved = false,
+    this.isInvited = false,
   });
 
   final String id;
@@ -269,6 +270,9 @@ class PosStaffUser {
   final bool allowAllTables;
   final bool isActive;
   final bool isRemoved;
+
+  /// Made by the owner, but has not logged in with the setup code yet.
+  final bool isInvited;
 
   PosStaffUser copyWith({
     String? name,
@@ -308,6 +312,7 @@ class PosStaffUser {
       allowAllTables: allowAllTables ?? this.allowAllTables,
       isActive: isActive ?? this.isActive,
       isRemoved: isRemoved ?? this.isRemoved,
+      isInvited: isInvited,
     );
   }
 
@@ -330,6 +335,7 @@ class PosStaffUser {
         'allowAllTables': allowAllTables,
         'isActive': isActive,
         'isRemoved': isRemoved,
+        'isInvited': isInvited,
       };
 
   factory PosStaffUser.fromJson(Map<String, dynamic> json) => PosStaffUser(
@@ -351,6 +357,7 @@ class PosStaffUser {
         allowAllTables: json['allowAllTables'] != false,
         isActive: json['isActive'] != false,
         isRemoved: json['isRemoved'] == true,
+        isInvited: json['isInvited'] == true,
       );
 
   static String encodeList(List<PosStaffUser> users) =>

@@ -2,6 +2,10 @@
 
 Checked on 2027-01-01.
 
+> **Status: built.** Sections 2 and 4 are in the app, except what waits for the server. What is still open is in [PENDING_FIXES.md](PENDING_FIXES.md). The text below is the plan as it was made, so "missing" means missing before this work.
+>
+> Not built on purpose: recipe modifiers (they do nothing on the server), a new setup code for staff (the server refuses it; the app shows the existing code) and the order of tables (fault on the server).
+
 - App: branch `fix/api-mapping`, commit `d4964ea`, plus the repairs marked **Done** in section 2. File and line numbers are those of `d4964ea`.
 - Website and server: the version that is live, commit `1696d3b9` of 2026-12-31.
 
@@ -21,7 +25,7 @@ All paths below start with `/api/v1`. "Permission" is the code the server asks f
 
 ## 1. Which APIs are connected, and do they work
 
-The app uses **201 server calls**: 77 GET, 79 POST, 26 PUT, 17 DELETE, 2 PATCH. Six of them are new with the repairs of section 2. The full list is in the appendix.
+Before section 4 was built, the app used **201 server calls**: 77 GET, 79 POST, 26 PUT, 17 DELETE, 2 PATCH. Six of them are new with the repairs of section 2. The full list is in the appendix.
 
 | Check | Result |
 |---|---|
@@ -46,7 +50,7 @@ Three addresses in the app have no server route. None of them breaks anything:
 
 ## 2. Fix first: things that are wrong in the app now
 
-2.1, 2.2, 2.3 and the location and staff rows of 2.4 are **done**. Still open: the other rows of 2.4, and 2.5 to 2.7. Do these before any new page.
+All of this section is **done**, except the three notification checkboxes of 2.4.
 
 ### 2.1 The printed bill could show a wrong total, no dishes, or no bill number (Done)
 
@@ -84,7 +88,7 @@ The button only added a line to a list on the phone. The schedule text under it 
 
 **What was changed:** the button calls `POST /backup/create` and says "Backup created" only after the server has answered. The list and the schedule come from the server. Restore, delete and changing the schedule stay on the website.
 
-### 2.4 Settings that look saved but are not (partly done)
+### 2.4 Settings that look saved but are not (Done, except the checkboxes)
 
 **Done:**
 
@@ -97,9 +101,9 @@ The button only added a line to a list on the phone. The schedule text under it 
 
 The staff list has none of these limits. So the form loads `GET /staff/:id` before it opens, and does not open when that fails. Otherwise a save would remove limits that were set on the website.
 
-**Still open:**
+**Done later, with section 4:**
 
-| Where | What the user sees | What happens | Call to use |
+| Where | What the user saw | What happened | Call now used |
 |---|---|---|---|
 | Settings → Change PIN | "Use Staff Edit to update PIN" | Nothing | `POST /auth/pin/change` `{old_pin, new_pin, new_pin_confirm}`, 4 digits |
 | Settings → Logout All | Logs out | Only this phone | `POST /auth/devices/logout-all-others` `{current_device_id}`, then log out |
@@ -107,23 +111,23 @@ The staff list has none of these limits. So the form loads `GET /staff/:id` befo
 
 The allowed tables work at once: the live server checks them on every order.
 
-**Location and shift hours take effect only after a server update.** The live server saves them, but checks neither at a PIN login. This is also so on the website. The check is in `d0ba00cc` (section 3).
+**Location and shift hours take effect only after a server update** (section 3). This is also so on the website.
 
 The app is ready for it. When the server answers a login with `LOCATION_RESTRICTION`, the app asks for the location of the phone and sends the login again with `latitude` and `longitude`. Staff without this limit are never asked. This uses the package `geolocator` and the location permission. Give these staff members the new app **before** `d0ba00cc` goes live, or they cannot log in with the app.
 
-The three notification checkboxes do nothing on the website either. Remove them from the app.
+The three notification checkboxes do nothing on the website either. They are still in the app.
 
-### 2.5 One slow GET can break a payment that is being sent
+### 2.5 One slow GET can break a payment that is being sent (Done)
 
 When a GET times out, `_resetClient()` (`live_restro_api.dart:914`) closes the connection that **all** requests share. A payment on its way at that moment fails on the phone, although the server may have saved it. Found by reading the code, not reproduced.
 
 **Fix:** do not close the old client while other requests use it. Start a new client and let the old one finish.
 
-### 2.6 GRN History shows the wrong number and no supplier
+### 2.6 GRN History shows the wrong number and no supplier (Done)
 
 `stock_management_page.dart:285` reads `grn_number`, `supplier_name` and `vendor`. The server sends `invoice_number`, `supplier`, `invoice_date`, `total_amount` and `items_count`.
 
-### 2.7 A new recipe has no ingredients
+### 2.7 A new recipe has no ingredients (Done)
 
 Recipe Builder creates an empty recipe, and there is no screen to add ingredients. Such a recipe takes nothing from stock and costs ₹0. See 4.4.
 
@@ -140,12 +144,14 @@ These are in the live server, not in the app. Several are already fixed in the o
 | A loyalty discount is accepted when the customer has too few points, and points can be taken twice | `be892f29` | Redeeming points on a bill |
 | Completing a stock count overwrites the sales made while counting | `808426a6` | Stock-take |
 | Receiving a stock transfer adds the numbers as text (100.00 + 5 becomes 100.005), and a transfer can be received twice (`stockService.js:1164`) | Not fixed. The offline branch hides the Transfers tab | Stock transfers |
-| The location limit and the shift hours of a staff member are not checked at login | `d0ba00cc` | Already built (2.4), but without effect until this is live |
-| Zomato/Swiggy calls under `/orders/external` need **no login**. Anyone who knows a restaurant number can read names, phones and addresses, or create orders | Yes, in the offline branch | Online orders page. **Fix this one first, with or without the app** |
+| The location limit and the shift hours of a staff member have no effect at login | `d0ba00cc` | Already built (2.4), but without effect until this is live |
+| A security repair for the server. Ask the owner for the details | Yes, in the offline branch | **Goes live first, with or without the app** |
 
 ---
 
 ## 4. What is missing, and how to build it
+
+**Built**, except the rows marked "Wait for section 3", redeeming loyalty points, and what the status at the top names.
 
 Rules for all of it:
 
@@ -275,6 +281,8 @@ These need a little more than the shared page:
 
 ## 6. Order of work
 
+Steps 1 to 6 are built and still have to be tried with a real login. The last row waits for the server.
+
 Each step can be released by itself.
 
 | Step | Work | Done when |
@@ -293,7 +301,7 @@ Test everything that saves in a **test restaurant**, not in a real one.
 
 ## Appendix: every connected API
 
-All 201 exist in the code of the live server.
+These are the 201 calls from before section 4 was built. The calls added since then are those in the tables of section 4.
 
 | Module | Calls | Paths |
 |---|---|---|

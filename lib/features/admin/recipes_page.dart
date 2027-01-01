@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import '../../core/data/rbac_models.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import 'recipe_editor_page.dart';
 
 /// Recipes page matching `pos.liverestro.com/management/recipes`:
 /// - Tab 1: Recipe Tester (`/recipes/{id}/resolve/detailed` + `/recipes/{id}/cost`)
@@ -88,6 +90,18 @@ class _RecipesPageState extends State<RecipesPage>
         _error = AppState.errorText(e);
       });
     }
+  }
+
+  Future<void> _openEditor(dynamic recipeId, String title) async {
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => RecipeEditorPage(
+          recipeId: recipeId, title: title, stockItems: _stockItems),
+    ));
+    if (!mounted) return;
+    // what was worked out before the change is old now
+    _resolved = null;
+    _costData = null;
+    await _load();
   }
 
   Future<void> _runTester() async {
@@ -314,6 +328,8 @@ class _RecipesPageState extends State<RecipesPage>
   }
 
   Widget _buildBuilderTab(AppState state) {
+    final canChange = state.enableLiveSync &&
+        state.hasPermission(AppPermission.manageInventory);
     return ListView(
       padding: const EdgeInsets.all(14),
       children: [
@@ -323,12 +339,13 @@ class _RecipesPageState extends State<RecipesPage>
               child: Text('My Recipes',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
             ),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(backgroundColor: AppTheme.brandPlum),
-              onPressed: () => _openCreateRecipeDialog(state),
-              icon: const Icon(Icons.add, size: 17),
-              label: const Text('Create Recipe'),
-            ),
+            if (canChange)
+              FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: AppTheme.brandPlum),
+                onPressed: () => _openCreateRecipeDialog(state),
+                icon: const Icon(Icons.add, size: 17),
+                label: const Text('Create Recipe'),
+              ),
           ],
         ),
         const SizedBox(height: 12),
@@ -360,8 +377,17 @@ class _RecipesPageState extends State<RecipesPage>
                     style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
                   ),
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
                     children: [
+                      if (canChange)
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              _openEditor(r['id'], _recipeLabel(r, state)),
+                          icon: const Icon(Icons.edit_outlined, size: 15),
+                          label: const Text('Edit'),
+                        ),
                       OutlinedButton.icon(
                         onPressed: () {
                           setState(() => _selectedRecipeId = r['id']);
@@ -371,29 +397,35 @@ class _RecipesPageState extends State<RecipesPage>
                         icon: const Icon(Icons.science_outlined, size: 15),
                         label: const Text('Test'),
                       ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFDC2626)),
-                        onPressed: () async {
-                          final ok = await showDialog<bool>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              title: const Text('Delete Recipe?'),
-                              content: const Text('Are you sure you want to delete this recipe?'),
-                              actions: [
-                                TextButton(
-                                    onPressed: () => Navigator.pop(ctx, false),
-                                    child: const Text('Cancel')),
-                                FilledButton(
-                                    style: FilledButton.styleFrom(
-                                        backgroundColor: const Color(0xFFDC2626)),
-                                    onPressed: () => Navigator.pop(ctx, true),
-                                    child: const Text('Delete')),
-                              ],
-                            ),
+                      if (canChange)
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFDC2626)),
+                          onPressed: () async {
+                            final ok = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('Delete Recipe?'),
+                                content: const Text('Are you sure you want to delete this recipe?'),
+                                actions: [
+                                  TextButton(
+                                      onPressed: () => Navigator.pop(ctx, false),
+                                      child: const Text('Cancel')),
+                                  FilledButton(
+                                      style: FilledButton.styleFrom(
+                                          backgroundColor: const Color(0xFFDC2626)),
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      child: const Text('Delete')),
+                                ],
+                              ),
                           );
                           if (ok == true && mounted) {
-                            await state.apiClient.deleteRecipe(r['id']);
+                            final deleted = await savedOrToast(context,
+                                () => state.apiClient.deleteRecipe(r['id']));
+                            if (!deleted || !mounted) return;
+                            if (_selectedRecipeId == r['id']) {
+                              _selectedRecipeId = null;
+                              _resolved = null;
+                            }
                             await _load();
                           }
                         },
@@ -487,14 +519,15 @@ class _RecipesPageState extends State<RecipesPage>
     );
     if (ok == true && mounted) {
       try {
-        await state.apiClient.createRecipe(
+        final created = await state.apiClient.createRecipe(
           menuItemId: menuId,
           yieldAmount: double.tryParse(yieldCtrl.text.trim()) ?? 1,
           prepNotes: notesCtrl.text.trim(),
         );
         if (!mounted) return;
-        showAppToast(context, 'Recipe created');
-        await _load();
+        showAppToast(context, 'Recipe created, now add its ingredients');
+        await _openEditor(created['recipe_id'],
+            availableMenu.firstWhere((m) => m.id == menuId).name);
       } on Exception catch (e) {
         if (!mounted) return;
         showAppToast(context, AppState.errorText(e), isError: true);

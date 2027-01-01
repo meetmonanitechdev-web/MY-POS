@@ -346,7 +346,8 @@ class _AppShellState extends State<AppShell> {
     if (_isAdminMode && !state.isAdminUser) {
       _isAdminMode = false;
     }
-    final pendingCount = state.pendingQrOrders.length;
+    final pendingCount =
+        state.pendingQrOrders.length + state.refundsDue.length;
 
     final pages = [
       const DashboardScreen(),

@@ -303,6 +303,8 @@ class OrderRecord {
     this.splitPayments = const [],
     this.dailyTokenNumber,
     this.serverTotal,
+    this.promotionIds = const [],
+    this.promotionDiscount = 0,
   });
 
   final String id;
@@ -336,6 +338,14 @@ class OrderRecord {
 
   /// Total on the server: it also has the service charge, loyalty points and rounding.
   final double? serverTotal;
+
+  /// BOGO offers saved on the order, and their part of [discount].
+  final List<int> promotionIds;
+  final double promotionDiscount;
+
+  /// The discount somebody typed, without the BOGO offers.
+  double get typedDiscount =>
+      (discount - promotionDiscount).clamp(0.0, double.infinity);
 
   String get displayKot => kotNumber.isNotEmpty ? kotNumber : 'KOT-$billNumber';
 
@@ -541,8 +551,10 @@ class OrderRecord {
     } else {
       discount = rawDiscount < 100 ? rawTotal * rawDiscount / (100 - rawDiscount) : 0;
     }
-    final resolvedSubtotal =
-        knownSubtotal > 0 ? knownSubtotal : rawTotal + discount - tax;
+    final promotion = _asDouble(json['promotion_discount']);
+    final resolvedSubtotal = knownSubtotal > 0
+        ? knownSubtotal
+        : rawTotal + discount + promotion - tax;
 
     return OrderRecord(
       id: resolvedId,
@@ -582,7 +594,12 @@ class OrderRecord {
       itemsCount: _asIntOrNull(json['items_count'] ?? json['total_items']) ??
           items.fold<int>(0, (s, i) => s + i.quantity),
       subtotal: resolvedSubtotal,
-      discount: discount,
+      discount: discount + promotion,
+      promotionDiscount: promotion,
+      promotionIds: _asList(json['promotion_ids'])
+          .map(_asIntOrNull)
+          .whereType<int>()
+          .toList(),
       tax: tax,
       createdAt: _asDate(json['created_at'] ??
               json['settled_at'] ??
@@ -650,6 +667,8 @@ class OrderRecord {
     List<Map<String, dynamic>>? splitPayments,
     int? dailyTokenNumber,
     double? serverTotal,
+    List<int>? promotionIds,
+    double? promotionDiscount,
   }) {
     final sameMoney = subtotal == null &&
         discount == null &&
@@ -685,6 +704,8 @@ class OrderRecord {
       splitPayments: splitPayments ?? this.splitPayments,
       dailyTokenNumber: dailyTokenNumber ?? this.dailyTokenNumber,
       serverTotal: serverTotal ?? (sameMoney ? this.serverTotal : null),
+      promotionIds: promotionIds ?? this.promotionIds,
+      promotionDiscount: promotionDiscount ?? this.promotionDiscount,
     );
   }
 }
@@ -1359,6 +1380,7 @@ class BogoOfferRule {
                 'scope',
                 'items',
                 'categories',
+                'variant_names',
                 'start_date',
                 'end_date',
                 'days_of_week',
@@ -1370,21 +1392,64 @@ class BogoOfferRule {
     );
   }
 
+  /// Same rules as the server (pos-api bogoService.js): the offer counts for dishes, or for categories or the whole
+  /// menu, if set only for some sizes, and the add-ons of a dish are never free.
   BogoEvaluation evaluateForCart(
     List<OrderLineItem> cart,
-    Map<int, String> menuNamesById,
-  ) {
+    Map<int, String> menuNamesById, {
+    Map<int, String> categoryById = const {},
+    Map<int, String> sizeById = const {},
+  }) {
+    final scope = '${serverFields['scope'] ?? 'items'}';
+    final byMenu = itemIds.isEmpty && (scope == 'categories' || scope == 'all');
+    String clean(dynamic s) => '$s'.trim().toLowerCase();
+    final categories = {
+      for (final c in _asList(serverFields['categories']))
+        if (c is Map) clean(c['name']),
+    };
+    final sizes = {
+      for (final s in '${serverFields['variant_names'] ?? ''}'.split(','))
+        if (s.trim().isNotEmpty) clean(s),
+    };
+    final sizesOfItem = {
+      for (final i in _asList(serverFields['items']))
+        if (i is Map && i['variants'] is List)
+          _asInt(i['id']): {
+            for (final v in i['variants'] as List)
+              _asInt(v is Map ? v['id'] : v),
+          },
+    };
     final idSet = itemIds.toSet();
+    bool counts(int itemId, OrderLineItem line) {
+      if (!byMenu) {
+        if (!idSet.contains(itemId)) return false;
+        return sizesOfItem[itemId]?.contains(line.variantId) ?? true;
+      }
+      if (itemId <= 0) return false;
+      if (scope == 'categories' &&
+          !categories.contains(clean(categoryById[itemId]))) {
+        return false;
+      }
+      return sizes.isEmpty || sizes.contains(clean(sizeById[line.variantId]));
+    }
+
     final matchedNames = <String>[];
     for (final id in itemIds) {
       final name = menuNamesById[id];
       if (name != null) matchedNames.add(name);
     }
-    final itemsSummary = matchedNames.length == 1
-        ? matchedNames.first
-        : '${itemIds.length} item${itemIds.length == 1 ? '' : 's'}';
+    final itemsSummary = byMenu
+        ? (scope == 'all'
+            ? 'all items'
+            : [
+                for (final c in _asList(serverFields['categories']))
+                  if (c is Map) '${c['name']}',
+              ].join(', '))
+        : matchedNames.length == 1
+            ? matchedNames.first
+            : '${itemIds.length} item${itemIds.length == 1 ? '' : 's'}';
 
-    if (itemIds.isEmpty) {
+    if (itemIds.isEmpty && !byMenu) {
       return BogoEvaluation(
         isEligible: false,
         discount: 0,
@@ -1404,9 +1469,10 @@ class BogoOfferRule {
       if (lineItemId <= 0) {
         lineItemId = nameToId[line.name.toLowerCase()] ?? 0;
       }
-      if (idSet.contains(lineItemId)) {
+      final price = line.unitPrice - line.addonsPrice;
+      if (price > 0 && counts(lineItemId, line)) {
         for (var q = 0; q < line.quantity; q++) {
-          unitPrices.add(line.unitPrice);
+          unitPrices.add(price);
         }
       }
     }

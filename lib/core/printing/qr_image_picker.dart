@@ -7,6 +7,9 @@ import 'qr_image_picker_stub.dart'
 
 Future<String?> pickQrImageBase64() => impl.pickQrImageBase64();
 
+/// A photo large enough to read its text. Null when nothing was chosen.
+Future<String?> pickPhotoBase64() => impl.pickPhotoBase64();
+
 /// Converts a PNG/JPEG base64 image into centered ESC/POS `GS v 0` raster bytes,
 /// returning base64-encoded ESC/POS bytes for thermal printing.
 Future<String> buildEscPosQrRasterBase64(

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 
@@ -12,13 +13,25 @@ Future<String> downloadCsvFile({
   required String filename,
   required String csvContent,
 }) async {
-  final normalized = _normalizeCsv(csvContent);
   await Clipboard.setData(ClipboardData(text: csvContent));
+  return await _save(filename, utf8.encode(_normalizeCsv(csvContent)), 'text/csv') ??
+      'Copied $filename CSV to clipboard';
+}
+
+Future<String> downloadFile({
+  required String filename,
+  required Uint8List bytes,
+  required String mimeType,
+}) async =>
+    await _save(filename, bytes, mimeType) ?? 'Could not save $filename';
+
+/// Where the file was saved, or null.
+Future<String?> _save(String filename, Uint8List bytes, String mimeType) async {
   if (Platform.isAndroid) {
     try {
       final res = await _downloadsChannel.invokeMethod<String>(
-        'saveCsvToDownloads',
-        {'filename': filename, 'content': normalized},
+        'saveToDownloads',
+        {'filename': filename, 'bytes': bytes, 'mimeType': mimeType},
       );
       if (res != null && res.isNotEmpty) {
         return res;
@@ -31,9 +44,9 @@ Future<String> downloadCsvFile({
     final dlDir = Directory('/storage/emulated/0/Download');
     final targetDir = await dlDir.exists() ? dlDir : Directory.systemTemp;
     final file = File('${targetDir.path}/$filename');
-    await file.writeAsString(normalized);
+    await file.writeAsBytes(bytes);
     return 'Saved ${file.path}';
   } catch (_) {
-    return 'Copied $filename CSV to clipboard';
+    return null;
   }
 }

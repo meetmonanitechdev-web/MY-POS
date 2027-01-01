@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../data/mock_data.dart';
+import '../data/rbac_models.dart';
 import '../printing/receipt_printer.dart';
 import '../share/ebill_sender.dart';
 import '../state/app_state.dart';
@@ -38,6 +39,51 @@ class _OrderDetailSheet extends StatefulWidget {
 class _OrderDetailSheetState extends State<_OrderDetailSheet> {
   int _subTab = 0;
   double? _loadedFor;
+  Future<List<Map<String, dynamic>>>? _history;
+
+  /// One event of the order's history in words.
+  Widget _historyRow(Map<String, dynamic> e) {
+    final d = e['event_details'] is Map ? e['event_details'] as Map : const {};
+    final type = '${e['event_type'] ?? ''}';
+    final dishes = d['items_sent'] ?? d['items'];
+    final amount = doubleOrNull(
+        d['total'] ?? d['amount'] ?? d['paid_amount'] ?? d['refund_due']);
+    final lines = [
+      if (d['kot_number'] != null) 'KOT #${d['kot_number']}',
+      if (dishes is List)
+        for (final i in dishes.whereType<Map>())
+          '${i['quantity'] ?? 1} × ${i['item_name'] ?? i['name'] ?? ''}',
+      if ('${d['action'] ?? ''}'.isNotEmpty) '${d['action']}',
+      if ('${d['reason'] ?? ''}'.isNotEmpty) 'Reason: ${d['reason']}',
+      if (amount != null)
+        '₹${amount.toStringAsFixed(2)}${d['payment_method'] == null ? '' : ' • ${d['payment_method']}'}',
+      if (d['printer_name'] != null) 'Printer: ${d['printer_name']}',
+      if (e['previous_status'] != null && e['new_status'] != null)
+        '${e['previous_status']} → ${e['new_status']}',
+    ];
+    final who = '${e['staff_name'] ?? ''}'.trim();
+    final at = '${e['created_at'] ?? ''}'.replaceFirst('T', ' ');
+    return ListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: Text(
+        switch (type) {
+          'order_created' => 'Order created',
+          'items_added' => 'Items added',
+          'kot_sent' => 'KOT sent to the kitchen',
+          'kot_printed' => 'KOT printed',
+          'bill_printed' => 'Bill printed',
+          'settlement' => 'Order settled',
+          _ => type.replaceAll('_', ' '),
+        },
+        style: const TextStyle(fontWeight: FontWeight.w700),
+      ),
+      subtitle: Text([
+        '${at.length > 16 ? at.substring(0, 16) : at}${who.isEmpty ? '' : ' • $who'}',
+        ...lines,
+      ].join('\n')),
+    );
+  }
 
   OrderRecord _current(AppState state) => state.allOrders.firstWhere(
         (o) => o.id == state.serverIdOf(widget.orderId),
@@ -96,6 +142,7 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
     final order = _current(state);
+    final orderNumber = order.orderId ?? int.tryParse(order.id);
     final mods = [
       ...state.modifiedOrdersSummary.events,
       ...state.cancelledKotSummary.events,
@@ -314,6 +361,21 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                         selected: _subTab == 2,
                         onSelected: (_) => setState(() => _subTab = 2),
                       ),
+                      // Only the server keeps it, and only for orders that reached it
+                      if (state.enableLiveSync &&
+                          orderNumber != null &&
+                          state.hasPermission(AppPermission.viewAuditLog)) ...[
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('History'),
+                          selected: _subTab == 3,
+                          onSelected: (_) => setState(() {
+                            _subTab = 3;
+                            _history =
+                                state.apiClient.fetchOrderHistory(orderNumber);
+                          }),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -323,6 +385,21 @@ class _OrderDetailSheetState extends State<_OrderDetailSheet> {
                   controller: scrollController,
                   padding: const EdgeInsets.all(16),
                   children: [
+                    if (_subTab == 3)
+                      FutureBuilder(
+                        future: _history,
+                        builder: (_, found) => found.hasError
+                            ? Text(AppState.errorText(found.error!))
+                            : !found.hasData
+                                ? const Center(
+                                    child: CircularProgressIndicator())
+                                : found.data!.isEmpty
+                                    ? const Text('No history for this order')
+                                    : Column(children: [
+                                        for (final e in found.data!)
+                                          _historyRow(e),
+                                      ]),
+                      ),
                     if (_subTab == 0) ...[
                       // Customer & Order Metadata
                       Container(

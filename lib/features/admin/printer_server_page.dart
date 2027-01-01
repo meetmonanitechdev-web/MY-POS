@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import 'printer_dishes_dialog.dart';
 
 class _PrintJobItem {
   _PrintJobItem({
@@ -29,9 +30,13 @@ class _ConfiguredPrinterItem {
     required this.connection,
     required this.device,
     this.enabled = true,
+    this.printMode = '',
   });
 
   String? serverId;
+
+  /// Only for a KOT printer that is not the main one: 'complete' or 'category-wise'.
+  String printMode;
   String name;
   String role;
   String type;
@@ -123,6 +128,11 @@ class _PrinterServerManagementPageState
               enabled: p['is_enabled'] != false &&
                   p['is_enabled'] != 0 &&
                   p['is_enabled'] != '0',
+              printMode: '${p['print_type']}'.startsWith('kot') &&
+                      p['is_default'] != 1 &&
+                      p['is_default'] != true
+                  ? '${p['print_mode'] ?? 'complete'}'
+                  : '',
             )));
     });
   }
@@ -237,6 +247,9 @@ class _PrinterServerManagementPageState
                         value: 'Bill Only', child: Text('Bill Only')),
                     DropdownMenuItem(
                         value: 'KOT Only', child: Text('KOT Only')),
+                    DropdownMenuItem(
+                        value: 'Item Wise KOT',
+                        child: Text('Item Wise KOT')),
                     DropdownMenuItem(
                         value: 'Bill & KOT', child: Text('Bill & KOT')),
                   ],
@@ -530,8 +543,21 @@ class _PrinterServerManagementPageState
                                             fontSize: 12,
                                             color: Color(0xFFDC2626))),
                                   )
-                                : const Text('-',
-                                    style: TextStyle(color: Colors.grey)),
+                                : j.status == 'FAILED'
+                                    ? TextButton(
+                                        onPressed: () async {
+                                          await _onServer(
+                                            () => state.retryPrintJob(
+                                                j.jobId.substring(1)),
+                                            'Printing ${j.jobId} again',
+                                          );
+                                          await _loadServer(state);
+                                        },
+                                        child: const Text('↻ Retry',
+                                            style: TextStyle(fontSize: 12)),
+                                      )
+                                    : const Text('-',
+                                        style: TextStyle(color: Colors.grey)),
                           ),
                         ],
                       );
@@ -695,7 +721,8 @@ class _PrinterServerManagementPageState
                             style: const TextStyle(
                                 fontSize: 14.5, fontWeight: FontWeight.w800)),
                         const SizedBox(height: 4),
-                        Text('📄 ${p.role}',
+                        Text(
+                            '📄 ${p.role}${p.printMode == 'category-wise' ? ' • chosen dishes only' : ''}',
                             style: const TextStyle(fontSize: 12)),
                         Text(
                             'Type: ${p.type} | Connection: ${p.connection}\nDevice: ${p.device}',
@@ -731,6 +758,17 @@ class _PrinterServerManagementPageState
                                   _showAddEditPrinterDialog(edit: p),
                               child: const Text('Edit'),
                             ),
+                            if (p.printMode.isNotEmpty && p.serverId != null)
+                              OutlinedButton(
+                                onPressed: () async {
+                                  await showPrinterDishes(context,
+                                      printerId: p.serverId!,
+                                      name: p.name,
+                                      mode: p.printMode);
+                                  if (mounted) _showServerPrinters(state);
+                                },
+                                child: const Text('Dishes'),
+                              ),
                             OutlinedButton(
                               style: OutlinedButton.styleFrom(
                                   foregroundColor: const Color(0xFFDC2626)),

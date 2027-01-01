@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../../core/data/mock_data.dart';
 import '../../core/printing/qr_image_picker.dart';
 import '../../core/qr/qr_encoder.dart';
 import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/csv_downloader.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/code_dialog.dart';
+import '../../core/widgets/date_range_button.dart';
 import 'admin_screens.dart';
+import 'backup_schedule_dialog.dart';
+import 'whatsapp_card.dart';
 
 /// 1. Loyalty Program Page (SS 1)
 class LoyaltyProgramPage extends StatefulWidget {
@@ -31,6 +35,7 @@ class _LoyaltyProgramPageState extends State<LoyaltyProgramPage> {
   final _redeemValCtrl = TextEditingController();
   final _minRedeemCtrl = TextEditingController();
   final _expiryCtrl = TextEditingController();
+  Map<String, dynamic>? _stats; // null until the server has answered
 
   @override
   void didChangeDependencies() {
@@ -39,6 +44,16 @@ class _LoyaltyProgramPageState extends State<LoyaltyProgramPage> {
       _loaded = true;
       final state = AppStateScope.of(context);
       _loadFromState(state);
+      if (state.enableLiveSync) unawaited(_loadStats(state));
+    }
+  }
+
+  Future<void> _loadStats(AppState state) async {
+    try {
+      final stats = await state.apiClient.fetchLoyaltyStats();
+      if (mounted) setState(() => _stats = stats);
+    } on Exception {
+      // No permission or no connection: the figures of this device stay
     }
   }
 
@@ -69,53 +84,128 @@ class _LoyaltyProgramPageState extends State<LoyaltyProgramPage> {
     super.dispose();
   }
 
-  void _showCustomersDialog(AppState state, List<OrderRecord> loyaltyOrders) {
-    final byCustomer = <String, ({String name, String phone, double spend, int orders})>{};
-    for (final o in loyaltyOrders) {
-      final phone = o.customerPhone ?? '';
-      final key = phone.isNotEmpty ? phone : o.customerName;
-      final prev = byCustomer[key];
-      byCustomer[key] = (
-        name: o.customerName,
-        phone: phone,
-        spend: (prev?.spend ?? 0) + o.total,
-        orders: (prev?.orders ?? 0) + 1,
-      );
+  Future<void> _showCustomersDialog(
+      AppState state, List<OrderRecord> loyaltyOrders) async {
+    final customers =
+        <({String name, String phone, double spend, int orders, int points})>[];
+    if (state.enableLiveSync) {
+      final loaded = await savedOrToast(context, () async {
+        for (final c in await state.apiClient.fetchLoyaltyCustomers()) {
+          customers.add((
+            name: '${c['customer_name'] ?? 'Guest'}',
+            phone: '${c['phone'] ?? ''}',
+            spend: doubleOrNull(c['total_spent']) ?? 0,
+            orders: intOrNull(c['total_orders']) ?? 0,
+            points: (doubleOrNull(c['available_points']) ?? 0).round(),
+          ));
+        }
+      });
+      if (!loaded || !mounted) return;
+    } else {
+      final byCustomer = <String, List<OrderRecord>>{};
+      for (final o in loyaltyOrders) {
+        final phone = o.customerPhone ?? '';
+        (byCustomer[phone.isNotEmpty ? phone : o.customerName] ??= []).add(o);
+      }
+      for (final orders in byCustomer.values) {
+        final spend = orders.fold<double>(0, (s, o) => s + o.total);
+        customers.add((
+          name: orders.last.customerName,
+          phone: orders.last.customerPhone ?? '',
+          spend: spend,
+          orders: orders.length,
+          points: (spend * state.loyaltyPointsPerRupee).round(),
+        ));
+      }
     }
-    showDialog<void>(
+    await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Loyalty Customers'),
         content: SizedBox(
           width: 420,
-          child: byCustomer.isEmpty
+          child: customers.isEmpty
               ? const Text('No loyalty customers recorded yet.')
-              : Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: byCustomer.values
-                      .map(
-                        (c) => ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const CircleAvatar(
-                            backgroundColor: Color(0xFFEDE9FE),
-                            child: Icon(Icons.person,
-                                size: 18, color: AppTheme.brandPlum),
-                          ),
-                          title: Text(c.name,
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w700)),
-                          subtitle: Text(
-                              '${c.phone.isEmpty ? 'No phone' : c.phone} • ${c.orders} order(s)'),
-                          trailing: Text(
-                            '${(c.spend * state.loyaltyPointsPerRupee).round()} pts\n₹${c.spend.toStringAsFixed(0)}',
-                            textAlign: TextAlign.right,
-                            style: const TextStyle(
-                                fontSize: 12, fontWeight: FontWeight.w700),
-                          ),
+              : ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: customers.length,
+                  itemBuilder: (ctx, i) {
+                    final c = customers[i];
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      onTap: state.enableLiveSync && c.phone.isNotEmpty
+                          ? () => _showPointsHistory(ctx, state, c.name, c.phone)
+                          : null,
+                      leading: const CircleAvatar(
+                        backgroundColor: Color(0xFFEDE9FE),
+                        child: Icon(Icons.person,
+                            size: 18, color: AppTheme.brandPlum),
+                      ),
+                      title: Text(c.name,
+                          style: const TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: Text(
+                          '${c.phone.isEmpty ? 'No phone' : c.phone} • ${c.orders} order(s)'),
+                      trailing: Text(
+                        '${c.points} pts\n₹${c.spend.toStringAsFixed(0)}',
+                        textAlign: TextAlign.right,
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w700),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showPointsHistory(
+      BuildContext context, AppState state, String name, String phone) async {
+    var rows = const <Map<String, dynamic>>[];
+    final loaded = await savedOrToast(context,
+        () async => rows = await state.apiClient.fetchLoyaltyTransactions(phone));
+    if (!loaded || !context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Points of $name'),
+        content: SizedBox(
+          width: 420,
+          child: rows.isEmpty
+              ? const Text('No points earned or used yet.')
+              : ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: rows.length,
+                  itemBuilder: (ctx, i) {
+                    final r = rows[i];
+                    final points = (doubleOrNull(r['points_change']) ?? 0).round();
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                          '${r['description'] ?? r['transaction_type'] ?? ''}'),
+                      subtitle: Text('${r['created_at'] ?? ''}'
+                          .replaceFirst('T', ' ')
+                          .split('.')
+                          .first),
+                      trailing: Text(
+                        '${points > 0 ? '+' : ''}$points',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: points < 0
+                              ? const Color(0xFFDC2626)
+                              : const Color(0xFF16A34A),
                         ),
-                      )
-                      .toList(),
+                      ),
+                    );
+                  },
                 ),
         ),
         actions: [
@@ -131,6 +221,8 @@ class _LoyaltyProgramPageState extends State<LoyaltyProgramPage> {
   @override
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
+    String stat(String key, num onDevice) =>
+        (doubleOrNull(_stats?[key]) ?? onDevice).toStringAsFixed(0);
     final loyaltyOrders = state.allOrders.where((o) => o.isLoyalty).toList();
     final uniqueCustomers = loyaltyOrders
         .map((o) =>
@@ -337,16 +429,25 @@ class _LoyaltyProgramPageState extends State<LoyaltyProgramPage> {
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    _statTile('Total Customers', '$uniqueCustomers',
+                    _statTile('Total Customers',
+                        stat('total_customers', uniqueCustomers),
                         const Color(0xFF2563EB)),
                     _statTile(
-                        'Points Issued', '$ptsIssued', const Color(0xFF16A34A)),
-                    _statTile('Points Redeemed', '0', const Color(0xFFEA580C)),
+                        'Points Issued',
+                        stat('total_points_issued', ptsIssued),
+                        const Color(0xFF16A34A)),
+                    _statTile(
+                        'Points Redeemed',
+                        stat('total_points_redeemed', 0),
+                        const Color(0xFFEA580C)),
                     _statTile(
                         'Customer Spend',
-                        '₹${totalSpend.toStringAsFixed(0)}',
+                        '₹${stat('total_customer_spend', totalSpend)}',
                         AppTheme.brandPlum),
-                    _statTile('Loyalty Orders', '${loyaltyOrders.length}',
+                    _statTile(
+                        'Loyalty Orders',
+                        stat('total_orders_through_loyalty',
+                            loyaltyOrders.length),
                         const Color(0xFFDB2777)),
                   ],
                 ),
@@ -453,6 +554,73 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
   final _catCtrl = TextEditingController();
   String _attachmentName = '';
   String _viewFilter = 'All';
+  DateTimeRange? _period;
+  String? _filterCategory;
+  String _filterVendor = '';
+
+  /// The expenses of the chosen period, category and vendor.
+  List<ExpenseRecord> _filtered(AppState state) => state.expenses.where((e) {
+        final period = _period;
+        final vendor = _filterVendor.trim().toLowerCase();
+        return (period == null ||
+                (e.dateLabel.compareTo(isoDay(period.start)) >= 0 &&
+                    e.dateLabel.compareTo(isoDay(period.end)) <= 0)) &&
+            (_filterCategory == null || e.category == _filterCategory) &&
+            e.vendor.toLowerCase().contains(vendor);
+      }).toList();
+
+  Widget _buildFilters(AppState state) {
+    final cats = {for (final e in state.expenses) e.category}.toList()..sort();
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        DateRangeButton(
+          range: _period,
+          onPick: (r) => setState(() => _period = r),
+        ),
+        SizedBox(
+          width: 190,
+          child: DropdownButtonFormField<String?>(
+            initialValue: _filterCategory,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Category',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            items: [
+              const DropdownMenuItem(value: null, child: Text('All')),
+              for (final c in {...cats, ?_filterCategory})
+                DropdownMenuItem(
+                  value: c,
+                  child: Text(c, overflow: TextOverflow.ellipsis),
+                ),
+            ],
+            onChanged: (v) => setState(() => _filterCategory = v),
+          ),
+        ),
+        SizedBox(
+          width: 190,
+          child: TextFormField(
+            initialValue: _filterVendor,
+            decoration: const InputDecoration(
+              labelText: 'Vendor',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            onChanged: (v) => setState(() => _filterVendor = v),
+          ),
+        ),
+        if (_period != null)
+          TextButton(
+            onPressed: () => setState(() => _period = null),
+            child: const Text('All dates'),
+          ),
+      ],
+    );
+  }
 
   @override
   void initState() {
@@ -719,7 +887,9 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
                 category: activeCat,
                 amount: amt,
                 vendor: _vendorCtrl.text.trim(),
-                dateLabel: _dateCtrl.text.trim(),
+                // Shown as day-month-year; the server and the list use 2027-01-31
+                dateLabel:
+                    _dateCtrl.text.trim().split('-').reversed.join('-'),
                 notes: _notesCtrl.text.trim(),
                 attachmentName: _attachmentName,
               ));
@@ -800,7 +970,7 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
   }
 
   Widget _buildViewTab(AppState state) {
-    final list = state.expenses.where((e) {
+    final list = _filtered(state).where((e) {
       if (_viewFilter == 'All') return true;
       return e.status == _viewFilter;
     }).toList();
@@ -820,10 +990,15 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
             }).toList(),
           ),
           const SizedBox(height: 10),
+          _buildFilters(state),
+          const SizedBox(height: 10),
           if (list.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(20),
-              child: Center(child: Text('No expenses recorded yet.')),
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Center(
+                  child: Text(state.expenses.isEmpty
+                      ? 'No expenses recorded yet.'
+                      : 'No expenses match these filters.')),
             )
           else
             for (final e in list)
@@ -1019,7 +1194,7 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
   }
 
   Widget _buildReportsTab(AppState state) {
-    final exps = state.expenses;
+    final exps = _filtered(state);
     double sumStatus(String? st) => exps
         .where((e) => st == null || e.status == st)
         .fold<double>(0, (s, e) => s + e.amount);
@@ -1039,17 +1214,22 @@ class _ExpenseManagementPageState extends State<ExpenseManagementPage> {
               const Text('Report Period',
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
+              _buildFilters(state),
+              const SizedBox(height: 10),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
                     backgroundColor: const Color(0xFF2563EB)),
-                onPressed: () {
+                onPressed: () async {
                   final csv = StringBuffer('Category,Vendor,Amount,Date,Status\n');
                   for (final e in exps) {
                     csv.writeln(
-                        '${e.category},${e.vendor},${e.amount},${e.dateLabel},${e.status}');
+                        '"${e.category}","${e.vendor.replaceAll('"', '""')}",${e.amount},${e.dateLabel},${e.status}');
                   }
-                  Clipboard.setData(ClipboardData(text: csv.toString()));
-                  showAppToast(context, 'Expense CSV copied to clipboard');
+                  final msg = await downloadCsvFile(
+                    filename: 'expenses_${isoDay(DateTime.now())}.csv',
+                    csvContent: csv.toString(),
+                  );
+                  if (mounted) showAppToast(context, msg);
                 },
                 icon: const Icon(Icons.download, size: 17),
                 label: const Text('Export CSV'),
@@ -1741,6 +1921,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
   int _backupsTotal = 0;
   String _backupsNote = _noBackups;
   String _backupSchedule = '…';
+  Map<String, dynamic>? _schedule;
   bool _backingUp = false;
 
   Future<void> _loadBackups(AppState state) async {
@@ -1758,6 +1939,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
   Future<void> _loadBackupSchedule(AppState state) async {
     try {
       final s = await state.fetchBackupScheduleAdmin();
+      _schedule = s;
       _backupSchedule = s == null ? 'Not connected' : _scheduleText(s);
     } on Exception catch (e) {
       _backupSchedule = AppState.errorText(e);
@@ -1784,6 +1966,55 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
     return 'Backup ${at == null ? '' : at.toLocal().toString().substring(0, 16)}'
         ' • ${b['backup_type']}'
         ' • ${(doubleOrNull(b['file_size_mb']) ?? 0).toStringAsFixed(2)} MB';
+  }
+
+  Future<void> _changePin(AppState state) async {
+    if (!state.enableLiveSync) {
+      showAppToast(context, 'Use Staff Edit to update PIN');
+      return;
+    }
+    Future<String?> ask(String message) => showCodeDialog(context,
+        title: 'Change PIN', message: message, length: 4, obscure: true);
+    final old = await ask('Enter your current PIN.');
+    if (old == null || !mounted) return;
+    final pin = await ask('Choose a new PIN. Not 1234, 4321 or four times the same digit.');
+    if (pin == null || !mounted) return;
+    final again = await ask('Enter the new PIN again.');
+    if (again == null || !mounted) return;
+    if (pin != again) {
+      showAppToast(context, 'The new PINs do not match', isError: true);
+      return;
+    }
+    final saved = await savedOrToast(context,
+        () => state.apiClient.changeOwnPin(oldPin: old, newPin: pin));
+    if (saved && mounted) showAppToast(context, 'PIN changed');
+  }
+
+  Future<void> _logoutAll(AppState state) async {
+    if (!state.enableLiveSync) return state.logout();
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Logout All'),
+        content: const Text(
+            'This device is logged out. Your other devices need the code of your authenticator app at their next login. '
+            'A device that is logged in now stays logged in until then.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Logout All'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true || !mounted) return;
+    if (await savedOrToast(context, state.apiClient.forgetOtherDevices)) {
+      state.logout();
+    }
   }
 
   Future<void> _createBackup(AppState state) async {
@@ -2604,8 +2835,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () =>
-                          showAppToast(context, 'Use Staff Edit to update PIN'),
+                      onPressed: () => _changePin(state),
                       icon: const Icon(Icons.key, size: 16),
                       label: const Text('Change PIN'),
                     ),
@@ -2615,7 +2845,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                     child: OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
                           foregroundColor: const Color(0xFFDC2626)),
-                      onPressed: () => state.logout(),
+                      onPressed: () => _logoutAll(state),
                       icon: const Icon(Icons.logout, size: 16),
                       label: const Text('Logout All'),
                     ),
@@ -2626,6 +2856,7 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
           ),
         ),
         const SizedBox(height: 10),
+        const WhatsAppCard(),
         _card(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2657,10 +2888,25 @@ class _AdminSettingsPortalPageState extends State<AdminSettingsPortalPage> {
                   color: const Color(0xFFEFF6FF),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: Text(
-                  '📅 Backup Schedule\n$_backupSchedule',
-                  style: const TextStyle(
-                      fontSize: 11.5, color: Color(0xFF1E3A8A)),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '📅 Backup Schedule\n$_backupSchedule',
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Color(0xFF1E3A8A)),
+                      ),
+                    ),
+                    if (_schedule != null)
+                      TextButton(
+                        onPressed: () async {
+                          if (await showBackupSchedule(context, _schedule!)) {
+                            await _loadBackupSchedule(state);
+                          }
+                        },
+                        child: const Text('Change'),
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(height: 8),
